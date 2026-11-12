@@ -1,0 +1,207 @@
+import { type PluginWorkspacePanelProps, useRpc, useWorkspace } from "@getpaseo/plugin/client";
+import { Loading, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Text, View } from "react-native";
+import type { PanelState } from "../../shared/panel";
+import { gateStatusRpc, runChecksRpc } from "../../shared/rpc";
+import { copy } from "../copy";
+import { QUERY_ROOT, useNow, usePanelState } from "../hooks";
+import { isActiveRun, splitRuns } from "../run-view";
+import { openRepoSettings, subscribeRunFocus, takeRunFocus } from "../store";
+import { Button, ErrorLine, IconButton, UiProvider, useText, useUi, widthClass } from "../ui-kit";
+import { GateCard } from "./gate-card";
+import { HistoryCard } from "./history";
+import { RunCard, type RunContext } from "./run-card";
+import { NotGitNotice, SetupCallToAction, SetupStatus } from "./setup";
+import { StartArea } from "./start-area";
+
+type MaybeRunId = string | undefined;
+
+/** The "Entire Reviews" workspace panel. */
+export function ReviewsPanel(props: PluginWorkspacePanelProps) {
+  const { theme, layout } = props;
+  const [width, setWidth] = useState(320);
+  const ui = useMemo(() => ({ theme, compact: layout.compact, width: widthClass(width) }), [theme, layout.compact, width]);
+  return (
+    <UiProvider value={ui}>
+      <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
+        <PanelBody {...props} />
+      </View>
+    </UiProvider>
+  );
+}
+
+function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelProps) {
+  const text = useText();
+  const { width } = useUi();
+  const queryClient = useQueryClient();
+  const workspace = useWorkspace(workspaceId, (snapshot) => ({
+    name: snapshot.projectDisplayName,
+    directory: snapshot.directory,
+    kind: snapshot.projectKind,
+  }));
+  const panel = usePanelState(workspaceId);
+  const state: PanelState | undefined = panel.data;
+  const repo = state?.repo;
+  const configured = repo?.status === "configured";
+  const { card, history } = useMemo(() => splitRuns(state?.runs ?? []), [state?.runs]);
+  const active = card !== undefined && isActiveRun(card);
+  const now = useNow(active || (state?.runs.length ?? 0) > 0, active ? 1_000 : 15_000);
+
+  const refetchPanel = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, "panel", workspaceId] });
+  }, [queryClient, workspaceId]);
+
+  // "Open in panel": the run to show arrives through the client store.
+  const [focusRunId, setFocusRunId] = useState<MaybeRunId>(undefined);
+  useEffect(() => {
+    const take = () => {
+      const runId = takeRunFocus(workspaceId);
+      if (runId) setFocusRunId(runId);
+    };
+    take();
+    return subscribeRunFocus(take);
+  }, [workspaceId, revision]);
+  useEffect(() => {
+    if (revision > 0) refetchPanel();
+  }, [revision, refetchPanel]);
+
+  // Checks: on mount (the daemon caches them for 60 s), after settings changes and on demand.
+  const runChecks = useRpc(runChecksRpc);
+  const [checksRefreshing, setChecksRefreshing] = useState(false);
+  const checks = useQuery({
+    queryKey: [QUERY_ROOT, "checks", workspaceId, repo?.key, repo?.command],
+    queryFn: async () => {
+      const result = await runChecks({ workspaceId });
+      if (!result.ok) throw new Error(result.error.message);
+      return result;
+    },
+    enabled: configured,
+    staleTime: 60_000,
+  });
+  const refreshChecks = async () => {
+    setChecksRefreshing(true);
+    try {
+      const result = await runChecks({ workspaceId, refresh: true });
+      if (result.ok) queryClient.setQueryData([QUERY_ROOT, "checks", workspaceId, repo?.key, repo?.command], result);
+    } finally {
+      setChecksRefreshing(false);
+    }
+  };
+
+  // Gate status: on mount (cached 60 s), after every run, and on demand.
+  const gateStatus = useRpc(gateStatusRpc);
+  const [gateRefreshing, setGateRefreshing] = useState(false);
+  const gateKey = [QUERY_ROOT, "gate", workspaceId];
+  const gate = useQuery({
+    queryKey: gateKey,
+    queryFn: async () => {
+      const result = await gateStatus({ workspaceId });
+      if (!result.ok) throw new Error(result.error.message);
+      return result.gate;
+    },
+    enabled: configured && repo?.hasStatusCommand === true,
+    staleTime: 60_000,
+  });
+  const refreshGate = async () => {
+    setGateRefreshing(true);
+    try {
+      const result = await gateStatus({ workspaceId, refresh: true });
+      if (result.ok) queryClient.setQueryData(gateKey, result.gate);
+    } finally {
+      setGateRefreshing(false);
+    }
+  };
+  const lastActive = useRef<MaybeRunId>(undefined);
+  useEffect(() => {
+    // A run ended: its status command has run, so fetch the gate status again.
+    if (lastActive.current && !active) void queryClient.invalidateQueries({ queryKey: gateKey });
+    lastActive.current = active ? card?.id : undefined;
+  }, [active, card?.id]);
+
+  const runContext: Omit<RunContext, "sent"> = {
+    repo: repo ?? { status: "unconfigured", label: "", hasStatusCommand: false, takesExtraPrompt: false },
+    now,
+    onChanged: refetchPanel,
+    ...(navigation?.openAgent ? { openAgent: (agentId: string) => navigation.openAgent({ agentId }) } : {}),
+  };
+  const sentFor = (runId: string) => state?.sent[runId] ?? [];
+  const historyFocus = focusRunId && focusRunId !== card?.id ? focusRunId : undefined;
+
+  const subtitle = repo
+    ? [repo.label, repo.status === "configured" ? (repo.mode === "command" ? copy.customMode : copy.profileMode(repo.profile)) : undefined]
+        .filter(Boolean)
+        .join(" · ")
+    : (workspace?.name ?? "");
+  const blocked = checks.data?.checks.some((item) => item.level === "blocker") ?? false;
+
+  return (
+    <ScrollView
+      contentContainerStyle={{
+        padding: 12,
+        gap: 12,
+        width: "100%",
+        maxWidth: width === "wide" ? 760 : undefined,
+        alignSelf: "center",
+      }}
+    >
+      <View style={{ gap: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <Text accessibilityRole="header" style={[text.panelTitle, { flex: 1 }]}>
+            {copy.panelTitle}
+          </Text>
+          <IconButton icon="Settings" accessibilityLabel={copy.openSettings} onPress={() => openRepoSettings()} />
+        </View>
+        {subtitle ? <Text style={text.secondary}>{subtitle}</Text> : null}
+      </View>
+
+      {panel.isLoading || workspace === null ? (
+        <Loading />
+      ) : panel.isError && !state ? (
+        <View style={{ gap: 8 }}>
+          <ErrorLine message={copy.loadFailed(panel.error instanceof Error ? panel.error.message : String(panel.error))} />
+          <Button label={copy.tryAgain} icon="RefreshCw" onPress={() => void panel.refetch()} />
+        </View>
+      ) : state && repo ? (
+        <>
+          {panel.isError ? <Text style={text.warning}>{copy.lostContact}</Text> : null}
+          {repo.status === "not-git" ? <NotGitNotice /> : null}
+          {repo.status === "unconfigured" ? <SetupCallToAction directory={repo.checkout ?? workspace.directory} /> : null}
+          {configured && !active ? (
+            <>
+              <SetupStatus
+                {...(checks.data ? { data: checks.data } : {})}
+                {...(checks.error instanceof Error ? { error: checks.error.message } : {})}
+                now={now}
+                refreshing={checksRefreshing || checks.isFetching}
+                onRefresh={() => void refreshChecks()}
+              />
+              <StartArea
+                workspaceId={workspaceId}
+                takesExtraPrompt={repo.takesExtraPrompt}
+                blocked={blocked}
+                checking={checks.isLoading}
+                hasRuns={state.runs.length > 0}
+                onStarted={refetchPanel}
+              />
+            </>
+          ) : null}
+          {configured && repo.hasStatusCommand ? (
+            <GateCard
+              gate={gate.data}
+              loading={gate.isLoading}
+              refreshing={gateRefreshing}
+              statusCommand={repo.statusCommand ?? ""}
+              duringRun={active}
+              now={now}
+              onRefresh={() => void refreshGate()}
+            />
+          ) : null}
+          {card ? <RunCard run={card} context={{ ...runContext, sent: sentFor(card.id) }} /> : null}
+          <HistoryCard runs={history} context={runContext} sentFor={sentFor} {...(historyFocus ? { focusRunId: historyFocus } : {})} />
+        </>
+      ) : null}
+    </ScrollView>
+  );
+}

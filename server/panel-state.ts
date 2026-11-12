@@ -62,6 +62,8 @@ export class PanelStateBuilder {
             ...(entry.profile ? { profile: entry.profile } : {}),
             ...(entry.mode === "profile" || entry.command ? { command: formatCommandLine(baseReviewArgv(entry)) } : {}),
             hasStatusCommand: entry.statusCommand !== undefined,
+            ...(entry.statusCommand ? { statusCommand: formatCommandLine(entry.statusCommand) } : {}),
+            ...(entry.markerFile ? { markerFile: entry.markerFile } : {}),
             takesExtraPrompt: entry.mode === "profile",
           }
         : {

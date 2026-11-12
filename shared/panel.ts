@@ -21,6 +21,10 @@ export const panelRepoSchema = z.object({
   /** The review command as it runs, for display. */
   command: z.string().optional(),
   hasStatusCommand: z.boolean(),
+  /** The status command as it runs, for display. */
+  statusCommand: z.string().optional(),
+  /** The "round running" marker file, relative to the git directory. */
+  markerFile: z.string().optional(),
   /** Profile mode only: custom commands take no extra prompt. */
   takesExtraPrompt: z.boolean(),
 });

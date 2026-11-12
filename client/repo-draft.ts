@@ -97,3 +97,57 @@ export function describeReviewCommand(repo: RepoSettings): string {
   if (repo.mode === "command" && repo.command === undefined) return "No command set";
   return formatCommandLine(baseReviewArgv(repo));
 }
+
+/** Field messages from the spec for what the schema alone does not say. */
+export const FORM_ERRORS = {
+  pathRequired: "Enter the repository's folder.",
+  pathAbsolute: "Enter an absolute path.",
+  pathMissing: "This folder does not exist on this host.",
+  notGit: "This folder is not a git repository.",
+  alreadySetUp: "This repository is already set up. Edit it instead.",
+  profileRequired: "Enter a profile name.",
+  profileSpaces: "Profile names have no spaces.",
+  commandRequired: "Enter the command to run.",
+} as const;
+
+/**
+ * Validates a draft for saving: the spec's required-field messages first, then the settings
+ * schema's own. Returns the settings to store, or one message per field.
+ */
+export function validateRepoDraft(draft: RepoDraft): RepoDraftResult {
+  const errors: Partial<Record<RepoDraftField, string>> = {};
+  if (draft.mode === "profile") {
+    const profile = draft.profile.trim();
+    if (profile === "") errors.profile = FORM_ERRORS.profileRequired;
+    else if (/\s/.test(profile)) errors.profile = FORM_ERRORS.profileSpaces;
+  } else if (draft.command.trim() === "") {
+    errors.command = FORM_ERRORS.commandRequired;
+  }
+  const result = repoFromDraft(draft);
+  if (!result.ok) {
+    for (const [field, message] of Object.entries(result.errors) as [RepoDraftField, string][]) {
+      errors[field] ??= message;
+    }
+  }
+  if (Object.keys(errors).length > 0 || !result.ok) return { ok: false, errors };
+  return result;
+}
+
+/** The message for a typed path the daemon could not use, from its error code and text. */
+export function pathErrorMessage(code: string, message: string): string {
+  if (code === "not_a_git_repo") return /is not a directory/.test(message) ? FORM_ERRORS.pathMissing : FORM_ERRORS.notGit;
+  if (code === "invalid_input") return FORM_ERRORS.pathAbsolute;
+  return message;
+}
+
+/** A warning (not an error) when the profile is not among those found in Entire's settings. */
+export function unknownProfile(draft: RepoDraft, profiles: readonly string[] | undefined): string | undefined {
+  const profile = draft.profile.trim();
+  if (draft.mode !== "profile" || !profile || !profiles || profiles.length === 0) return undefined;
+  return profiles.includes(profile) ? undefined : profile;
+}
+
+/** `Profile: review` or `Custom command`. */
+export function modeSummary(repo: RepoSettings): string {
+  return repo.mode === "command" ? "Custom command" : repo.profile ? `Profile: ${repo.profile}` : "Entire profile";
+}

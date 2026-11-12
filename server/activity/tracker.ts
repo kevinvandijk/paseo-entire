@@ -75,9 +75,13 @@ interface Reviewer extends MatchReviewer {
  */
 type LinkStrength = 1 | 2 | 3;
 
+/** What a link rests on: the owner process, Entire's record by start time, or a session file. */
+type LinkSource = "owner" | "entire-time" | "file";
+
 interface Link {
   linkedBy: "entire-session" | "heuristic";
   strength: LinkStrength;
+  source: LinkSource;
   sessionId?: string;
   transcriptPath?: string;
   /** The model Entire or the session file's head reported. */
@@ -101,6 +105,7 @@ interface HeadEntry {
 /** What the evidence of one poll says a reviewer's link should be. */
 interface Proposal {
   strength: LinkStrength;
+  source: LinkSource;
   linkedBy: Link["linkedBy"];
   sessionId?: string;
   transcriptPath?: string;
@@ -250,6 +255,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     return {
       linkedBy: proposal.linkedBy,
       strength: proposal.strength,
+      source: proposal.source,
       sessionId: proposal.sessionId,
       transcriptPath: proposal.transcriptPath,
       entire: proposal.record,
@@ -341,12 +347,16 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         continue;
       }
       const matched = head ? await match(filePath, head) : undefined;
-      if (status === "final") {
-        if (matched && matched !== "reject") candidates.push(matched);
+      // A head still being written but already complete enough (session metadata, start time) is
+      // a candidate; its model may come later, so it competes as unknown until then.
+      if (matched && matched !== "reject") {
+        candidates.push(matched);
         continue;
       }
-      // Unfinished: could still become a competitor for a pending reviewer.
-      if (!settled && matched !== "reject" && inWindow(head?.startedAtMs)) complete = false;
+      // Too little to judge yet: it could still become a competitor for a pending reviewer.
+      if (status === "partial" && !settled && matched !== "reject" && inWindow(head?.startedAtMs)) {
+        complete = false;
+      }
     }
     return { candidates, complete };
   }
@@ -406,8 +416,9 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     const claimed = (sessionId: string | undefined, transcriptPath: string | undefined) =>
       (sessionId !== undefined && claimedSessions.has(sessionId)) ||
       (transcriptPath !== undefined && claimedPaths.has(transcriptPath));
-    const fromEntire = (record: EntireSessionRecord, strength: LinkStrength): Proposal => ({
+    const fromEntire = (record: EntireSessionRecord, strength: LinkStrength, source: LinkSource): Proposal => ({
       strength,
+      source,
       linkedBy: "entire-session",
       sessionId: record.sessionId,
       transcriptPath: record.transcriptPath ?? log.sessions.get(record.sessionId)?.transcriptPath,
@@ -420,7 +431,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
       const owned = records
         .filter((record) => ownedBy(reviewer, record) && !claimed(record.sessionId, record.transcriptPath))
         .sort((a, b) => (b.startedAtMs ?? 0) - (a.startedAtMs ?? 0));
-      if (owned[0]) propose(reviewer.key, fromEntire(owned[0], 3));
+      if (owned[0]) propose(reviewer.key, fromEntire(owned[0], 3, "owner"));
     }
 
     // 2: a review session of the same agent and model that started just after the reviewer.
@@ -452,7 +463,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
       );
       for (const reviewer of byTime) {
         const candidate = candidates.find((entry) => entry.id === assigned.get(reviewer.key));
-        if (candidate) propose(reviewer.key, fromEntire(candidate.record, 2));
+        if (candidate) propose(reviewer.key, fromEntire(candidate.record, 2, "entire-time"));
       }
     }
 
@@ -461,9 +472,9 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     const fileProposal = (reviewer: Reviewer, file: { sessionId?: string; transcriptPath: string; model?: string }): Proposal => {
       const record = file.sessionId ? recordOf.get(file.sessionId) : undefined;
       if (record && startedDuringRun(record) && !contradicts(reviewer, record)) {
-        return { ...fromEntire(record, 2), transcriptPath: file.transcriptPath, model: record.model ?? file.model };
+        return { ...fromEntire(record, 2, "file"), transcriptPath: file.transcriptPath, model: record.model ?? file.model };
       }
-      return { strength: 1, linkedBy: "heuristic", ...file };
+      return { strength: 1, source: "file", linkedBy: "heuristic", ...file };
     };
     for (const agent of ["codex", "claude-code"] as const) {
       const group = unlinked().filter((reviewer) => normalizeAgentName(reviewer.agent) === agent);
@@ -484,10 +495,11 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         }
         continue;
       }
-      // Not everything is read yet: keep earlier file links that nothing contradicts, add none.
+      // Not everything is read yet: keep earlier file links (corroborated by Entire or not) that
+      // nothing contradicts, and add none.
       for (const reviewer of group) {
         const link = links.get(reviewer.key);
-        if (link?.strength !== 1 || !link.transcriptPath) continue;
+        if (link?.source !== "file" || !link.transcriptPath) continue;
         if (claimed(link.sessionId, link.transcriptPath) || !allowed(reviewer, link.sessionId)) continue;
         propose(reviewer.key, fileProposal(reviewer, { sessionId: link.sessionId, transcriptPath: link.transcriptPath, model: link.model }));
       }
@@ -517,6 +529,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         continue;
       }
       existing.strength = proposal.strength;
+      existing.source = proposal.source;
       existing.linkedBy = proposal.linkedBy;
       existing.sessionId = proposal.sessionId ?? existing.sessionId;
       existing.transcriptPath ??= proposal.transcriptPath;

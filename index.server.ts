@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createActivityTracker } from "./server/activity";
 import { createReviewEngine } from "./server/engine/create";
 import { resolveRepo } from "./server/git";
 import { createHandlers } from "./server/handlers";
@@ -19,7 +20,7 @@ import { entireSettings } from "./shared/settings";
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(entireSettings);
   let paseo: PaseoApi | undefined;
-  const engine = createReviewEngine({ settings, paseo: () => paseo });
+  const engine = createReviewEngine({ settings, paseo: () => paseo, createActivityTracker });
 
   const handlers = createHandlers({
     workspaceDirectory,

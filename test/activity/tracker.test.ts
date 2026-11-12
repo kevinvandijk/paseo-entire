@@ -366,15 +366,44 @@ describe("createActivityTracker: session file heuristics", () => {
     expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: match });
   });
 
-  it("waits while an unfinished session file could still be a competitor", async () => {
+  it("treats a session file without a model yet as a competitor, not as missing", async () => {
     writeRollout("codex-ready", 1_100);
-    // Session metadata only, no model yet.
+    // Session metadata only, no model yet: a slow first response.
     const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_150, "codex-unfinished");
-    writeJsonl(unfinished, codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150 }).slice(0, 2));
+    const unfinishedStart = codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150, model: "codex-model-b" });
+    writeJsonl(unfinished, unfinishedStart.slice(0, 2));
     const activity = tracker([codexReviewer]);
     expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    // Still ambiguous after it stops changing: no link, rather than a guess.
     clock += 31_000;
+    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    // Its model turns out to be another one: now the other session is clearly the reviewer's.
+    appendJsonl(unfinished, unfinishedStart.slice(2));
     expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-ready" });
+  });
+
+  it("does not pick the session that has a model over an equally close one without, when the reviewer's model is unknown", async () => {
+    const reviewer: ReviewerProcessInfo = { ...codexReviewer, model: undefined };
+    writeRollout("codex-with-model", 1_100);
+    const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_200, "codex-without-model");
+    writeJsonl(unfinished, codexStart({ threadId: "codex-without-model", cwd: sandbox.checkout, offsetMs: 1_200 }).slice(0, 2));
+    const activity = tracker([reviewer]);
+    expect((await activity.poll()).get(reviewer.key)).toEqual({ linkedBy: "none" });
+    clock += 31_000;
+    expect((await activity.poll()).get(reviewer.key)).toEqual({ linkedBy: "none" });
+  });
+
+  it("keeps a session file link that Entire corroborates while discovery is incomplete", async () => {
+    const filePath = writeRollout("codex-corroborated", 1_100);
+    // No owner, and too late to match by start time: only the file ties it to the reviewer.
+    writeEntireState(sandbox.commonDir, { sessionId: "codex-corroborated", agentType: "Codex", worktreePath: sandbox.checkout, transcriptPath: filePath, offsetMs: 30_000 });
+    const activity = tracker([codexReviewer]);
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-corroborated" });
+
+    // A new file that does not say yet what it is makes the next pass incomplete.
+    const unknown = rolloutPath(sandbox.codexHome, RUN_START + 1_300, "codex-not-yet");
+    writeJsonl(unknown, [{ timestamp: at(1_300), type: "event_msg", payload: { type: "task_started" } }]);
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-corroborated" });
   });
 
   it("tells two Codex reviewers apart by model", async () => {
@@ -424,13 +453,13 @@ describe("createActivityTracker: session file heuristics", () => {
     expect(result).toEqual({ linkedBy: "none" });
   });
 
-  it("waits for a Codex rollout's model before linking", async () => {
+  it("links a Codex rollout before its model is written, and keeps it once the model appears", async () => {
     const filePath = rolloutPath(sandbox.codexHome, RUN_START + 1_100, "codex-early");
     writeJsonl(filePath, codexStart({ threadId: "codex-early", cwd: sandbox.checkout, offsetMs: 1_100 }).slice(0, 2));
     const activity = tracker([codexReviewer]);
-    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-early" });
     appendJsonl(filePath, codexStart({ threadId: "codex-early", cwd: sandbox.checkout, offsetMs: 1_100 }).slice(2));
-    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic" });
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", model: "codex-model-a" });
   });
 });
 

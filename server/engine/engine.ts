@@ -825,7 +825,9 @@ export class ReviewEngine {
       for (const [key, result] of results) {
         const reviewer = state.reviewers.find((entry) => entry.key === key);
         if (!reviewer) continue;
+        // A link the tracker dropped takes its activity with it.
         if (result.activity) reviewer.activity = result.activity;
+        else if (result.linkedBy === "none") delete reviewer.activity;
         if (result.sessionId && !reviewer.sessionId) reviewer.sessionId = result.sessionId;
         if (result.model && !reviewer.model) reviewer.model = result.model;
       }

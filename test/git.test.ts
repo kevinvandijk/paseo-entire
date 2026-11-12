@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -17,6 +17,11 @@ describe("repoKeyFrom", () => {
     expect(repoKeyFrom({ commonDir: "/tmp/store.git", coreWorktree: "/tmp/checkout" })).toBe(
       "/tmp/checkout",
     );
+  });
+
+  it("uses the common directory of a bare repository, even one named .git", () => {
+    expect(repoKeyFrom({ commonDir: "/tmp/store/.git", bare: true })).toBe("/tmp/store/.git");
+    expect(repoKeyFrom({ commonDir: "/tmp/store/.git", bare: false })).toBe("/tmp/store");
   });
 
   it("falls back to the common directory when no checkout is recorded", () => {
@@ -58,6 +63,15 @@ describe("resolveRepo", () => {
   let worktree: string;
   const savedEnv = { ...process.env };
 
+  /**
+   * Fixture git commands ignore the developer's global and system config (hooks, templates,
+   * signing), so a global `core.hooksPath` cannot break them. The resolver under test still uses
+   * the production environment.
+   */
+  function fixtureEnvironment(): NodeJS.ProcessEnv {
+    return { ...gitEnvironment(), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  }
+
   function git(cwd: string, ...args: string[]) {
     execFileSync(
       "git",
@@ -69,12 +83,14 @@ describe("resolveRepo", () => {
         "-c",
         "commit.gpgsign=false",
         "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
         "init.defaultBranch=main",
         "-c",
         "protocol.file.allow=always",
         ...args,
       ],
-      { cwd, env: gitEnvironment(), stdio: "pipe" },
+      { cwd, env: fixtureEnvironment(), stdio: "pipe" },
     );
   }
 
@@ -178,6 +194,31 @@ describe("resolveRepo", () => {
 
     expect(await resolveRepo(linked)).toMatchObject({ key: bare, toplevel: linked, isWorktree: true });
     await expect(resolveRepo(bare)).rejects.toMatchObject({ code: "not_a_git_repo" });
+  });
+
+  it("keys a bare repository named .git by itself, not by its parent directory", async () => {
+    const store = path.join(root, "store");
+    const bare = path.join(store, ".git");
+    const linked = path.join(store, "main");
+    mkdirSync(store);
+    git(root, "clone", "--quiet", "--bare", main, bare);
+    git(bare, "worktree", "add", "--quiet", "-b", "store-main", linked);
+
+    expect(await resolveRepo(linked)).toMatchObject({ key: bare, toplevel: linked, commonDir: bare, isWorktree: true });
+    expect((await resolveRepo(path.join(linked, "src"))).key).toBe(bare);
+    // A normal checkout's .git still keys by its checkout.
+    expect((await resolveRepo(main)).key).toBe(main);
+  });
+
+  it("builds fixtures despite a hostile global git config", () => {
+    const hooks = path.join(root, "hostile-hooks");
+    mkdirSync(hooks);
+    writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\nexit 1\n");
+    chmodSync(path.join(hooks, "pre-commit"), 0o755);
+    const globalConfig = path.join(root, "hostile-gitconfig");
+    writeFileSync(globalConfig, `[core]\n\thooksPath = ${hooks}\n[commit]\n\tgpgsign = true\n`);
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    expect(() => makeRepo(path.join(root, "hostile-repo"))).not.toThrow();
   });
 
   it("ignores inherited variables that point git elsewhere or stop discovery", async () => {

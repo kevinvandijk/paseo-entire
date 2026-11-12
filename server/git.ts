@@ -83,6 +83,8 @@ export interface CommonDirFacts {
   commonDir: string;
   /** `core.worktree` from the common directory's config, as written there. */
   coreWorktree?: string;
+  /** `core.bare` from the common directory's config. */
+  bare?: boolean;
 }
 
 /**
@@ -90,24 +92,34 @@ export interface CommonDirFacts {
  * checkout and every linked worktree get the same key:
  *
  * - `core.worktree` recorded in the common directory (submodules): that checkout.
- * - A common directory named `.git`: the checkout that contains it.
- * - Otherwise (bare repositories, `--separate-git-dir`): the common directory itself. Git does not
- *   record where such a repository's main checkout is (`git worktree list` reports the git
- *   directory as the main worktree too), so a linked worktree cannot find it.
+ * - A bare repository: the common directory itself, even when it is named `.git` (a bare
+ *   repository at `store/.git` with linked worktrees has no main checkout at `store`).
+ * - A non-bare common directory named `.git`: the checkout that contains it.
+ * - Otherwise (`--separate-git-dir`): the common directory itself. Git does not record where such
+ *   a repository's main checkout is (`git worktree list` reports the git directory as the main
+ *   worktree too), so a linked worktree cannot find it.
  */
-export function repoKeyFrom({ commonDir, coreWorktree }: CommonDirFacts): string {
+export function repoKeyFrom({ commonDir, coreWorktree, bare }: CommonDirFacts): string {
   if (coreWorktree) return path.resolve(commonDir, coreWorktree);
+  if (bare) return commonDir;
   return path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir;
 }
 
-async function readCoreWorktree(cwd: string, commonDir: string): Promise<string | undefined> {
+/** One value from the common directory's own config file; undefined when it is not set. */
+async function readCommonConfig(
+  cwd: string,
+  commonDir: string,
+  key: string,
+  type?: "bool",
+): Promise<string | undefined> {
   try {
     const value = await git(cwd, [
       "config",
       "--file",
       path.join(commonDir, "config"),
+      ...(type ? [`--type=${type}`] : []),
       "--get",
-      "core.worktree",
+      key,
     ]);
     return value.trim() || undefined;
   } catch (error) {
@@ -156,8 +168,10 @@ export async function resolveRepo(cwd: string): Promise<RepoLocation> {
   ]);
 
   let coreWorktree: string | undefined;
+  let bare: boolean;
   try {
-    coreWorktree = await readCoreWorktree(cwd, realCommonDir);
+    coreWorktree = await readCommonConfig(cwd, realCommonDir, "core.worktree");
+    bare = (await readCommonConfig(cwd, realCommonDir, "core.bare", "bool")) === "true";
   } catch (error) {
     if (isMissingGit(error)) {
       throw new RepoResolveError("git_unavailable", "git was not found on the daemon's PATH.");
@@ -167,7 +181,7 @@ export async function resolveRepo(cwd: string): Promise<RepoLocation> {
   }
 
   return {
-    key: await realpathOrResolved(repoKeyFrom({ commonDir: realCommonDir, coreWorktree })),
+    key: await realpathOrResolved(repoKeyFrom({ commonDir: realCommonDir, coreWorktree, bare })),
     toplevel: realToplevel,
     gitDir: realGitDir,
     commonDir: realCommonDir,

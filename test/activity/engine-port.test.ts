@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createActivityTracker } from "../../server/activity";
-import type { ActivityTrackerFactory, ReviewerProcessInfo } from "../../server/engine/activity-port";
+import { type ActivityTrackerFactory, type ReviewerProcessInfo, applyActivityResult } from "../../server/engine/activity-port";
 import { COMMIT, RUN_START, at, codexStart, createSandbox, rolloutPath, writeJsonl, type Sandbox } from "./fixtures";
 
 let sandbox: Sandbox;
@@ -30,5 +30,30 @@ describe("the activity tracker behind the engine's port", () => {
     expect(result).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-port" });
     expect(result?.activity?.summary).toBe("Starting");
     tracker.close();
+  });
+});
+
+describe("merging tracker results into reviewers", () => {
+  const activity = { summary: "Thinking", updatedAt: at(1_000) };
+
+  it("follows the tracker's evidence for ids it set", () => {
+    const ids = new Map<string, string>();
+    const reviewer: { key: string; sessionId?: string; activity?: typeof activity; model?: string } = { key: "codex:m" };
+    applyActivityResult(reviewer, { linkedBy: "heuristic", sessionId: "s1", activity, model: "m-1" }, ids);
+    expect(reviewer).toEqual({ key: "codex:m", sessionId: "s1", activity, model: "m-1" });
+    applyActivityResult(reviewer, { linkedBy: "entire-session", sessionId: "s2", activity }, ids);
+    expect(reviewer.sessionId).toBe("s2");
+    applyActivityResult(reviewer, { linkedBy: "none" }, ids);
+    expect(reviewer).toEqual({ key: "codex:m", model: "m-1" });
+    expect(ids.size).toBe(0);
+  });
+
+  it("never replaces or clears a session id from Entire's records", () => {
+    const ids = new Map<string, string>();
+    const reviewer = { key: "codex:m", sessionId: "from-manifest" };
+    applyActivityResult(reviewer, { linkedBy: "heuristic", sessionId: "other", activity }, ids);
+    expect(reviewer.sessionId).toBe("from-manifest");
+    applyActivityResult(reviewer, { linkedBy: "none" }, ids);
+    expect(reviewer.sessionId).toBe("from-manifest");
   });
 });

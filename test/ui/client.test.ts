@@ -422,3 +422,162 @@ describe("settings form save guard", () => {
     expect(guard.saving).toBe(false);
   });
 });
+
+describe("review round 1 regressions", () => {
+  it("shows problems on every terminal card, right after the outcome", async () => {
+    const { finishedSections } = await import("../../client/run-view");
+    const problems = [{ code: "processes-survived", severity: "warning" as const, title: "Processes may still be running" }];
+    expect(finishedSections(run({ phase: "stopped", problems }))).toEqual(["stopped", "problems", "reviewers", "notes"]);
+    expect(finishedSections(run({ phase: "failed", problems }))).toEqual(["failure", "problems", "output", "actions", "notes"]);
+    expect(finishedSections(doneRun({ problems }))).toEqual(["verdict", "problems", "reviewers", "browse", "notes"]);
+    expect(finishedSections(run({ phase: "stopped" }))).not.toContain("problems");
+    const row = projectRun(run({ phase: "stopped", problems, endedAt: iso(42_000) }), iso(42_000));
+    expect(rowSummary(row, T0 + 50_000).segments.map((segment) => segment.text)).toEqual(["Entire review stopped", "1 problem", "42s"]);
+  });
+
+  it("keeps the form saving through the folder inspection, so Cancel cannot slip in before the save", async () => {
+    const { submitRepoForm } = await import("../../client/settings-form");
+    const guard = createSaveGuard(() => {});
+    let closed = 0;
+    const close = guard.guard(() => (closed += 1));
+    let finishInspection!: () => void;
+    const saves: unknown[] = [];
+    const location = { key: "/tmp/example-repo", toplevel: "/tmp/example-repo", gitDir: "/tmp/example-repo/.git", commonDir: "/tmp/example-repo/.git", isWorktree: false };
+    const submitting = guard.run(() =>
+      submitRepoForm({
+        target: { kind: "add", path: "" },
+        draft: { mode: "profile", profile: "review", command: "", statusCommand: "", markerFile: "", extraPath: "" },
+        path: "/tmp/example-repo",
+        base: { values: { repos: {} }, revision: "r1" },
+        inspect: () =>
+          new Promise((resolve) => {
+            finishInspection = () => resolve({ inspection: { repo: location, label: "acme/api", profiles: ["review"], entireSettingsFound: true } });
+          }),
+        save: async (values, revision) => {
+          saves.push([values, revision]);
+          return true;
+        },
+      }),
+    );
+    await Promise.resolve();
+    expect(guard.saving).toBe(true);
+    close();
+    expect(closed).toBe(0);
+    finishInspection();
+    expect(await submitting).toMatchObject({ kind: "saved", key: "/tmp/example-repo" });
+    expect(saves).toHaveLength(1);
+    close();
+    expect(closed).toBe(1);
+  });
+
+  it("validates only the fields the form shows, and shows the optional gate fields in both modes", async () => {
+    const { submitRepoForm, visibleFields } = await import("../../client/settings-form");
+    expect(visibleFields("profile")).toEqual(["mode", "profile", "statusCommand", "markerFile", "extraPath"]);
+    expect(visibleFields("command")).toEqual(["mode", "command", "statusCommand", "markerFile", "extraPath"]);
+    const base = { values: { repos: { "/tmp/example-repo": { mode: "profile" as const, profile: "review", extraPath: [] } } }, revision: "r1" };
+    const submit = (draft: Partial<RepoDraftInput>) =>
+      submitRepoForm({
+        target: { kind: "edit", key: "/tmp/example-repo" },
+        draft: { mode: "profile", profile: "review", command: "", statusCommand: "", markerFile: "", extraPath: "", ...draft },
+        path: "/tmp/example-repo",
+        base,
+        inspect: async () => ({ error: "unused" }),
+        save: async () => true,
+      });
+    // The custom command is hidden in profile mode: an unfinished one never blocks the save.
+    expect(await submit({ command: "'unterminated" })).toMatchObject({ kind: "saved" });
+    // A bad marker is shown in both modes, so it is reported where the person can fix it.
+    const invalid = await submit({ markerFile: "../lock" });
+    expect(invalid).toMatchObject({ kind: "invalid", errors: { markerFile: 'The path cannot contain "..".' } });
+    for (const field of Object.keys((invalid as { errors: object }).errors)) expect(visibleFields("profile")).toContain(field);
+  });
+
+  it("saves against the reloaded revision and values, and reports a failed save", async () => {
+    const { submitRepoForm } = await import("../../client/settings-form");
+    const saves: [unknown, string][] = [];
+    const reloaded = {
+      values: { repos: { "/tmp/example-repo": { mode: "profile" as const, profile: "old", extraPath: [], label: "acme/api" }, "/tmp/other": { mode: "profile" as const, profile: "x", extraPath: [] } } },
+      revision: "r2",
+    };
+    const outcome = await submitRepoForm({
+      target: { kind: "edit", key: "/tmp/example-repo" },
+      draft: { mode: "profile", profile: "review", command: "", statusCommand: "", markerFile: "", extraPath: "" },
+      path: "/tmp/example-repo",
+      base: reloaded,
+      inspect: async () => ({ error: "unused" }),
+      save: async (values, revision) => {
+        saves.push([values, revision]);
+        return false;
+      },
+    });
+    expect(outcome).toEqual({ kind: "failed" });
+    expect(saves).toEqual([
+      [
+        {
+          repos: {
+            "/tmp/example-repo": { mode: "profile", profile: "review", extraPath: [], label: "acme/api" },
+            "/tmp/other": { mode: "profile", profile: "x", extraPath: [] },
+          },
+        },
+        "r2",
+      ],
+    ]);
+  });
+
+  it("keys checks and gate results by the settings signature and refreshes after a change", async () => {
+    const { settingsChanged, settingsQueryKey } = await import("../../client/query-keys");
+    expect(settingsQueryKey("checks", "ws", "abc")).not.toEqual(settingsQueryKey("checks", "ws", "def"));
+    expect(settingsQueryKey("gate", "ws", "abc")).not.toEqual(settingsQueryKey("checks", "ws", "abc"));
+    expect(settingsChanged(undefined, "abc")).toBe(false);
+    expect(settingsChanged("abc", "abc")).toBe(false);
+    expect(settingsChanged("abc", "def")).toBe(true);
+  });
+
+  it("pages through the agent directory and finds the default recipient on its own", async () => {
+    const { loadWorkspaceAgents } = await import("../../client/agents");
+    const agent = (id: string, workspaceId = "ws-example", status = "idle") => ({
+      agent: { id, workspaceId, title: id, provider: "claude", model: null, status, updatedAt: iso(0) },
+    });
+    const pages: Record<string, { entries: ReturnType<typeof agent>[]; pageInfo: { nextCursor: string | null } }> = {
+      first: { entries: [agent("a"), agent("x", "ws-other")], pageInfo: { nextCursor: "second" } },
+      second: { entries: [agent("b"), agent("c", "ws-example", "closed")], pageInfo: { nextCursor: null } },
+    };
+    const loaded = await loadWorkspaceAgents({
+      workspaceId: "ws-example",
+      defaultAgentId: "starter",
+      fetchPage: async (cursor) => pages[cursor ?? "first"]!,
+      fetchAgent: async (id) => agent(id).agent,
+    });
+    expect(loaded.map((entry) => entry.id)).toEqual(["a", "b", "starter"]);
+    await expect(
+      loadWorkspaceAgents({ workspaceId: "ws-example", fetchPage: async () => Promise.reject(new Error("offline")) }),
+    ).rejects.toThrow("offline");
+  });
+
+  it("lets every panel of a workspace observe a focus request, each once", async () => {
+    const { pendingRunFocus, requestRunFocus, FOCUS_REQUEST_TTL_MS } = await import("../../client/store");
+    requestRunFocus("ws-focus", "run-7", 1_000);
+    const explorer = pendingRunFocus("ws-focus", 0, 1_500);
+    const tab = pendingRunFocus("ws-focus", 0, 1_600);
+    expect(explorer?.runId).toBe("run-7");
+    expect(tab?.runId).toBe("run-7");
+    expect(pendingRunFocus("ws-focus", explorer!.seq, 1_700)).toBeUndefined();
+    expect(pendingRunFocus("ws-focus", 0, 1_000 + FOCUS_REQUEST_TTL_MS + 1)).toBeUndefined();
+    expect(pendingRunFocus("ws-elsewhere", 0, 1_500)).toBeUndefined();
+  });
+
+  it("ranks candidates by start time only, so an unknown model is not passed over for a distant match", async () => {
+    const { assignByStartTime } = await import("../../server/activity/link");
+    const assigned = assignByStartTime(
+      [{ key: "codex:a", agent: "codex", startedAtMs: 0, model: "model-a" }],
+      [
+        { id: "unknown-model", agent: "codex", startedAtMs: 100 },
+        { id: "same-model", agent: "codex", startedAtMs: 2_000, model: "model-a" },
+      ],
+      { beforeMs: 1_500, afterMs: 3_000 },
+    );
+    expect(assigned.get("codex:a")).toBe("unknown-model");
+  });
+});
+
+type RepoDraftInput = import("../../client/repo-draft").RepoDraft;

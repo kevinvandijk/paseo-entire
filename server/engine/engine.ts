@@ -10,6 +10,7 @@ import {
   type ActivityTracker,
   type ActivityTrackerFactory,
   type ReviewerProcessInfo,
+  applyActivityResult,
   noActivityTracker,
 } from "./activity-port";
 import { type CheckoutChange, type CheckoutState, compareCheckouts } from "./checkout";
@@ -128,6 +129,8 @@ interface RunRecord {
   trackerBusy: boolean;
   /** Each reviewer's process tree, by reviewer key, from the latest observation. */
   reviewerPids: Map<string, number[]>;
+  /** Session ids that came from the activity tracker (not from Entire's records), by reviewer key. */
+  trackerSessionIds: Map<string, string>;
   outputQueue: Promise<void>;
   reviewerOutputs: Map<string, string>;
   changedPaths: string[];
@@ -416,6 +419,7 @@ export class ReviewEngine {
       identities: new Map(),
       trackerBusy: false,
       reviewerPids: new Map(),
+      trackerSessionIds: new Map(),
       outputQueue: Promise.resolve(),
       reviewerOutputs: new Map(),
       changedPaths: [],
@@ -825,11 +829,7 @@ export class ReviewEngine {
       for (const [key, result] of results) {
         const reviewer = state.reviewers.find((entry) => entry.key === key);
         if (!reviewer) continue;
-        // A link the tracker dropped takes its activity with it.
-        if (result.activity) reviewer.activity = result.activity;
-        else if (result.linkedBy === "none") delete reviewer.activity;
-        if (result.sessionId && !reviewer.sessionId) reviewer.sessionId = result.sessionId;
-        if (result.model && !reviewer.model) reviewer.model = result.model;
+        applyActivityResult(reviewer, result, record.trackerSessionIds);
       }
     } catch (error) {
       console.error("Reading reviewer activity failed", error);

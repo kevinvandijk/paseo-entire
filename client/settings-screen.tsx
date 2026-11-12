@@ -27,19 +27,18 @@ import {
   pathErrorMessage,
   repoFromDraft,
   unknownProfile,
-  validateRepoDraft,
 } from "./repo-draft";
 import { createSaveGuard } from "./save-guard";
+import { type FormBase, type FormErrors, type FormTarget, type InspectOutcome, submitRepoForm } from "./settings-form";
 import { subscribeSetup, takeSetup } from "./store";
 import { Button, ErrorLine, TextButton, UiProvider, useText, useUi } from "./ui-kit";
 import { ENTIRE_DOCS_URL } from "./panel/setup";
 
 type SettingsSchema = typeof entireSettings.schema;
 type ReadySettings = Extract<SettingsState<SettingsSchema>, { status: "ready" }>;
-type MaybeText = string | null;
-type FormTarget = { kind: "add"; path: string } | { kind: "edit"; key: string };
 type MaybeTarget = FormTarget | null;
 type MaybeInspection = RepoInspection | null;
+type MaybeBase = FormBase | null;
 
 const MODE_OPTIONS: readonly { label: string; value: ReviewMode }[] = [
   { label: copy.settings.entireProfile, value: "profile" },
@@ -60,6 +59,9 @@ function SettingsBody() {
   const settings = useSettings(entireSettings);
   const text = useText();
   const [target, setTarget] = useState<MaybeTarget>(null);
+  // The last ready values: an open form stays mounted, draft and all, while the settings reload.
+  const lastReady = useRef<MaybeBase>(null);
+  if (settings.status === "ready") lastReady.current = { values: settings.values, revision: settings.revision };
 
   // "Set up this repository" from the panel hands its folder over through the client store.
   useEffect(() => {
@@ -71,6 +73,18 @@ function SettingsBody() {
     return subscribeSetup(take);
   }, []);
 
+  if (target && lastReady.current) {
+    return (
+      <RepoForm
+        key={target.kind === "add" ? `add:${target.path}` : `edit:${target.key}`}
+        target={target}
+        ready={lastReady.current}
+        settings={settings}
+        onClose={() => setTarget(null)}
+        onEdit={(key) => setTarget({ kind: "edit", key })}
+      />
+    );
+  }
   if (settings.status === "loading") return <Text style={text.secondary}>{copy.settings.loading}</Text>;
   if (settings.status !== "ready") {
     return (
@@ -89,20 +103,17 @@ function SettingsBody() {
       </SettingsSection>
     );
   }
-  if (target) {
-    return <RepoForm key={target.kind === "add" ? `add:${target.path}` : `edit:${target.key}`} target={target} settings={settings} onClose={() => setTarget(null)} onEdit={(key) => setTarget({ kind: "edit", key })} />;
-  }
   return <RepoList settings={settings} onAdd={() => setTarget({ kind: "add", path: "" })} onEdit={(key) => setTarget({ kind: "edit", key })} />;
 }
 
-function repoLabelFor(settings: ReadySettings, key: string): string {
-  return settings.values.repos[key]?.label || key.split("/").filter(Boolean).at(-1) || key;
+function repoLabelFor(values: FormBase["values"], key: string): string {
+  return values.repos[key]?.label || key.split("/").filter(Boolean).at(-1) || key;
 }
 
 function RepoList({ settings, onAdd, onEdit }: { settings: ReadySettings; onAdd(): void; onEdit(key: string): void }) {
   const text = useText();
   const keys = useMemo(
-    () => Object.keys(settings.values.repos).sort((a, b) => repoLabelFor(settings, a).localeCompare(repoLabelFor(settings, b))),
+    () => Object.keys(settings.values.repos).sort((a, b) => repoLabelFor(settings.values, a).localeCompare(repoLabelFor(settings.values, b))),
     [settings],
   );
   return (
@@ -115,7 +126,7 @@ function RepoList({ settings, onAdd, onEdit }: { settings: ReadySettings; onAdd(
             return (
               <SettingsAction
                 key={key}
-                label={repoLabelFor(settings, key)}
+                label={repoLabelFor(settings.values, key)}
                 hint={`${displayPath(key, { home: homeOf(key) })} · ${modeSummary(repo)}`}
                 actionLabel={copy.settings.edit}
                 onPress={() => onEdit(key)}
@@ -145,12 +156,15 @@ function RepoList({ settings, onAdd, onEdit }: { settings: ReadySettings; onAdd(
 
 function RepoForm({
   target,
+  ready,
   settings,
   onClose,
   onEdit,
 }: {
   target: FormTarget;
-  settings: ReadySettings;
+  /** The latest ready settings values and revision. */
+  ready: FormBase;
+  settings: SettingsState<SettingsSchema>;
   onClose(): void;
   onEdit(key: string): void;
 }) {
@@ -159,53 +173,58 @@ function RepoForm({
   const toast = useToast();
   const inspect = useRpc(inspectRepoRpc);
   const pathInput = useRef<SettingsInputHandle>(null);
-  // The revision the form opened with, so a save never overwrites newer changes.
-  const [base] = useState(() => ({ values: settings.values, revision: settings.revision }));
+  // The values and revision the draft saves against: those the form opened with, until the
+  // person reloads, so a save never overwrites changes it has not seen.
+  const [base, setBase] = useState<FormBase>(() => ready);
+  const rebaseRequested = useRef(false);
+  useEffect(() => {
+    if (!rebaseRequested.current || settings.status !== "ready") return;
+    rebaseRequested.current = false;
+    setBase(ready);
+  }, [settings.status, ready]);
   const editing = target.kind === "edit";
   const [path, setPath] = useState(target.kind === "add" ? target.path : target.key);
   const [draft, setDraft] = useState<RepoDraft>(() => {
     const existing = editing ? base.values.repos[target.key] : undefined;
     return draftFromRepo(existing ?? repoSettingsSchema.parse({}));
   });
-  const [errors, setErrors] = useState<Partial<Record<RepoDraftField | "path", string>>>({});
+  const [errors, setErrors] = useState<FormErrors>({});
   const [inspection, setInspection] = useState<MaybeInspection>(null);
   const [saving, setSaving] = useState(false);
-  // Closing or discarding waits for a pending save, so it cannot persist a discarded draft.
+  // Closing or discarding waits for a pending save (inspection included), so it cannot persist
+  // a discarded draft.
   const [saveGuard] = useState(() => createSaveGuard(setSaving));
   const busy = saving || settings.saving;
   const close = saveGuard.guard(onClose);
   const [removing, setRemoving] = useState(false);
-  const [saveError, setSaveError] = useState<MaybeText>(null);
+  // The error itself is read live from the settings state, which the save just updated.
+  const [saveFailed, setSaveFailed] = useState(false);
+  const saveError = saveFailed ? (settings.saveError ?? copy.settings.saveFailed) : null;
 
-  const runInspection = useCallback(
-    async (value: string): Promise<{ inspection: RepoInspection } | { error: string } | undefined> => {
+  const inspectPath = useCallback(
+    async (value: string): Promise<InspectOutcome> => {
       const trimmed = value.trim();
-      if (!trimmed) return undefined;
-      let outcome: { inspection: RepoInspection } | { error: string };
-      if (!trimmed.startsWith("/")) {
-        outcome = { error: FORM_ERRORS.pathAbsolute };
-      } else {
-        try {
-          const result = await inspect({ path: trimmed });
-          outcome = result.ok
-            ? { inspection: result.inspection }
-            : { error: pathErrorMessage(result.error.code, result.error.message) };
-        } catch (failure) {
-          outcome = { error: failure instanceof Error ? failure.message : String(failure) };
-        }
+      if (!trimmed.startsWith("/")) return { error: FORM_ERRORS.pathAbsolute };
+      try {
+        const result = await inspect({ path: trimmed });
+        return result.ok ? { inspection: result.inspection } : { error: pathErrorMessage(result.error.code, result.error.message) };
+      } catch (failure) {
+        return { error: failure instanceof Error ? failure.message : String(failure) };
       }
-      if ("inspection" in outcome) {
-        setInspection(outcome.inspection);
-        setErrors(({ path: _path, ...rest }) => rest);
-      } else {
-        const message = outcome.error;
-        setInspection(null);
-        setErrors((current) => ({ ...current, path: message }));
-      }
-      return outcome;
     },
     [inspect],
   );
+
+  const showInspection = useCallback((outcome: InspectOutcome) => {
+    if ("inspection" in outcome) {
+      setInspection(outcome.inspection);
+      setErrors(({ path: _path, ...rest }) => rest);
+    } else {
+      const message = outcome.error;
+      setInspection(null);
+      setErrors((current) => ({ ...current, path: message }));
+    }
+  }, []);
 
   // SettingsInput has no blur event: inspect once typing pauses (and on Save).
   useEffect(() => {
@@ -213,9 +232,17 @@ function RepoForm({
       setInspection(null);
       return undefined;
     }
-    const timer = setTimeout(() => void runInspection(path), 600);
-    return () => clearTimeout(timer);
-  }, [path, runInspection]);
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void inspectPath(path).then((outcome) => {
+        if (!cancelled) showInspection(outcome);
+      });
+    }, 600);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [path, inspectPath, showInspection]);
 
   // A prefilled folder that is already set up opens that repository's form instead.
   useEffect(() => {
@@ -228,45 +255,38 @@ function RepoForm({
 
   const save = async () => {
     if (saveGuard.saving) return;
-    setSaveError(null);
-    const validated = validateRepoDraft(draft);
-    const nextErrors: Partial<Record<RepoDraftField | "path", string>> = validated.ok ? {} : { ...validated.errors };
-    let key = editing ? target.key : undefined;
-    let label = editing ? base.values.repos[target.key]?.label : undefined;
-    if (!editing) {
-      const outcome = path.trim() ? await runInspection(path) : undefined;
-      if (!outcome) nextErrors.path = FORM_ERRORS.pathRequired;
-      else if ("error" in outcome) nextErrors.path = outcome.error;
-      else if (repoSettingsFor(base.values, outcome.inspection.repo.key)) nextErrors.path = FORM_ERRORS.alreadySetUp;
-      else {
-        key = outcome.inspection.repo.key;
-        label = outcome.inspection.label;
-      }
-    } else if (inspection) {
-      label = inspection.label;
+    setSaveFailed(false);
+    const outcome = await saveGuard.run(() =>
+      submitRepoForm({ target, draft, path, base, inspection, inspect: inspectPath, save: settings.save }),
+    );
+    if (outcome.inspection) showInspection({ inspection: outcome.inspection });
+    if (outcome.kind === "invalid") {
+      setErrors(outcome.errors);
+      return;
     }
-    setErrors(nextErrors);
-    if (!validated.ok || Object.keys(nextErrors).length > 0 || !key) return;
-    const values = { ...base.values, repos: { ...base.values.repos, [key]: { ...validated.repo, ...(label ? { label } : {}) } } };
-    if (await saveGuard.run(() => settings.save(values, base.revision))) {
+    setErrors({});
+    if (outcome.kind === "saved") {
       toast.show(copy.settings.saved, { variant: "success" });
       onClose();
     } else {
-      setSaveError(settings.saveError ?? "The settings could not be saved.");
+      setSaveFailed(true);
     }
   };
 
+  const reload = async () => {
+    rebaseRequested.current = true;
+    setSaveFailed(false);
+    await settings.reload();
+  };
+
   const remove = async () => {
-    if (!editing) return;
+    if (!editing || saveGuard.saving) return;
     const repos = { ...base.values.repos };
     delete repos[target.key];
-    if (await saveGuard.run(() => settings.save({ ...base.values, repos }, base.revision))) {
-      setRemoving(false);
-      onClose();
-    } else {
-      setRemoving(false);
-      setSaveError(settings.saveError ?? "The settings could not be saved.");
-    }
+    const saved = await saveGuard.run(() => settings.save({ ...base.values, repos }, base.revision));
+    setRemoving(false);
+    if (saved) onClose();
+    else setSaveFailed(true);
   };
 
   const preview = useMemo(() => {
@@ -274,7 +294,7 @@ function RepoForm({
     return result.ok ? describeReviewCommand(result.repo) : null;
   }, [draft]);
   const unknown = unknownProfile(draft, inspection?.profiles);
-  const label = editing ? repoLabelFor(settings, target.key) : (inspection?.label ?? "");
+  const label = editing ? repoLabelFor(base.values, target.key) : (inspection?.label ?? "");
   const home = homeOf(path);
 
   return (
@@ -336,39 +356,37 @@ function RepoForm({
               onChangeText={change("profile")}
             />
           ) : (
-            <>
-              <SettingsInput
-                key="command"
-                label={copy.settings.command}
-                hint={copy.settings.commandHint}
-                initialValue={draft.command}
-                placeholder="scripts/review-gate run"
-                disabled={busy}
-                error={errors.command ?? null}
-                onChangeText={change("command")}
-              />
-              <SettingsInput
-                key="status"
-                label={copy.settings.statusCommand}
-                hint={copy.settings.statusCommandHint}
-                initialValue={draft.statusCommand}
-                placeholder="scripts/review-gate status"
-                disabled={busy}
-                error={errors.statusCommand ?? null}
-                onChangeText={change("statusCommand")}
-              />
-              <SettingsInput
-                key="marker"
-                label={copy.settings.marker}
-                hint={copy.settings.markerHint}
-                initialValue={draft.markerFile}
-                placeholder="review-gate/lock"
-                disabled={busy}
-                error={errors.markerFile ?? null}
-                onChangeText={change("markerFile")}
-              />
-            </>
+            <SettingsInput
+              key="command"
+              label={copy.settings.command}
+              hint={copy.settings.commandHint}
+              initialValue={draft.command}
+              placeholder="scripts/review-gate run"
+              disabled={busy}
+              error={errors.command ?? null}
+              onChangeText={change("command")}
+            />
           )}
+          <SettingsInput
+            key="status"
+            label={copy.settings.statusCommand}
+            hint={copy.settings.statusCommandHint}
+            initialValue={draft.statusCommand}
+            placeholder="scripts/review-gate status"
+            disabled={busy}
+            error={errors.statusCommand ?? null}
+            onChangeText={change("statusCommand")}
+          />
+          <SettingsInput
+            key="marker"
+            label={copy.settings.marker}
+            hint={copy.settings.markerHint}
+            initialValue={draft.markerFile}
+            placeholder="review-gate/lock"
+            disabled={busy}
+            error={errors.markerFile ?? null}
+            onChangeText={change("markerFile")}
+          />
           <SettingsRow label={copy.settings.commandThatRuns}>
             <Text selectable style={preview ? text.mono : text.secondary}>
               {preview ?? copy.settings.fixToPreview}
@@ -399,7 +417,7 @@ function RepoForm({
       {saveError ? (
         <View style={{ gap: 6 }}>
           <ErrorLine message={saveError} />
-          <Button label={copy.settings.reload} icon="RefreshCw" onPress={() => void settings.reload()} />
+          <Button label={copy.settings.reload} icon="RefreshCw" disabled={busy} onPress={() => void reload()} />
         </View>
       ) : null}
       <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>

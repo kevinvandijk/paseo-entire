@@ -119,10 +119,10 @@ export function describeGateValue(value: unknown): GateValue {
 }
 
 /** The summary bullets for a findings message: `Gate status: fail` plus reasons. */
-export function gateMessageLines(json: unknown): string[] {
+export function gateMessageLines(json: unknown, heading = "Gate status"): string[] {
   const summary = summarizeGate(json);
   if (!summary.recognized) return [];
-  const lines = [`Gate status: ${summary.badge ? summary.badge.label.toLowerCase() : "unknown"}`];
+  const lines = [`${heading}: ${summary.badge ? summary.badge.label.toLowerCase() : "unknown"}`];
   for (const bullet of summary.bullets) lines.push(`- ${bullet}`);
   if (summary.more > 0) lines.push(`- and ${summary.more} more`);
   return lines;

@@ -21,17 +21,32 @@ export function rowBytes(row: TimelineRow): number {
   return Buffer.byteLength(JSON.stringify(row), "utf8");
 }
 
+/** Identities longer than this are cut; the engine's own ids are far shorter. */
+export const MAX_IDENTITY_LENGTH = 200;
+
+/** A timestamp as a canonical ISO string (24 characters), or undefined when it is not one. */
+export function normalizeTime(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : undefined;
+}
+
+function identity(value: string): string {
+  return value.length <= MAX_IDENTITY_LENGTH ? value : value.slice(0, MAX_IDENTITY_LENGTH);
+}
+
 /** A run as its timeline row: a small, bounded projection, never outputs or gate JSON. */
 export function projectRun(run: RunState, updatedAt: string): TimelineRow {
   const terminal = isTerminalPhase(run.phase);
   const verdict = run.verdict || run.judgeSummary ? verdictDisplay(run.verdict) : undefined;
+  const endedAt = normalizeTime(run.endedAt);
   const row: TimelineRow = {
-    runId: run.id,
-    workspaceId: run.workspaceId,
+    runId: identity(run.id),
+    workspaceId: identity(run.workspaceId),
     phase: run.phase === "checking" ? "starting" : run.phase,
-    startedAt: run.startedAt ?? run.createdAt,
-    ...(run.endedAt ? { endedAt: run.endedAt } : {}),
-    updatedAt,
+    startedAt: normalizeTime(run.startedAt) ?? normalizeTime(run.createdAt) ?? new Date(0).toISOString(),
+    ...(endedAt ? { endedAt } : {}),
+    updatedAt: normalizeTime(updatedAt) ?? updatedAt.slice(0, 40),
     reviewers: run.reviewers.slice(0, TIMELINE_LIMITS.reviewers).map((reviewer) => {
       const shown = reviewer.verdict ? verdictDisplay(reviewer.verdict) : undefined;
       const activity = reviewer.status === "running" && reviewer.activity ? activityLabel(reviewer.activity.summary) : undefined;
@@ -41,8 +56,8 @@ export function projectRun(run: RunState, updatedAt: string): TimelineRow {
         ...(activity ? { activity: truncate(activity, TIMELINE_LIMITS.activity) } : {}),
         ...(shown ? { verdict: truncate(shown.value, TIMELINE_LIMITS.verdict), tone: shown.tone } : {}),
         ...(reviewer.findings ? { findings: reviewer.findings.total } : {}),
-        ...(reviewer.startedAt ? { startedAt: reviewer.startedAt } : {}),
-        ...(reviewer.endedAt ? { endedAt: reviewer.endedAt } : {}),
+        ...(normalizeTime(reviewer.startedAt) ? { startedAt: normalizeTime(reviewer.startedAt) } : {}),
+        ...(normalizeTime(reviewer.endedAt) ? { endedAt: normalizeTime(reviewer.endedAt) } : {}),
       };
     }),
     ...(run.judge
@@ -98,7 +113,19 @@ export function fitToBudget(row: TimelineRow, budget = TIMELINE_ROW_BUDGET_BYTES
     if (rowBytes(fitted) <= budget) return fitted;
     fitted = step(fitted);
   }
-  return fitted;
+  return rowBytes(fitted) <= budget ? fitted : minimalRow(fitted);
+}
+
+/** The last resort: identity, phase and times only, which always fits. */
+export function minimalRow(row: TimelineRow): TimelineRow {
+  return {
+    runId: identity(row.runId),
+    workspaceId: identity(row.workspaceId),
+    phase: row.phase.slice(0, 40),
+    startedAt: normalizeTime(row.startedAt) ?? new Date(0).toISOString(),
+    ...(normalizeTime(row.endedAt) ? { endedAt: normalizeTime(row.endedAt) } : {}),
+    ...(normalizeTime(row.updatedAt) ? { updatedAt: normalizeTime(row.updatedAt) } : {}),
+  };
 }
 
 export interface TimelinePublisherDependencies {
@@ -181,7 +208,7 @@ export class TimelinePublisher {
 
   private async publish(runId: string, tracked: TrackedRun, run: RunState, onlyIfDue = false): Promise<boolean> {
     const nowMs = this.deps.now();
-    const row = projectRun(run, new Date(nowMs).toISOString());
+    const row = fitToBudget(projectRun(run, new Date(nowMs).toISOString()));
     const structure = JSON.stringify({
       ...row,
       updatedAt: undefined,

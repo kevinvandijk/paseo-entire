@@ -31,20 +31,36 @@ function emitter() {
   };
 }
 
-const focusRequests = new Map<string, string>();
-const focusEvents = emitter();
+export interface FocusRequest {
+  runId: string;
+  /** Increases with every request, so each panel handles a request once. */
+  seq: number;
+  atMs: number;
+}
 
-/** Asks the workspace's panel to show a run. */
-export function requestRunFocus(workspaceId: string, runId: string): void {
-  focusRequests.set(workspaceId, runId);
+/** A panel opened by the request mounts a moment later; older requests are ignored. */
+export const FOCUS_REQUEST_TTL_MS = 15_000;
+
+const focusRequests = new Map<string, FocusRequest>();
+const focusEvents = emitter();
+let focusSeq = 0;
+
+/** Asks the workspace's panels to show a run. Every mounted (or soon mounted) panel sees it. */
+export function requestRunFocus(workspaceId: string, runId: string, nowMs = Date.now()): void {
+  focusSeq += 1;
+  focusRequests.set(workspaceId, { runId, seq: focusSeq, atMs: nowMs });
   focusEvents.emit();
 }
 
-/** The run the panel should show, once. */
-export function takeRunFocus(workspaceId: string): string | undefined {
-  const runId = focusRequests.get(workspaceId);
-  focusRequests.delete(workspaceId);
-  return runId;
+/**
+ * The latest request for a workspace that a panel has not handled yet: each panel passes the
+ * last sequence number it handled. Requests are not consumed, so two panels of one workspace
+ * (Explorer and a tab) both see it.
+ */
+export function pendingRunFocus(workspaceId: string, handledSeq: number, nowMs = Date.now()): FocusRequest | undefined {
+  const request = focusRequests.get(workspaceId);
+  if (!request || request.seq <= handledSeq || nowMs - request.atMs > FOCUS_REQUEST_TTL_MS) return undefined;
+  return request;
 }
 
 export const subscribeRunFocus = focusEvents.subscribe;

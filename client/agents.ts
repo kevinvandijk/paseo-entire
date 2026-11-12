@@ -51,3 +51,40 @@ export function agentChoices(agents: readonly AgentLike[], workspaceId: string, 
   });
 }
 
+
+export interface AgentPage {
+  entries: readonly { agent: AgentLike }[];
+  pageInfo: { nextCursor: string | null };
+}
+
+/** The directory is paged; stop after this many pages. */
+export const MAX_AGENT_PAGES = 25;
+
+/**
+ * Every open agent of a workspace: pages through the agent directory, and fetches the default
+ * recipient on its own when the pages did not include it. Rejects when the directory cannot be
+ * read, so the modal can tell a failure from a workspace without agents.
+ */
+export async function loadWorkspaceAgents(options: {
+  workspaceId: string;
+  defaultAgentId?: string;
+  fetchPage(cursor?: string): Promise<AgentPage>;
+  fetchAgent?(agentId: string): Promise<AgentLike | null>;
+}): Promise<AgentLike[]> {
+  const found = new Map<string, AgentLike>();
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_AGENT_PAGES; page += 1) {
+    const result = await options.fetchPage(cursor);
+    for (const entry of result.entries) {
+      const agent = entry.agent;
+      if (agent.workspaceId === options.workspaceId && agent.status !== "closed" && !agent.archivedAt) found.set(agent.id, agent);
+    }
+    if (!result.pageInfo.nextCursor) break;
+    cursor = result.pageInfo.nextCursor;
+  }
+  if (options.defaultAgentId && !found.has(options.defaultAgentId) && options.fetchAgent) {
+    const agent = await options.fetchAgent(options.defaultAgentId).catch(() => null);
+    if (agent && agent.workspaceId === options.workspaceId && agent.status !== "closed" && !agent.archivedAt) found.set(agent.id, agent);
+  }
+  return [...found.values()];
+}

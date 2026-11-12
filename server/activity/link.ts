@@ -56,8 +56,9 @@ interface Pair {
   distance: number;
 }
 
+/** Closest start first. Models only rule pairs out (see `clearlyBetter`), so they do not rank. */
 function rank(a: Pair, b: Pair): number {
-  return b.model - a.model || a.distance - b.distance;
+  return a.distance - b.distance;
 }
 
 /**

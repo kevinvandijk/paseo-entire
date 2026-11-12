@@ -13,10 +13,18 @@ export interface FindingsMessageInput {
   detail: RunDetail;
   repoLabel: string;
   gate?: GateState | null;
+  /**
+   * `run`: the status the run recorded when it ended. `current`: the gate's status now, which may
+   * be newer than the run, so the message says when it was checked.
+   */
+  gateSource?: "run" | "current";
   note?: string;
   /** Formats the run's time; defaults to the daemon's locale and time zone. */
   formatTime?: (iso: string) => string;
 }
+
+/** Budgets per section, so no one section can crowd out the reviewers' findings. */
+export const SECTION_LIMITS = { note: 4_000, judge: 4_000, line: 500, problems: 10 } as const;
 
 function defaultTime(iso: string): string {
   return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(
@@ -28,47 +36,59 @@ function shortenNotice(handle: string | undefined): string {
   return handle ? `[Shortened. Full text: ${findingsCommand(handle)}]` : "[Shortened.]";
 }
 
+function capText(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 2).trimEnd()} …`;
+}
+
 /**
  * The message "Send findings to agent" sends: plain Markdown, reviewer text verbatim, plugin
- * lines in English. Sections without data are left out.
+ * lines in English. Sections without data are left out. Every section has a budget, reviewer
+ * outputs share what is left, and the whole message never exceeds `MESSAGE_LIMIT`.
  */
 export function buildFindingsMessage(input: FindingsMessageInput): string {
   const { run, detail } = input;
   const formatTime = input.formatTime ?? defaultTime;
+  const notice = shortenNotice(run.findingsHandle);
 
   const head: string[] = [];
   const scope = run.scope ? `, ${run.scope.branch} vs ${run.scope.base}` : "";
   const when = run.startedAt ?? run.createdAt;
-  head.push(`Entire review of ${input.repoLabel}${scope} (${formatTime(when)})`);
-  head.push(`Verdict: ${verdictDisplay(run.verdict).value}`);
+  head.push(capText(`Entire review of ${input.repoLabel}${scope} (${formatTime(when)})`, SECTION_LIMITS.line));
+  head.push(`Verdict: ${capText(verdictDisplay(run.verdict).value, SECTION_LIMITS.line)}`);
   const judgeText = detail.judgeText ?? run.judgeSummary;
   if (judgeText) {
     const judge = run.judge ? agentLabel(run.judge.agent, run.judge.model) : "";
-    head.push(`Judge${judge ? ` (${judge})` : ""}: ${judgeText.trim()}`);
+    head.push(capText(`Judge${judge ? ` (${judge})` : ""}: ${judgeText.trim()}`, SECTION_LIMITS.judge));
   }
 
   const reviewers = run.reviewers
     .map((reviewer) => ({
-      title: `## ${reviewerLabel(reviewer)}: ${verdictDisplay(reviewer.verdict).value}`,
+      title: capText(`## ${reviewerLabel(reviewer)}: ${verdictDisplay(reviewer.verdict).value}`, SECTION_LIMITS.line),
       output: (detail.reviewerOutputs[reviewer.key] ?? "").trim(),
     }))
     .filter((section) => section.output.length > 0);
 
   const tail: string[][] = [];
-  const gate = input.gate?.json !== undefined ? gateMessageLines(input.gate.json) : [];
-  if (gate.length > 0) tail.push(gate);
-  if (run.problems.length > 0) {
-    tail.push([
-      "Problems noticed by Entire Reviews:",
-      ...run.problems.map((problem) => {
-        const paths = problem.paths && problem.paths.length > 0 ? `: ${problem.paths.slice(0, 10).join(", ")}${problem.paths.length > 10 ? `, and ${problem.paths.length - 10} more` : ""}` : "";
-        return `- ${problem.title}${paths}`;
-      }),
-    ]);
+  if (input.gate?.json !== undefined) {
+    const checked = input.gateSource === "current" && input.gate.checkedAt ? formatTime(input.gate.checkedAt) : undefined;
+    const heading = input.gateSource === "current" ? `Current gate status${checked ? ` (checked ${checked})` : ""}` : "Gate status";
+    const gate = gateMessageLines(input.gate.json, heading).map((line) => capText(line, SECTION_LIMITS.line));
+    if (gate.length > 0) tail.push(gate);
   }
-  if (run.findingsHandle) tail.push([`Full findings: ${findingsCommand(run.findingsHandle)}`]);
+  if (run.problems.length > 0) {
+    const listed = run.problems.slice(0, SECTION_LIMITS.problems).map((problem) => {
+      const paths =
+        problem.paths && problem.paths.length > 0
+          ? `: ${problem.paths.slice(0, 10).join(", ")}${problem.paths.length > 10 ? `, and ${problem.paths.length - 10} more` : ""}`
+          : "";
+      return capText(`- ${problem.title}${paths}`, SECTION_LIMITS.line);
+    });
+    const more = run.problems.length - listed.length;
+    tail.push(["Problems noticed by Entire Reviews:", ...listed, ...(more > 0 ? [`- and ${more} more`] : [])]);
+  }
+  if (run.findingsHandle) tail.push([capText(`Full findings: ${findingsCommand(run.findingsHandle)}`, SECTION_LIMITS.line)]);
 
-  const note = input.note?.trim();
+  const note = input.note?.trim() ? capText(input.note.trim(), SECTION_LIMITS.note) : undefined;
   const compose = (outputs: string[]) =>
     [
       ...(note ? [note] : []),
@@ -77,20 +97,23 @@ export function buildFindingsMessage(input: FindingsMessageInput): string {
       ...tail.map((lines) => lines.join("\n")),
     ].join("\n\n");
 
-  const full = compose(reviewers.map((section) => section.output));
-  if (full.length <= MESSAGE_LIMIT || reviewers.length === 0) return full;
-
-  // Shorten every reviewer output by the same share, keeping the start of each.
-  const notice = shortenNotice(run.findingsHandle);
-  const fixed = compose(reviewers.map(() => "")).length + reviewers.length * (notice.length + 1);
-  const available = Math.max(0, MESSAGE_LIMIT - fixed);
-  const total = reviewers.reduce((sum, section) => sum + section.output.length, 0);
-  const outputs = reviewers.map((section) => {
-    const keep = Math.floor((section.output.length / total) * available);
-    if (keep >= section.output.length) return section.output;
-    return `${section.output.slice(0, keep).trimEnd()}\n${notice}`;
-  });
-  return compose(outputs);
+  let message = compose(reviewers.map((section) => section.output));
+  if (message.length > MESSAGE_LIMIT && reviewers.length > 0) {
+    // Shorten every reviewer output by the same share, keeping the start of each.
+    const fixed = compose(reviewers.map(() => "")).length + reviewers.length * (notice.length + 1);
+    const available = Math.max(0, MESSAGE_LIMIT - fixed);
+    const total = reviewers.reduce((sum, section) => sum + section.output.length, 0);
+    message = compose(
+      reviewers.map((section) => {
+        const keep = Math.floor((section.output.length / total) * available);
+        if (keep >= section.output.length) return section.output;
+        return `${section.output.slice(0, keep).trimEnd()}\n${notice}`;
+      }),
+    );
+  }
+  // A hard limit, whatever the sections hold (many reviewers, long titles).
+  if (message.length > MESSAGE_LIMIT) message = `${message.slice(0, MESSAGE_LIMIT - notice.length - 1).trimEnd()}\n${notice}`;
+  return message;
 }
 
 export interface FindingsServiceDependencies {
@@ -112,20 +135,34 @@ export class FindingsService {
     if (!run.ok) return run;
     const detail = this.deps.getRunDetail(runId);
     if (!detail.ok) return detail;
-    const gate = await this.deps.gateStatus(run.run.workspaceId).catch(() => undefined);
+    // The status the run recorded when it ended; else today's, labelled with when it was checked.
+    let gate: GateState | null | undefined = run.run.gate?.json !== undefined ? run.run.gate : undefined;
+    const gateSource = gate ? "run" : "current";
+    if (!gate) {
+      const current = await this.deps.gateStatus(run.run.workspaceId).catch(() => undefined);
+      gate = current?.ok ? current.gate : undefined;
+    }
     const text = buildFindingsMessage({
       run: run.run,
       detail: detail.detail,
       repoLabel: await this.deps.repoLabel(run.run),
-      gate: gate?.ok ? gate.gate : undefined,
+      gate,
+      gateSource,
       ...(note ? { note } : {}),
     });
     return { ok: true, text };
   }
 
   /**
-   * Sends to an agent. A working agent would have its turn interrupted, so that needs
-   * `interrupt`; without it the send fails with `agent_busy` and nothing is sent.
+   * Sends to an agent. Paseo's send interrupts a working agent's turn by default, and it has no
+   * option that queues instead: `steer` adds to the running turn only on providers that support
+   * steering and replaces the turn on the others. So without `interrupt`:
+   * - the message is composed first, then the agent's status is read right before sending, and
+   *   a working agent gets `agent_busy` with nothing sent;
+   * - the send asks to steer, so an agent that starts a turn in the remaining moment between
+   *   that check and the daemon's dispatch is steered where its provider allows it.
+   * That moment is the residual window in which a provider without steering could still have
+   * its brand-new turn replaced.
    */
   async send(
     paseo: PaseoApi,
@@ -134,6 +171,9 @@ export class FindingsService {
     const run = this.deps.getRun(input.runId);
     if (!run.ok) return run;
     if (run.run.phase !== "done") return rpcFailure("invalid_input", "Only a finished review has findings to send.");
+
+    const message = await this.compose(input.runId, input.note);
+    if (!message.ok) return message;
 
     const agent = paseo.agents.ref(input.agentId);
     const snapshot = await agent.refresh().catch(() => null);
@@ -144,10 +184,7 @@ export class FindingsService {
     if (snapshot.agent.status === "running" && !input.interrupt) {
       return rpcFailure("agent_busy", `${title} is working. Sending interrupts its turn.`);
     }
-
-    const message = await this.compose(input.runId, input.note);
-    if (!message.ok) return message;
-    await agent.send(message.text, input.interrupt ? { activeTurnBehavior: "interrupt" } : {});
+    await agent.send(message.text, { activeTurnBehavior: input.interrupt ? "interrupt" : "steer" });
 
     const sentAt = this.deps.now().toISOString();
     const entry: SentFindings = {

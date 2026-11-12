@@ -12,6 +12,11 @@ export const panelRepoSchema = z.object({
   status: z.enum(["configured", "unconfigured", "not-git"]),
   /** The settings key (main checkout path). */
   key: z.string().optional(),
+  /**
+   * Changes whenever the repository's settings change (any field, extra PATH included), so
+   * results that depend on them (checks, gate status) are fetched again.
+   */
+  signature: z.string().optional(),
   /** `owner/name` from the git remote, else the folder name. */
   label: z.string(),
   /** The workspace's checkout. */

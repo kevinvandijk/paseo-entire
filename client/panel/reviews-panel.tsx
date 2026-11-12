@@ -7,8 +7,9 @@ import type { PanelState } from "../../shared/panel";
 import { gateStatusRpc, runChecksRpc } from "../../shared/rpc";
 import { copy } from "../copy";
 import { QUERY_ROOT, useNow, usePanelState } from "../hooks";
+import { settingsChanged, settingsQueryKey } from "../query-keys";
 import { isActiveRun, splitRuns } from "../run-view";
-import { openRepoSettings, subscribeRunFocus, takeRunFocus } from "../store";
+import { openRepoSettings, pendingRunFocus, subscribeRunFocus } from "../store";
 import { Button, ErrorLine, IconButton, UiProvider, useText, useUi, widthClass } from "../ui-kit";
 import { GateCard } from "./gate-card";
 import { HistoryCard } from "./history";
@@ -55,13 +56,16 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
 
   // "Open in panel": the run to show arrives through the client store.
   const [focusRunId, setFocusRunId] = useState<MaybeRunId>(undefined);
+  const handledFocus = useRef(0);
   useEffect(() => {
-    const take = () => {
-      const runId = takeRunFocus(workspaceId);
-      if (runId) setFocusRunId(runId);
+    const observe = () => {
+      const request = pendingRunFocus(workspaceId, handledFocus.current);
+      if (!request) return;
+      handledFocus.current = request.seq;
+      setFocusRunId(request.runId);
     };
-    take();
-    return subscribeRunFocus(take);
+    observe();
+    return subscribeRunFocus(observe);
   }, [workspaceId, revision]);
   useEffect(() => {
     if (revision > 0) refetchPanel();
@@ -70,10 +74,14 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
   // Checks: on mount (the daemon caches them for 60 s), after settings changes and on demand.
   const runChecks = useRpc(runChecksRpc);
   const [checksRefreshing, setChecksRefreshing] = useState(false);
+  const checksKey = settingsQueryKey("checks", workspaceId, repo?.signature);
+  const checksSignature = useRef<MaybeRunId>(undefined);
   const checks = useQuery({
-    queryKey: [QUERY_ROOT, "checks", workspaceId, repo?.key, repo?.command],
+    queryKey: checksKey,
     queryFn: async () => {
-      const result = await runChecks({ workspaceId });
+      const refresh = settingsChanged(checksSignature.current, repo?.signature);
+      checksSignature.current = repo?.signature;
+      const result = await runChecks({ workspaceId, ...(refresh ? { refresh } : {}) });
       if (!result.ok) throw new Error(result.error.message);
       return result;
     },
@@ -84,7 +92,7 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
     setChecksRefreshing(true);
     try {
       const result = await runChecks({ workspaceId, refresh: true });
-      if (result.ok) queryClient.setQueryData([QUERY_ROOT, "checks", workspaceId, repo?.key, repo?.command], result);
+      if (result.ok) queryClient.setQueryData(checksKey, result);
     } finally {
       setChecksRefreshing(false);
     }
@@ -93,11 +101,14 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
   // Gate status: on mount (cached 60 s), after every run, and on demand.
   const gateStatus = useRpc(gateStatusRpc);
   const [gateRefreshing, setGateRefreshing] = useState(false);
-  const gateKey = [QUERY_ROOT, "gate", workspaceId];
+  const gateKey = settingsQueryKey("gate", workspaceId, repo?.signature);
+  const gateSignature = useRef<MaybeRunId>(undefined);
   const gate = useQuery({
     queryKey: gateKey,
     queryFn: async () => {
-      const result = await gateStatus({ workspaceId });
+      const refresh = settingsChanged(gateSignature.current, repo?.signature);
+      gateSignature.current = repo?.signature;
+      const result = await gateStatus({ workspaceId, ...(refresh ? { refresh } : {}) });
       if (!result.ok) throw new Error(result.error.message);
       return result.gate;
     },

@@ -72,10 +72,13 @@ export function rowSummary(row: TimelineRow, nowMs: number): RowSummary {
     status = { kind: "x", tone: "danger", label: "Failed" };
     segments.push({ text: copy.timeline.failed, tone: "danger" });
     if (typeof row.exitCode === "number") segments.push({ text: copy.timeline.exitCode(row.exitCode), tone: "danger" });
+    if ((row.problemsCount ?? 0) > 0) segments.push({ text: copy.problemCount(row.problemsCount!), tone: "warning" });
     segments.push({ text: duration, tone: "danger", tabular: true });
   } else if (phase === "stopped") {
     status = { kind: "stop", tone: "neutral", label: "Stopped" };
-    segments.push({ text: copy.timeline.stopped }, { text: duration, tabular: true });
+    segments.push({ text: copy.timeline.stopped });
+    if ((row.problemsCount ?? 0) > 0) segments.push({ text: copy.problemCount(row.problemsCount!), tone: "warning" });
+    segments.push({ text: duration, tabular: true });
   } else {
     status = { kind: "circle", tone: "neutral", label: copy.phaseTitle.updating };
     segments.push({ text: copy.timeline.title }, { text: copy.phaseTitle.updating });

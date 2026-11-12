@@ -22,6 +22,11 @@ const LOCATION_CACHE_MS = 30_000;
 
 export type PanelStateReply = { ok: true; version: string; state?: PanelState } | RpcFailure;
 
+/** A short hash of one repository's settings, to key results that depend on them. */
+export function settingsSignature(entry: unknown): string {
+  return createHash("sha1").update(JSON.stringify(entry ?? null)).digest("hex").slice(0, 12);
+}
+
 /** A stable hash of the state, so an unchanged poll answers with the version alone. */
 export function stateVersion(state: PanelState): string {
   return createHash("sha1").update(JSON.stringify(state)).digest("hex").slice(0, 16);
@@ -56,6 +61,7 @@ export class PanelStateBuilder {
         ? {
             status: "configured",
             key: location.key,
+            signature: settingsSignature(entry),
             label,
             checkout: location.toplevel,
             mode: entry.mode,

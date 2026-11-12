@@ -2,15 +2,17 @@ import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { previewFindingsRpc, sendFindingsRpc } from "../shared/rpc";
-import { type AgentChoice, type AgentLike, agentChoices } from "./agents";
+import { type AgentChoice, type AgentLike, agentChoices, loadWorkspaceAgents } from "./agents";
 import { copy } from "./copy";
 import { getClient } from "./store";
 import { Button, ErrorLine, RadioRow, TextButton, useCopy, useText, useUi } from "./ui-kit";
 
 const PREVIEW_LINES = 20;
+/** Agent statuses that can take a message (everything but closed). */
+const OPEN_STATUSES = ["initializing", "idle", "running", "error"] as const;
 
 type MaybeText = string | null;
-type AgentList = AgentChoice[] | null;
+type AgentList = AgentChoice[] | { error: string } | null;
 
 export function SendFindingsModal({
   open,
@@ -40,31 +42,45 @@ export function SendFindingsModal({
   const [error, setError] = useState<MaybeText>(null);
   const [busyAgents, setBusyAgents] = useState<ReadonlyArray<AgentChoice["id"]>>([]);
 
+  const [agentsAttempt, setAgentsAttempt] = useState(0);
   useEffect(() => {
     if (!open) return undefined;
     const client = getClient();
     let cancelled = false;
     setAgents(null);
     setError(null);
-    client?.paseo.agents
-      .list({ page: { limit: 200 } })
-      .then((result) => {
+    if (!client) {
+      setAgents({ error: copy.send.agentsUnavailable });
+      return undefined;
+    }
+    loadWorkspaceAgents({
+      workspaceId,
+      ...(defaultAgentId ? { defaultAgentId } : {}),
+      fetchPage: async (cursor) => {
+        const result = await client.paseo.agents.list({
+          page: { limit: 200, ...(cursor ? { cursor } : {}) },
+          filter: { statuses: [...OPEN_STATUSES] },
+        });
+        return { entries: result.entries.map((entry) => ({ agent: entry.agent as unknown as AgentLike })), pageInfo: result.pageInfo };
+      },
+      fetchAgent: async (agentId) => {
+        const snapshot = await client.paseo.agents.ref(agentId).refresh();
+        return snapshot ? (snapshot.agent as unknown as AgentLike) : null;
+      },
+    })
+      .then((loaded) => {
         if (cancelled) return;
-        const list = agentChoices(
-          result.entries.map((entry) => entry.agent as unknown as AgentLike),
-          workspaceId,
-          defaultAgentId,
-        );
+        const list = agentChoices(loaded, workspaceId, defaultAgentId);
         setAgents(list);
         setSelected((current) => current ?? list[0]?.id ?? null);
       })
-      .catch(() => {
-        if (!cancelled) setAgents([]);
+      .catch((failure) => {
+        if (!cancelled) setAgents({ error: failure instanceof Error ? failure.message : String(failure) });
       });
     return () => {
       cancelled = true;
     };
-  }, [open, workspaceId, defaultAgentId]);
+  }, [open, workspaceId, defaultAgentId, agentsAttempt]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -84,7 +100,8 @@ export function SendFindingsModal({
     };
   }, [open, runId, note]);
 
-  const target = useMemo(() => agents?.find((agent) => agent.id === selected), [agents, selected]);
+  const agentList = Array.isArray(agents) ? agents : undefined;
+  const target = useMemo(() => agentList?.find((agent) => agent.id === selected), [agentList, selected]);
   const interrupting = Boolean(target && (target.working || busyAgents.includes(target.id)));
 
   const send = async () => {
@@ -124,6 +141,11 @@ export function SendFindingsModal({
         <View accessibilityRole="radiogroup">
           {agents === null ? (
             <Text style={text.secondary}>{copy.send.loadingAgents}</Text>
+          ) : !Array.isArray(agents) ? (
+            <View style={{ gap: 6 }}>
+              <ErrorLine message={copy.send.agentsFailed(agents.error)} />
+              <Button label={copy.tryAgain} icon="RefreshCw" onPress={() => setAgentsAttempt((attempt) => attempt + 1)} />
+            </View>
           ) : agents.length === 0 ? (
             <Text style={text.secondary}>{copy.send.noAgents}</Text>
           ) : (

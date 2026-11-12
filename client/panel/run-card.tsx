@@ -14,6 +14,7 @@ import {
   canStop,
   countsLine,
   failureReason,
+  finishedSections,
   finishedTitle,
   hasFindings,
   judgeLine,
@@ -365,7 +366,7 @@ function DoneBody({
           <Text style={text.secondary}>{copy.sentTo(lastSent.agentTitle ?? copy.untitledAgent, formatRelative(lastSent.at, context.now))}</Text>
         ) : null}
       </CardRow>
-      <Problems run={run} />
+      {finishedSections(run).includes("problems") ? <Problems run={run} /> : null}
       {lines.length > 0 ? (
         <>
           <SectionTitle icon="Users" title={copy.reviewersTitle} />
@@ -535,6 +536,7 @@ function FailedBody({
       <CardRow>
         <Text style={text.body}>{failureReason(run)}</Text>
       </CardRow>
+      {finishedSections(run).includes("problems") ? <Problems run={run} /> : null}
       {loading ? (
         <CardRow>
           <Text style={text.secondary}>{copy.loadingResults}</Text>
@@ -571,6 +573,7 @@ function StoppedBody({ run, context }: { run: PanelRun; context: RunContext }) {
       <CardRow>
         <Text style={text.body}>{run.origin === "plugin" && at ? copy.stoppedByYou(at) : copy.stoppedOutside}</Text>
       </CardRow>
+      {finishedSections(run).includes("problems") ? <Problems run={run} /> : null}
       {lines.length > 0 ? (
         <>
           <SectionTitle icon="Users" title={copy.reviewersTitle} />

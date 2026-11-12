@@ -324,3 +324,21 @@ export function setupLine(
 export function pollIntervalMs(runs: readonly Pick<PanelRun, "phase">[] | undefined): number {
   return runs?.some(isActiveRun) ? 2_000 : 10_000;
 }
+
+export type FinishedSection = "verdict" | "failure" | "stopped" | "problems" | "output" | "actions" | "reviewers" | "browse" | "notes";
+
+/**
+ * What a finished run's body shows, in order. Problems come right after the outcome on every
+ * terminal card: a stopped run can leave processes behind, and any run can change the checkout.
+ */
+export function finishedSections(run: Pick<PanelRun, "phase" | "problems">): FinishedSection[] {
+  const problems: FinishedSection[] = run.problems.length > 0 ? ["problems"] : [];
+  switch (run.phase) {
+    case "failed":
+      return ["failure", ...problems, "output", "actions", "notes"];
+    case "stopped":
+      return ["stopped", ...problems, "reviewers", "notes"];
+    default:
+      return ["verdict", ...problems, "reviewers", "browse", "notes"];
+  }
+}

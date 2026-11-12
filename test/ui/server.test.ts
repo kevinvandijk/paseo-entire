@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { MESSAGE_LIMIT, buildFindingsMessage, FindingsService } from "../../server/findings";
-import { PanelStateBuilder } from "../../server/panel-state";
+import type { RunState } from "../../shared/run-state";
+import { PanelStateBuilder, settingsSignature } from "../../server/panel-state";
 import { labelFromRemoteUrl, profilesFromSettings } from "../../server/repo-info";
-import { HEARTBEAT_INTERVAL_MS, TimelinePublisher, fitToBudget, projectRun, rowBytes } from "../../server/timeline";
+import { HEARTBEAT_INTERVAL_MS, TimelinePublisher, fitToBudget, minimalRow, projectRun, rowBytes } from "../../server/timeline";
 import { RepoResolveError } from "../../server/git";
 import { panelStateRpc, rpcFailure } from "../../shared/rpc";
 import { TIMELINE_ROW_BUDGET_BYTES, timelineRowSchema } from "../../shared/timeline-row";
@@ -50,6 +51,17 @@ describe("timeline row projection", () => {
     expect(rowBytes(row)).toBeLessThan(64 * 1024);
     expect(row.reviewers!.length).toBeLessThanOrEqual(8);
     expect(timelineRowSchema.safeParse(row).success).toBe(true);
+  });
+
+  it("caps identities and normalizes times, and falls back to a minimal row that always fits", () => {
+    const long = "r".repeat(100_000);
+    const row = projectRun(run({ id: long, workspaceId: long, startedAt: "2026-03-04T11:00:00.000+01:00" }), iso(5_000));
+    expect(rowBytes(row)).toBeLessThanOrEqual(TIMELINE_ROW_BUDGET_BYTES);
+    expect(row.runId.length).toBeLessThanOrEqual(200);
+    expect(row.startedAt).toBe("2026-03-04T10:00:00.000Z");
+    const minimal = minimalRow({ runId: long, workspaceId: long, phase: "done", startedAt: "not a time", updatedAt: iso(1) });
+    expect(minimal).toEqual({ runId: long.slice(0, 200), workspaceId: long.slice(0, 200), phase: "done", startedAt: new Date(0).toISOString(), updatedAt: iso(1) });
+    expect(rowBytes(fitToBudget({ ...row, failure: "y".repeat(60_000) }, 1_000))).toBeLessThanOrEqual(1_000);
   });
 
   it("drops detail until a row fits a tight budget", () => {
@@ -234,6 +246,45 @@ describe("findings message", () => {
   });
 });
 
+describe("findings message budget and gate status", () => {
+  const formatTime = () => "Mar 4, 10:00 AM";
+
+  it("never exceeds the limit, whatever the note, judge, gate reasons, problems and reviewers hold", () => {
+    const huge = "x".repeat(60_000);
+    const reviewers = Array.from({ length: 40 }, (_, n) => reviewer({ key: `k${n}`, model: huge.slice(0, 2_000), status: "succeeded", verdict: huge.slice(0, 1_000) }));
+    const text = buildFindingsMessage({
+      run: doneRun({
+        reviewers,
+        judgeSummary: huge,
+        findingsHandle: huge.slice(0, 5_000),
+        problems: Array.from({ length: 50 }, (_, n) => ({ code: `p${n}`, severity: "warning" as const, title: huge.slice(0, 3_000), paths: [huge.slice(0, 2_000)] })),
+      }),
+      detail: { reviewerOutputs: Object.fromEntries(reviewers.map((entry) => [entry.key, huge])), judgeText: huge, changedPaths: [] },
+      repoLabel: huge.slice(0, 1_000),
+      gate: { json: { outcome: huge.slice(0, 2_000), reasons: [huge, huge, huge, huge, huge, huge] } },
+      note: huge,
+      formatTime,
+    });
+    expect(text.length).toBeLessThanOrEqual(MESSAGE_LIMIT);
+    expect(text.endsWith("]")).toBe(true);
+  });
+
+  it("uses the status the run recorded, or labels the current one with when it was checked", async () => {
+    const make = (run: RunState) =>
+      new FindingsService({
+        getRun: () => ({ ok: true, run }),
+        getRunDetail: () => ({ ok: true, detail: { reviewerOutputs: {}, changedPaths: [] } }),
+        gateStatus: async () => ({ ok: true, gate: { json: { outcome: "pass" }, checkedAt: iso(500_000) } }),
+        repoLabel: async () => "acme/api",
+        now: () => new Date(T0),
+      });
+    const recorded = await make(doneRun({ gate: { json: { outcome: "fail" }, checkedAt: iso(100_000) } })).compose("run-0001", undefined);
+    expect(recorded.ok && recorded.text).toContain("\nGate status: fail");
+    const current = await make(doneRun()).compose("run-0001", undefined);
+    expect(current.ok && current.text).toMatch(/Current gate status \(checked [^)]+\): pass/);
+  });
+});
+
 describe("FindingsService.send", () => {
   function agentApi(status: string, title = "Implementer") {
     const sent: unknown[] = [];
@@ -265,6 +316,38 @@ describe("FindingsService.send", () => {
     expect(busy.sent).toEqual([]);
     expect(await findings.send(busy.paseo, { runId: "run-0001", agentId: "a1", interrupt: true })).toMatchObject({ ok: true });
     expect(busy.sent).toEqual([[expect.any(String), { activeTurnBehavior: "interrupt" }]]);
+  });
+
+  it("reads the agent's status after composing, so one that started working meanwhile is not interrupted", async () => {
+    let status = "idle";
+    const sent: unknown[] = [];
+    const paseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: { status, title: "Implementer", archivedAt: null } }),
+          send: async (text: string, options: unknown) => sent.push([text, options]),
+        }),
+      },
+    } as never;
+    const findings = new FindingsService({
+      getRun: () => ({ ok: true, run: doneRun() }),
+      getRunDetail: () => ({ ok: true, detail: { reviewerOutputs: {}, changedPaths: [] } }),
+      // The agent starts a turn while the message is being composed.
+      gateStatus: async () => {
+        status = "running";
+        return { ok: true, gate: null };
+      },
+      repoLabel: async () => "acme/api",
+      now: () => new Date(T0),
+    });
+    expect(await findings.send(paseo, { runId: "run-0001", agentId: "a1" })).toMatchObject({ ok: false, error: { code: "agent_busy" } });
+    expect(sent).toEqual([]);
+  });
+
+  it("asks to steer, never to interrupt, when the person did not confirm interrupting", async () => {
+    const idle = agentApi("idle");
+    await service().send(idle.paseo, { runId: "run-0001", agentId: "a1" });
+    expect(idle.sent).toEqual([[expect.any(String), { activeTurnBehavior: "steer" }]]);
   });
 
   it("sends to an idle agent and remembers where the findings went", async () => {
@@ -323,6 +406,7 @@ describe("panel state", () => {
     expect(reply.state.repo).toEqual({
       status: "configured",
       key: "/tmp/example-repo",
+      signature: expect.stringMatching(/^[0-9a-f]{12}$/),
       label: "acme/api",
       checkout: "/tmp/example-repo",
       mode: "profile",
@@ -332,6 +416,14 @@ describe("panel state", () => {
       takesExtraPrompt: true,
     });
     expect(reply.state.runs[0]).not.toHaveProperty("outputTail");
+  });
+
+  it("changes the settings signature when any repository setting changes", () => {
+    const base = { mode: "command" as const, command: ["scripts/review-gate", "run"], extraPath: [] as string[] };
+    const signature = settingsSignature(base);
+    expect(settingsSignature({ ...base })).toBe(signature);
+    expect(settingsSignature({ ...base, extraPath: ["/opt/tools/bin"] })).not.toBe(signature);
+    expect(settingsSignature({ ...base, statusCommand: ["scripts/review-gate", "status"] })).not.toBe(signature);
   });
 
   it("answers an unchanged poll with the version alone", async () => {

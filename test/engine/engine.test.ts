@@ -95,6 +95,21 @@ describe("a profile run from start to done", () => {
     ]);
     expect(state.reviewers[1]?.activity?.summary).toBe("Reading src/parser.ts");
     expect(state.reviewers[1]?.sessionId).toBe("00000000-0000-4000-8000-0000000000c1");
+
+    // The tracker's session id follows its evidence: a revised link replaces it, a dropped link
+    // clears it together with the activity.
+    const linked = system.activity.get("codex:model-b.1")!;
+    system.activity.set("codex:model-b.1", { ...linked, linkedBy: "entire-session", sessionId: "00000000-0000-4000-8000-0000000000c2" });
+    await engine.tick();
+    expect((await run(engine, id)).reviewers[1]?.sessionId).toBe("00000000-0000-4000-8000-0000000000c2");
+    system.activity.set("codex:model-b.1", { linkedBy: "none" });
+    await engine.tick();
+    state = await run(engine, id);
+    expect(state.reviewers[1]?.sessionId).toBeUndefined();
+    expect(state.reviewers[1]?.activity).toBeUndefined();
+    system.activity.set("codex:model-b.1", linked);
+    await engine.tick();
+    expect((await run(engine, id)).reviewers[1]?.sessionId).toBe("00000000-0000-4000-8000-0000000000c1");
     expect(system.trackers).toHaveLength(1);
     const tracker = system.trackers[0];
     expect(tracker).toMatchObject({ checkout: CHECKOUT, gitCommonDir: COMMON_DIR, headCommit: "0123456789abcdef" });

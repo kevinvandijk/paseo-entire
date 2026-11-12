@@ -5,7 +5,9 @@ import type { PanelState } from "../shared/panel";
 import { panelStateRpc } from "../shared/rpc";
 import { pollIntervalMs } from "./run-view";
 
-export const QUERY_ROOT = "entire-reviews";
+import { QUERY_ROOT } from "./query-keys";
+
+export { QUERY_ROOT };
 
 /** The current time, ticking every second while `active`, so timers count locally. */
 export function useNow(active: boolean, intervalMs = 1_000): number {
@@ -52,3 +54,4 @@ export function useAgentTitle(agentId: string | undefined): string | undefined {
   const title = useAgent(agentId ?? "", (agent) => agent.title);
   return agentId && title ? title : undefined;
 }
+

@@ -1,0 +1,9 @@
+// App-side code (client entry, client/, shared/) is checked without Node types,
+// so a Node global used there fails typecheck instead of crashing on a phone.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["react"]
+  },
+  "include": ["index.client.tsx", "client/**/*.ts", "client/**/*.tsx", "shared/**/*.ts"]
+}

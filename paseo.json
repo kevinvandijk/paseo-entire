@@ -1,0 +1,13 @@
+{
+  "worktree": {
+    "setup": "npm install"
+  },
+  "scripts": {
+    "typecheck": { "command": "npm run typecheck" },
+    "test": { "command": "npm test" },
+    "check-client": { "command": "npm run check:client" },
+    "dev-install": { "command": "paseo plugin install \"$PWD\" --id paseo-entire-dev" },
+    "dev-reload": { "command": "npm run typecheck && paseo plugin reload paseo-entire-dev" },
+    "dev-logs": { "command": "paseo plugin logs paseo-entire-dev" }
+  }
+}

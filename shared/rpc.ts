@@ -1,0 +1,123 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import { checkResultSchema, runStateSchema } from "./run-state";
+import { isAbsolutePath } from "./settings";
+
+/**
+ * RPC contracts between the app and the daemon side. Every output is a result union: either
+ * `{ ok: true, ... }` or `{ ok: false, error: { code, message } }`, so expected failures (an
+ * unknown workspace, a repository that is not configured) reach the UI as data instead of as
+ * thrown errors.
+ */
+
+export const rpcErrorCodeSchema = z.enum([
+  "not_implemented",
+  "workspace_not_found",
+  "not_a_git_repo",
+  "git_unavailable",
+  "repo_not_configured",
+  "run_not_found",
+  "run_active",
+  "agent_not_found",
+  "internal",
+]);
+export type RpcErrorCode = z.infer<typeof rpcErrorCodeSchema>;
+
+export const rpcErrorSchema = z.object({
+  code: rpcErrorCodeSchema,
+  message: z.string(),
+});
+export type RpcError = z.infer<typeof rpcErrorSchema>;
+
+export const rpcFailureSchema = z.object({
+  ok: z.literal(false),
+  error: rpcErrorSchema,
+});
+export type RpcFailure = z.infer<typeof rpcFailureSchema>;
+
+export function rpcFailure(code: RpcErrorCode, message: string): RpcFailure {
+  return { ok: false, error: { code, message } };
+}
+
+function resultSchema<Shape extends z.ZodRawShape>(shape: Shape) {
+  return z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), ...shape }),
+    rpcFailureSchema,
+  ]);
+}
+
+const workspaceIdSchema = z.string().min(1);
+const runIdSchema = z.string().min(1);
+const agentIdSchema = z.string().min(1);
+
+export const repoLocationSchema = z.object({
+  /** The settings key: the repository's main checkout path (or its git directory for bare repos). */
+  key: z.string().min(1),
+  /** The checkout the request resolved from. */
+  toplevel: z.string().min(1),
+  gitDir: z.string().min(1),
+  commonDir: z.string().min(1),
+  /** True for a linked worktree, false for the main checkout. */
+  isWorktree: z.boolean(),
+});
+export type RepoLocation = z.infer<typeof repoLocationSchema>;
+
+/** Resolve a workspace, or a path typed in the settings screen, to its repository key. */
+export const resolveRepoRpc = defineRpc({
+  name: "repo.resolve",
+  input: z.union([
+    z.object({ workspaceId: workspaceIdSchema }),
+    z.object({ path: z.string().min(1).refine(isAbsolutePath, "Enter an absolute path.") }),
+  ]),
+  output: resultSchema({ repo: repoLocationSchema }),
+});
+
+/** Run the checks that come before a review, without starting one. */
+export const runChecksRpc = defineRpc({
+  name: "checks.run",
+  input: z.object({ workspaceId: workspaceIdSchema }),
+  output: resultSchema({ checks: z.array(checkResultSchema) }),
+});
+
+export const startReviewRpc = defineRpc({
+  name: "review.start",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    /** The agent that asked for the review; it gets the live timeline row. */
+    startingAgentId: agentIdSchema.optional(),
+    /** Extra instructions for the reviewers, passed as one argument (never through a shell). */
+    extraPrompt: z.string().max(20_000).optional(),
+  }),
+  output: resultSchema({ run: runStateSchema }),
+});
+
+export const stopReviewRpc = defineRpc({
+  name: "review.stop",
+  input: z.object({ runId: runIdSchema }),
+  output: resultSchema({ run: runStateSchema }),
+});
+
+/** Runs for a workspace, newest first, including runs detected outside the plugin. */
+export const listRunsRpc = defineRpc({
+  name: "runs.list",
+  input: z.object({ workspaceId: workspaceIdSchema }),
+  output: resultSchema({ runs: z.array(runStateSchema) }),
+});
+
+export const getRunRpc = defineRpc({
+  name: "runs.get",
+  input: z.object({ runId: runIdSchema }),
+  output: resultSchema({ run: runStateSchema }),
+});
+
+/** Send a run's findings to an agent as a prompt, for example to the implementer. */
+export const sendFindingsRpc = defineRpc({
+  name: "findings.send",
+  input: z.object({
+    runId: runIdSchema,
+    agentId: agentIdSchema,
+    /** Optional text added before the findings. */
+    note: z.string().max(20_000).optional(),
+  }),
+  output: resultSchema({ agentId: agentIdSchema }),
+});

@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { panelStateSchema } from "./panel";
 import { checkResultSchema, gateStateSchema, runStateSchema } from "./run-state";
 import { isAbsolutePath } from "./settings";
 
@@ -22,6 +23,8 @@ export const rpcErrorCodeSchema = z.enum([
   "run_not_found",
   "run_active",
   "agent_not_found",
+  /** The agent is working; sending would interrupt its turn. */
+  "agent_busy",
   "internal",
 ]);
 export type RpcErrorCode = z.infer<typeof rpcErrorCodeSchema>;
@@ -106,7 +109,14 @@ export const startReviewRpc = defineRpc({
      */
     extraPrompt: z.string().max(20_000).optional(),
   }),
-  output: resultSchema({ run: runStateSchema }),
+  output: resultSchema({
+    run: runStateSchema,
+    /**
+     * For a start from an agent: whether the live row went into its timeline. `unavailable` when
+     * the host cannot take plugin timeline rows, so the app shows the panel instead.
+     */
+    timelineRow: z.enum(["appended", "unavailable"]).optional(),
+  }),
 });
 
 /** The gate's status command output for a workspace. Cached for a minute unless `refresh` is set. */
@@ -154,7 +164,10 @@ export const getRunDetailRpc = defineRpc({
   output: resultSchema({ detail: runDetailSchema }),
 });
 
-/** Send a run's findings to an agent as a prompt, for example to the implementer. */
+/**
+ * Send a run's findings to an agent as a prompt, for example to the implementer. Sending to a
+ * working agent interrupts its turn, so it fails with `agent_busy` unless `interrupt` is set.
+ */
 export const sendFindingsRpc = defineRpc({
   name: "findings.send",
   input: z.object({
@@ -162,6 +175,40 @@ export const sendFindingsRpc = defineRpc({
     agentId: agentIdSchema,
     /** Optional text added before the findings. */
     note: z.string().max(20_000).optional(),
+    /** The person confirmed interrupting a working agent. */
+    interrupt: z.boolean().optional(),
   }),
-  output: resultSchema({ agentId: agentIdSchema }),
+  output: resultSchema({ agentId: agentIdSchema, sentAt: z.iso.datetime({ offset: true }) }),
+});
+
+/** The exact message `findings.send` would send, for the preview. */
+export const previewFindingsRpc = defineRpc({
+  name: "findings.preview",
+  input: z.object({ runId: runIdSchema, note: z.string().max(20_000).optional() }),
+  output: resultSchema({ text: z.string() }),
+});
+
+/** The workspace panel's state. With `since` equal to the current version, only the version returns. */
+export const panelStateRpc = defineRpc({
+  name: "panel.state",
+  input: z.object({ workspaceId: workspaceIdSchema, since: z.string().optional() }),
+  output: resultSchema({ version: z.string(), state: panelStateSchema.optional() }),
+});
+
+export const repoInspectionSchema = z.object({
+  repo: repoLocationSchema,
+  /** `owner/name` from the git remote, else the folder name. */
+  label: z.string(),
+  /** Review profiles found in `.entire/settings.json` and `.entire/settings.local.json`. */
+  profiles: z.array(z.string()),
+  /** Whether either Entire settings file exists. */
+  entireSettingsFound: z.boolean(),
+});
+export type RepoInspection = z.infer<typeof repoInspectionSchema>;
+
+/** What the settings form shows under a typed path: the repository and its Entire profiles. */
+export const inspectRepoRpc = defineRpc({
+  name: "repo.inspect",
+  input: z.object({ path: z.string().min(1).refine(isAbsolutePath, "Enter an absolute path.") }),
+  output: resultSchema({ inspection: repoInspectionSchema }),
 });

@@ -84,6 +84,8 @@ export const repoSettingsSchema = z
     markerFile: markerFileSchema.optional(),
     /** Directories put in front of PATH for every command run for this repository. */
     extraPath: z.array(pathEntrySchema).max(32, "Too many PATH entries.").default([]),
+    /** How the repository is shown (`owner/name` from its remote, else its folder), saved with it. */
+    label: z.string().trim().max(200).optional(),
   })
   .superRefine((repo, context) => {
     if (repo.mode === "command" && repo.command === undefined) {

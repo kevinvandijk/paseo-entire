@@ -1,17 +1,26 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
+  type RepoInspection,
   type RepoLocation,
+  type RpcFailure,
   gateStatusRpc,
   getRunDetailRpc,
   getRunRpc,
+  inspectRepoRpc,
   listRunsRpc,
+  panelStateRpc,
+  previewFindingsRpc,
   resolveRepoRpc,
   rpcFailure,
   runChecksRpc,
+  sendFindingsRpc,
   startReviewRpc,
   stopReviewRpc,
 } from "../shared/rpc";
+import type { RunState } from "../shared/run-state";
+import type { FindingsService } from "./findings";
+import type { PanelStateReply } from "./panel-state";
 import type { ReviewEngine } from "./engine/engine";
 import { RepoResolveError } from "./git";
 import type { PaseoApi } from "./workspaces";
@@ -27,6 +36,12 @@ export interface HandlerDependencies {
   engine: ReviewEnginePort;
   /** Receives the handler's Paseo API, which lives as long as the plugin process. */
   usePaseo?(paseo: PaseoApi): void;
+  /** The panel's polled state. */
+  panelState?(workspaceId: string, since?: string): Promise<PanelStateReply>;
+  findings?: Pick<FindingsService, "compose" | "send">;
+  /** Keeps the starting agent's timeline row up to date; reports whether the first row went in. */
+  trackTimeline?(run: RunState): Promise<"appended" | "unavailable" | "none">;
+  inspectRepo?(path: string): Promise<{ ok: true; inspection: RepoInspection } | RpcFailure>;
 }
 
 function describe(error: unknown): string {
@@ -100,7 +115,12 @@ export function createHandlers(dependencies: HandlerDependencies) {
       ),
     ),
     startReview: withPaseo(
-      guarded("review.start", (input: RpcInput<typeof startReviewRpc>) => engine.start(input)),
+      guarded("review.start", async (input: RpcInput<typeof startReviewRpc>): Promise<RpcOutput<typeof startReviewRpc>> => {
+        const started = await engine.start(input);
+        if (!started.ok || !input.startingAgentId || !dependencies.trackTimeline) return started;
+        const row = await dependencies.trackTimeline(started.run).catch(() => "unavailable" as const);
+        return row === "none" ? started : { ...started, timelineRow: row };
+      }),
     ),
     stopReview: withPaseo(
       guarded("review.stop", (input: RpcInput<typeof stopReviewRpc>) => engine.stop(input.runId)),
@@ -117,7 +137,29 @@ export function createHandlers(dependencies: HandlerDependencies) {
         engine.gateStatus(input.workspaceId, input.refresh ?? false),
       ),
     ),
-    // Comes with the review panel.
-    sendFindings: notImplemented("Sending findings to an agent"),
+    sendFindings: (input: RpcInput<typeof sendFindingsRpc>, context: PluginHandlerContext) => {
+      const findings = dependencies.findings;
+      if (!findings) return notImplemented("Sending findings to an agent")();
+      dependencies.usePaseo?.(context.paseo);
+      return guarded("findings.send", (value: RpcInput<typeof sendFindingsRpc>) => findings.send(context.paseo, value))(input);
+    },
+    previewFindings: withPaseo(
+      guarded("findings.preview", (input: RpcInput<typeof previewFindingsRpc>) => {
+        if (!dependencies.findings) return notImplemented("Previewing findings")();
+        return dependencies.findings.compose(input.runId, input.note);
+      }),
+    ),
+    panelState: withPaseo(
+      guarded("panel.state", (input: RpcInput<typeof panelStateRpc>) => {
+        if (!dependencies.panelState) return notImplemented("The panel state")();
+        return dependencies.panelState(input.workspaceId, input.since);
+      }),
+    ),
+    inspectRepo: withPaseo(
+      guarded("repo.inspect", (input: RpcInput<typeof inspectRepoRpc>) => {
+        if (!dependencies.inspectRepo) return notImplemented("Inspecting a repository")();
+        return dependencies.inspectRepo(input.path);
+      }),
+    ),
   };
 }

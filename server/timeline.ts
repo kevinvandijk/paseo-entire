@@ -1,0 +1,226 @@
+import {
+  activityLabel,
+  agentLabel,
+  reviewerLabel,
+  reviewerRowState,
+  truncate,
+  verdictDisplay,
+} from "../shared/review-format";
+import { isTerminalPhase, type RunState } from "../shared/run-state";
+import {
+  TIMELINE_LIMITS,
+  TIMELINE_ROW_BUDGET_BYTES,
+  TIMELINE_ROW_KIND,
+  TIMELINE_ROW_VERSION,
+  type TimelineRow,
+  timelineRowId,
+} from "../shared/timeline-row";
+
+/** The bytes a row takes once serialized, which is what Paseo's 64 KiB cap counts. */
+export function rowBytes(row: TimelineRow): number {
+  return Buffer.byteLength(JSON.stringify(row), "utf8");
+}
+
+/** A run as its timeline row: a small, bounded projection, never outputs or gate JSON. */
+export function projectRun(run: RunState, updatedAt: string): TimelineRow {
+  const terminal = isTerminalPhase(run.phase);
+  const verdict = run.verdict || run.judgeSummary ? verdictDisplay(run.verdict) : undefined;
+  const row: TimelineRow = {
+    runId: run.id,
+    workspaceId: run.workspaceId,
+    phase: run.phase === "checking" ? "starting" : run.phase,
+    startedAt: run.startedAt ?? run.createdAt,
+    ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+    updatedAt,
+    reviewers: run.reviewers.slice(0, TIMELINE_LIMITS.reviewers).map((reviewer) => {
+      const shown = reviewer.verdict ? verdictDisplay(reviewer.verdict) : undefined;
+      const activity = reviewer.status === "running" && reviewer.activity ? activityLabel(reviewer.activity.summary) : undefined;
+      return {
+        label: truncate(reviewerLabel(reviewer), TIMELINE_LIMITS.label),
+        state: reviewerRowState(reviewer),
+        ...(activity ? { activity: truncate(activity, TIMELINE_LIMITS.activity) } : {}),
+        ...(shown ? { verdict: truncate(shown.value, TIMELINE_LIMITS.verdict), tone: shown.tone } : {}),
+        ...(reviewer.findings ? { findings: reviewer.findings.total } : {}),
+        ...(reviewer.startedAt ? { startedAt: reviewer.startedAt } : {}),
+        ...(reviewer.endedAt ? { endedAt: reviewer.endedAt } : {}),
+      };
+    }),
+    ...(run.judge
+      ? {
+          judge: {
+            label: truncate(agentLabel(run.judge.agent, run.judge.model), TIMELINE_LIMITS.label),
+            state: run.judge.endedAt || terminal ? "done" : run.judge.startedAt ? "running" : "waiting",
+          },
+        }
+      : {}),
+    ...(terminal && verdict
+      ? {
+          verdict: {
+            value: truncate(verdict.value, TIMELINE_LIMITS.verdict),
+            tone: verdict.tone,
+            ...(run.judgeSummary ? { summary: truncate(run.judgeSummary, TIMELINE_LIMITS.summary) } : {}),
+          },
+        }
+      : {}),
+    ...(run.findings ? { findingsCount: run.findings.total } : {}),
+    ...(run.problems.length > 0
+      ? {
+          problemsCount: run.problems.length,
+          problems: run.problems.slice(0, TIMELINE_LIMITS.problems).map((problem) => truncate(problem.title, TIMELINE_LIMITS.problem)),
+        }
+      : {}),
+    ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
+    ...(run.failure ? { failure: truncate(run.failure, TIMELINE_LIMITS.failure) } : {}),
+  };
+  return fitToBudget(row);
+}
+
+/** Drops detail, least useful first, until the row fits the budget (only reachable with long multi-byte text). */
+export function fitToBudget(row: TimelineRow, budget = TIMELINE_ROW_BUDGET_BYTES): TimelineRow {
+  let fitted: TimelineRow = row;
+  const steps: ((current: TimelineRow) => TimelineRow)[] = [
+    (current) => ({ ...current, reviewers: current.reviewers?.map(({ activity: _activity, ...rest }) => rest) }),
+    (current) => (current.verdict?.summary ? { ...current, verdict: { ...current.verdict, summary: truncate(current.verdict.summary, 160) } } : current),
+    (current) => {
+      const { problems: _problems, ...rest } = current;
+      return rest;
+    },
+    (current) => (current.failure ? { ...current, failure: truncate(current.failure, 80) } : current),
+    (current) => ({ ...current, reviewers: current.reviewers?.map((reviewer) => ({ ...reviewer, label: truncate(reviewer.label, 40) })) }),
+    (current) => ({ ...current, reviewers: current.reviewers?.slice(0, 4) }),
+    (current) => {
+      if (!current.verdict) return current;
+      const { summary: _summary, ...verdict } = current.verdict;
+      return { ...current, verdict };
+    },
+  ];
+  for (const step of steps) {
+    if (rowBytes(fitted) <= budget) return fitted;
+    fitted = step(fitted);
+  }
+  return fitted;
+}
+
+export interface TimelinePublisherDependencies {
+  getRun(runId: string): RunState | undefined;
+  /** Appends (or replaces, same id) the row in the agent's timeline. Rejects when the host cannot. */
+  append(agentId: string, item: { id: string; kind: string; version: number; data: TimelineRow }): Promise<void>;
+  now(): number;
+  /** How often runs are checked for changes; 0 disables the timer (tests call `tick()`). */
+  intervalMs?: number;
+}
+
+/** Re-append on any change of phase or reviewer state; activity text at most this often. */
+export const ACTIVITY_INTERVAL_MS = 5_000;
+/** While a run is active, append at least this often so the row shows it is alive. */
+export const HEARTBEAT_INTERVAL_MS = 30_000;
+const MAX_FAILURES = 5;
+
+interface TrackedRun {
+  agentId: string;
+  structure?: string;
+  activity?: string;
+  publishedAtMs?: number;
+  failures: number;
+}
+
+/** Keeps each plugin run's row in the timeline of the agent that started it up to date. */
+export class TimelinePublisher {
+  private readonly tracked = new Map<string, TrackedRun>();
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private ticking = false;
+  private disposed = false;
+
+  constructor(private readonly deps: TimelinePublisherDependencies) {}
+
+  /** Starts following a run and appends its first row. `unavailable` when the host refused it. */
+  async track(run: RunState): Promise<"appended" | "unavailable" | "none"> {
+    if (!run.startingAgentId || this.disposed) return "none";
+    const tracked: TrackedRun = { agentId: run.startingAgentId, failures: 0 };
+    this.tracked.set(run.id, tracked);
+    const ok = await this.publish(run.id, tracked, run);
+    if (!ok) {
+      this.tracked.delete(run.id);
+      return "unavailable";
+    }
+    if (isTerminalPhase(run.phase)) this.tracked.delete(run.id);
+    this.schedule();
+    return "appended";
+  }
+
+  /** One pass: append rows whose run changed, and heartbeats. */
+  async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      for (const [runId, tracked] of [...this.tracked]) {
+        const run = this.deps.getRun(runId);
+        if (!run) {
+          this.tracked.delete(runId);
+          continue;
+        }
+        const ok = await this.publish(runId, tracked, run, true);
+        // A finished run's row is final once published: the phase is part of what triggers it.
+        if (ok ? isTerminalPhase(run.phase) : tracked.failures >= MAX_FAILURES) this.tracked.delete(runId);
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    this.tracked.clear();
+  }
+
+  get size(): number {
+    return this.tracked.size;
+  }
+
+  private async publish(runId: string, tracked: TrackedRun, run: RunState, onlyIfDue = false): Promise<boolean> {
+    const nowMs = this.deps.now();
+    const row = projectRun(run, new Date(nowMs).toISOString());
+    const structure = JSON.stringify({
+      ...row,
+      updatedAt: undefined,
+      reviewers: row.reviewers?.map(({ activity: _activity, ...rest }) => rest),
+    });
+    const activity = JSON.stringify(row.reviewers?.map((reviewer) => reviewer.activity ?? null) ?? []);
+    if (onlyIfDue) {
+      const since = tracked.publishedAtMs === undefined ? Infinity : nowMs - tracked.publishedAtMs;
+      const due =
+        structure !== tracked.structure ||
+        (activity !== tracked.activity && since >= ACTIVITY_INTERVAL_MS) ||
+        (!isTerminalPhase(run.phase) && since >= HEARTBEAT_INTERVAL_MS);
+      if (!due) return true;
+    }
+    try {
+      await this.deps.append(tracked.agentId, {
+        id: timelineRowId(runId),
+        kind: TIMELINE_ROW_KIND,
+        version: TIMELINE_ROW_VERSION,
+        data: row,
+      });
+    } catch (error) {
+      tracked.failures += 1;
+      console.error("Updating the review's timeline row failed", error);
+      return false;
+    }
+    tracked.failures = 0;
+    tracked.structure = structure;
+    tracked.activity = activity;
+    tracked.publishedAtMs = nowMs;
+    return true;
+  }
+
+  private schedule(): void {
+    const interval = this.deps.intervalMs ?? 1_000;
+    if (this.disposed || interval <= 0 || this.timer || this.tracked.size === 0) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.tick().finally(() => this.schedule());
+    }, interval);
+  }
+}

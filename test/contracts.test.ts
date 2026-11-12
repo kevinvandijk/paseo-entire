@@ -264,7 +264,7 @@ describe("RPC contracts", () => {
       [stopReviewRpc, { ok: true, run: runStateSchema.parse({ ...minimalRun, phase: "stopped" }) }],
       [listRunsRpc, { ok: true, runs: [runStateSchema.parse(fullRun), runStateSchema.parse(minimalRun)] }],
       [getRunRpc, { ok: true, run: runStateSchema.parse(fullRun) }],
-      [sendFindingsRpc, { ok: true, agentId: "agent-implementer" }],
+      [sendFindingsRpc, { ok: true, agentId: "agent-implementer", sentAt: "2026-01-02T03:04:30.000Z" }],
     ];
     for (const [contract, output] of outputs) {
       expect(contract.output.parse(overTheWire(output))).toEqual(output);

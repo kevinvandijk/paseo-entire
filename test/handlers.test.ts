@@ -147,11 +147,39 @@ describe("run handlers", () => {
     });
   });
 
-  it("keep sending findings for the panel ticket", () => {
+  it("reports sending findings as not implemented without a findings service", async () => {
     const { handlers } = handlersWith();
-    expect(sendFindingsRpc.output.parse(handlers.sendFindings())).toMatchObject({
+    expect(sendFindingsRpc.output.parse(await handlers.sendFindings({ runId: "run-1", agentId: "agent-1" }, context))).toMatchObject({
       ok: false,
       error: { code: "not_implemented" },
     });
+  });
+
+  it("sends findings through the findings service with the handler's Paseo API", async () => {
+    const sends: unknown[] = [];
+    const { handlers, seen } = handlersWith({
+      findings: {
+        compose: async () => ({ ok: true, text: "message" }),
+        send: async (api, input) => {
+          sends.push([api, input]);
+          return { ok: true, agentId: input.agentId, sentAt: "2026-01-02T03:04:05.000Z" };
+        },
+      },
+    });
+    const output = await handlers.sendFindings({ runId: "run-1", agentId: "agent-1", interrupt: true }, context);
+    expect(sendFindingsRpc.output.parse(output)).toEqual({ ok: true, agentId: "agent-1", sentAt: "2026-01-02T03:04:05.000Z" });
+    expect(sends).toEqual([[paseo, { runId: "run-1", agentId: "agent-1", interrupt: true }]]);
+    expect(seen).toContain(paseo);
+  });
+
+  it("reports whether the starting agent's timeline row went in", async () => {
+    const run = { id: "run-1", startingAgentId: "agent-1" };
+    const engine = fakeEngine([]);
+    engine.start = async () => ({ ok: true, run }) as never;
+    const { handlers } = handlersWith({ engine, trackTimeline: async () => "unavailable" });
+    const output = await handlers.startReview({ workspaceId: "ws-example", startingAgentId: "agent-1" }, context);
+    expect(output).toMatchObject({ ok: true, timelineRow: "unavailable" });
+    const fromPanel = await handlers.startReview({ workspaceId: "ws-example" }, context);
+    expect(fromPanel).not.toHaveProperty("timelineRow");
   });
 });

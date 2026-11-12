@@ -13,6 +13,7 @@ import {
   summarizeClaudeTool,
   summarizeCodexCall,
   summarizeCodexCommand,
+  SHELL_SUMMARY_WORDS,
   summarizeShell,
 } from "../../server/activity/summary";
 import {
@@ -87,7 +88,12 @@ describe("summaries", () => {
       ["printf PRIVATE_FILE_CONTENT > src/config.txt", "Shell: printf"],
       ["claude -p PRIVATE_PROMPT_TEXT", "Shell: claude"],
       ["echo 'PRIVATE_FILE_CONTENT' | tee out.txt", "Shell: echo"],
-      ["FOO=PRIVATE_VALUE env -u HOME BAR=PRIVATE sudo -u someone npm test", "Shell: npm test"],
+      ["FOO=PRIVATE_VALUE env BAR=PRIVATE sudo npm test", "Shell: npm test"],
+      ["FOO=PRIVATE_VALUE env -u HOME BAR=PRIVATE sudo -u someone npm test", "Running a shell command"],
+      ["sudo --prompt PRIVATE_PROMPT_TEXT true", "Running a shell command"],
+      ["PRIVATE_PROGRAM --flag", "Running a shell command"],
+      ["npx vitest run PRIVATE", "Shell: npx vitest"],
+      ["npx PRIVATE_PACKAGE", "Shell: npx"],
       ["timeout 30 python3 -c 'print(\"PRIVATE_CODE\")'", "Shell: python3"],
       ["cd /tmp/example-repo && git -C sub --no-pager diff PRIVATE_REF -- src", "Shell: git diff"],
       ["git commit -m 'PRIVATE_MESSAGE; more'", "Shell: git commit"],
@@ -113,12 +119,60 @@ describe("summaries", () => {
     }
     expect(summarizeShell(["/bin/zsh", "-lc", "claude -p PRIVATE_PROMPT_TEXT"])).toBe("Shell: claude");
     expect(summarizeShell(["rg", "PRIVATE_PATTERN", "src"])).toBe("Shell: rg");
+    expect(summarizeShell(["rg", "-c", "PRIVATE_PATTERN", "src"])).toBe("Shell: rg");
+    expect(summarizeShell(["/usr/bin/env", "-S", "PRIVATE_PROMPT_TEXT"])).toBe("Running a shell command");
+    expect(summarizeShell(["bash", "-lc", "PRIVATE_PROMPT_TEXT"])).toBe("Running a shell command");
+    expect(summarizeShell(["bash", "script.sh"])).toBe("Shell: bash");
     expect(summarizeClaudeTool("Bash", { command: "printf PRIVATE_FILE_CONTENT > src/config.txt" }, CHECKOUT)).toBe(
       "Bash: printf",
     );
     expect(summarizeCodexCommand({ command: ["/bin/zsh", "-lc", "claude -p PRIVATE_PROMPT_TEXT"], parsed_cmd: [{ type: "unknown", cmd: "claude -p PRIVATE_PROMPT_TEXT" }] }, CHECKOUT)).toBe(
       "Shell: claude",
     );
+    expect(summarizeCodexCommand({ command: ["rg", "-c", "PRIVATE_PATTERN", "src"], parsed_cmd: [{ type: "unknown", cmd: "rg -c PRIVATE_PATTERN src" }] }, CHECKOUT)).toBe(
+      "Shell: rg",
+    );
+  });
+
+  it("never shows a token outside the allowlist, for any command (property test)", () => {
+    // A small deterministic PRNG, so a failure reproduces.
+    let seed = 0x2f6b1c3d;
+    const random = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!;
+    const marker = "SECRETMARKER";
+    const secrets = [
+      marker, `--${marker}`, `-${marker}`, `${marker}=1`, `A=${marker}`, `x/${marker}`, `/${marker}/git`, `'${marker}'`,
+      `"${marker} two"`, `$(${marker})`, `\`${marker}\``, `${marker}.sh`, `./${marker}`, `${marker}:test`,
+    ];
+    const words = [
+      "git", "npm", "pnpm", "yarn", "bun", "npx", "make", "cargo", "go", "rg", "sed", "python3", "node", "claude",
+      "bash", "sh", "zsh", "dash", "/bin/zsh", "env", "sudo", "time", "nohup", "timeout", "nice", "command", "cd", "export",
+      "source", ".", "status", "diff", "run", "test", "build", "typecheck", "vitest", "-c", "-lc", "-C", "-u", "-S", "-p",
+      "--prompt", "--no-pager", "--", "30", "1.5s", "-m", "pytest", "&&", ";", "|", "||", "&", ">", "2>&1", "<<EOF", "\n",
+      "(", ")", "'", "\"", "=", "A=1",
+    ];
+    const token = () => (random() < 0.3 ? pick(secrets) : pick(words));
+    const tokens = () => Array.from({ length: 1 + Math.floor(random() * 8) }, token);
+    const allowedWords = new Set(SHELL_SUMMARY_WORDS);
+    const check = (command: unknown) => {
+      const summary = summarizeShell(command);
+      expect(summary, JSON.stringify(command)).not.toContain(marker);
+      if (summary === "Running a shell command") return;
+      const [label, rest] = summary.split(": ");
+      expect(label, JSON.stringify(command)).toBe("Shell");
+      for (const word of rest!.split(" ")) expect(allowedWords.has(word), `${word} from ${JSON.stringify(command)}`).toBe(true);
+    };
+    for (let run = 0; run < 20_000; run += 1) {
+      const argv = tokens();
+      check(argv);
+      check(argv.join(random() < 0.5 ? " " : "\n"));
+      check([pick(["bash", "/bin/zsh", "sh", "rg", "env", "node"]), pick(["-c", "-lc", "-x", "-ic"]), argv.join(" ")]);
+    }
   });
 
   it("names Codex tool calls", () => {

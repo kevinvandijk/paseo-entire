@@ -66,7 +66,8 @@ export function summarizeClaudeTool(name: string, input: unknown, checkout: stri
       return withTarget("Grep", where && `in ${shortPath(where, checkout)}`);
     }
     case "Glob":
-      return withTarget("Glob", asString(args.pattern));
+      // A pattern is free text too.
+      return "Glob";
     case "LS":
       return withTarget("LS", asString(args.path) && shortPath(asString(args.path)!, checkout));
     case "WebFetch":
@@ -88,42 +89,38 @@ export function summarizeClaudeTool(name: string, input: unknown, checkout: stri
   }
 }
 
-/** The script of a `["bash", "-lc", script]` style argv, or the argv joined. */
-function commandText(command: unknown): string | undefined {
-  const text = asString(command);
-  if (text) return text;
-  const argv = asArray(command)?.filter((part): part is string => typeof part === "string");
-  if (!argv || argv.length === 0) return undefined;
-  const shellFlag = argv.findIndex((part) => part === "-lc" || part === "-c");
-  if (shellFlag !== -1 && argv[shellFlag + 1]) return argv[shellFlag + 1];
-  return argv.join(" ");
-}
-
 export const SUMMARY_SHELL_FALLBACK = "Running a shell command";
 
-/** Programs that only prefix another command. Value: options that take an argument. */
-const WRAPPERS: Record<string, readonly string[]> = {
-  env: ["-u", "-C", "-S"],
-  sudo: ["-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t"],
-  command: [],
-  exec: ["-a"],
-  nohup: [],
-  time: ["-f", "-o"],
-  nice: ["-n"],
-  timeout: ["-s", "-k"],
-  stdbuf: ["-i", "-o", "-e"],
-};
+/**
+ * Shell summaries use an allowlist: they name a program only when it is one of these well-known
+ * developer tools, and a subcommand only from the fixed lists below. Every other token of a
+ * command (arguments, options, scripts, unknown programs) can hold file contents or prompt text
+ * and is never shown; when in doubt the summary is "Running a shell command".
+ */
+const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
+
+const PROGRAMS = new Set([
+  ...SHELLS,
+  "git", "gh", "npm", "pnpm", "yarn", "bun", "bunx", "npx", "node", "deno", "tsc", "vitest", "jest",
+  "eslint", "prettier", "biome", "make", "cargo", "rustc", "go", "python", "python3", "pip", "pip3",
+  "pytest", "uv", "ruff", "mypy", "rg", "grep", "find", "fd", "ls", "cat", "head", "tail", "sed",
+  "awk", "jq", "wc", "sort", "uniq", "diff", "tree", "pwd", "echo", "printf", "docker", "curl",
+  "entire", "codex", "claude",
+]);
+
+/** Prefixes skipped before the program, but only when no option follows them. */
+const WRAPPERS = new Set(["env", "time", "nohup", "command", "sudo", "nice"]);
+const DURATION = /^\d+(\.\d+)?[smhd]?$/;
 
 /** Commands that set up rather than do the work, such as `cd dir && npm test`. */
-const SETUP_PROGRAMS = new Set(["cd", "pushd", "popd", "export", "set", "unset", "source", ".", "true", ":"]);
+const SETUP_PROGRAMS = new Set(["cd", "pushd", "popd", "export", "set", "unset", "source", "."]);
 
 const PACKAGE_MANAGER_SUBCOMMANDS = new Set(["test", "run", "install", "ci", "build", "lint", "typecheck", "check", "format"]);
+/** Script names shown after `npm run` and the like, and targets after `make`. */
+const SCRIPT_NAMES = new Set(["test", "build", "lint", "typecheck", "check", "format", "dev", "start", "ci"]);
+const MAKE_TARGETS = new Set(["test", "build", "check", "lint", "all", "clean", "install", "format"]);
 
-/**
- * Developer commands shown with their subcommand. A subcommand is a fixed word (or, for `run` and
- * `make`, a script or target name); no other argument is ever shown.
- */
-const SUBCOMMANDS: Record<string, ReadonlySet<string> | "name"> = {
+const SUBCOMMANDS: Record<string, ReadonlySet<string>> = {
   git: new Set([
     "status", "diff", "log", "show", "blame", "grep", "branch", "rev-parse", "ls-files", "ls-tree",
     "merge-base", "fetch", "checkout", "switch", "stash", "add", "commit", "restore", "reset",
@@ -135,80 +132,119 @@ const SUBCOMMANDS: Record<string, ReadonlySet<string> | "name"> = {
   bun: PACKAGE_MANAGER_SUBCOMMANDS,
   cargo: new Set(["test", "build", "check", "clippy", "run", "fmt", "bench", "doc"]),
   go: new Set(["test", "build", "vet", "run", "mod", "generate"]),
-  make: "name",
+  make: MAKE_TARGETS,
 };
+
+/** Every word a shell summary can contain after its label. */
+export const SHELL_SUMMARY_WORDS: ReadonlySet<string> = new Set([
+  ...PROGRAMS,
+  ...SCRIPT_NAMES,
+  ...Object.values(SUBCOMMANDS).flatMap((words) => [...words]),
+]);
 
 /** Git options before the subcommand that take a separate argument. */
 const GIT_OPTIONS_WITH_ARGUMENT = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace"]);
 
 const PROGRAM_PATH = /^[A-Za-z0-9_./+-]+$/;
-const PROGRAM_NAME = /^[A-Za-z0-9_.+-]{1,40}$/;
-const SCRIPT_NAME = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,39}$/;
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-/** The program and, for known developer tools, the subcommand of one simple command. */
-function describeSimpleCommand(segment: string): { program: string; label: string } | undefined {
-  // Redirections and subshells end the words this looks at.
-  const words = (segment.split(/[<>()`]/, 1)[0] ?? "").trim().split(/\s+/).filter(Boolean);
+type Described = { setup: true } | { setup: false; label: string };
+
+function basename(word: string): string {
+  return word.slice(word.lastIndexOf("/") + 1);
+}
+
+/** One simple command's words, as an allowlisted label; undefined when nothing can be named. */
+function describeWords(words: readonly string[]): Described | undefined {
   let index = 0;
-  const skipOptions = (withArgument: readonly string[]) => {
-    while (index < words.length && (words[index]!.startsWith("-") || ASSIGNMENT.test(words[index]!))) {
-      index += withArgument.includes(words[index]!) ? 2 : 1;
-    }
-  };
   for (;;) {
     while (index < words.length && ASSIGNMENT.test(words[index]!)) index += 1;
     const word = words[index];
     if (!word || !PROGRAM_PATH.test(word)) return undefined;
-    const program = word.slice(word.lastIndexOf("/") + 1);
-    if (!PROGRAM_NAME.test(program)) return undefined;
+    const program = basename(word);
     index += 1;
-    const wrapper = WRAPPERS[program];
-    if (!wrapper) {
-      return { program, label: withSubcommand(program, words.slice(index)) };
+    if (program === "timeout") {
+      if (!DURATION.test(words[index] ?? "")) return undefined;
+      index += 1;
+      continue;
     }
-    skipOptions(wrapper);
-    if (program === "timeout" && /^\d/.test(words[index] ?? "")) index += 1;
+    if (WRAPPERS.has(program)) {
+      if ((words[index] ?? "").startsWith("-")) return undefined;
+      continue;
+    }
+    if (SETUP_PROGRAMS.has(program)) return { setup: true };
+    if (!PROGRAMS.has(program)) return undefined;
+    return { setup: false, label: withSubcommand(program, words.slice(index)) };
   }
 }
 
-function withSubcommand(program: string, rest: string[]): string {
+/** `program`, plus a subcommand (and script name) only when they are on the fixed lists. */
+function withSubcommand(program: string, rest: readonly string[]): string {
+  if (program === "npx" || program === "bunx") {
+    const tool = rest[0];
+    return tool && PROGRAMS.has(tool) && !SHELLS.has(tool) ? `${program} ${tool}` : program;
+  }
   const allowed = SUBCOMMANDS[program];
   if (!allowed) return program;
   let index = 0;
-  if (program === "git") {
-    while (index < rest.length && rest[index]!.startsWith("-")) {
-      index += GIT_OPTIONS_WITH_ARGUMENT.has(rest[index]!) ? 2 : 1;
-    }
+  while (index < rest.length && rest[index]!.startsWith("-")) {
+    index += program === "git" && GIT_OPTIONS_WITH_ARGUMENT.has(rest[index]!) ? 2 : 1;
   }
   const subcommand = rest[index];
-  if (!subcommand) return program;
-  if (allowed === "name") return SCRIPT_NAME.test(subcommand) ? `${program} ${subcommand}` : program;
-  if (!allowed.has(subcommand)) return program;
+  if (!subcommand || !allowed.has(subcommand)) return program;
   const script = rest[index + 1];
-  if (subcommand === "run" && program !== "cargo" && program !== "go" && script && SCRIPT_NAME.test(script)) {
+  if (subcommand === "run" && PACKAGE_MANAGER_SUBCOMMANDS === allowed && script && SCRIPT_NAMES.has(script)) {
     return `${program} run ${script}`;
   }
   return `${program} ${subcommand}`;
 }
 
-/**
- * A shell command as `<label>: <program>` (plus a known subcommand), never with its arguments:
- * they can hold file contents or prompt text. Falls back to "Running a shell command".
- */
-export function summarizeShell(command: unknown, label = "Shell"): string {
-  const text = commandText(command);
-  if (!text) return SUMMARY_SHELL_FALLBACK;
-  for (const segment of text.split(/\n|;|&&|\|\||\||&/)) {
-    if (!segment.trim()) continue;
-    const described = describeSimpleCommand(segment);
-    if (!described) return SUMMARY_SHELL_FALLBACK;
-    if (!SETUP_PROGRAMS.has(described.program)) return oneLine(`${label}: ${described.label}`);
+/** The first command of a shell script that does the work, skipping `cd dir &&` and the like. */
+function describeScript(script: string): string | undefined {
+  for (const segment of script.split(/\n|;|&&|\|\||\||&/)) {
+    // Redirections and subshells end the words looked at.
+    const words = (segment.split(/[<>()`]/, 1)[0] ?? "").trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) continue;
+    const described = describeWords(words);
+    if (!described) return undefined;
+    if (!described.setup) return described.label;
     // Past a heredoc or an open quote, the next "segment" is text, not a command.
     const openQuote = (segment.split('"').length - 1) % 2 === 1 || (segment.split("'").length - 1) % 2 === 1;
-    if (openQuote || segment.includes("<<")) return SUMMARY_SHELL_FALLBACK;
+    if (openQuote || segment.includes("<<")) return undefined;
   }
-  return SUMMARY_SHELL_FALLBACK;
+  return undefined;
+}
+
+/** The script a known shell runs with `-c` (`["bash", "-lc", script]`), if that is what argv is. */
+function shellScript(argv: readonly string[]): string | undefined {
+  const first = argv[0];
+  if (!first || !PROGRAM_PATH.test(first) || !SHELLS.has(basename(first))) return undefined;
+  for (let index = 1; index < argv.length && argv[index]!.startsWith("-"); index += 1) {
+    if (/^-[a-z]*c[a-z]*$/.test(argv[index]!)) return argv[index + 1];
+  }
+  return undefined;
+}
+
+/**
+ * A shell command (a script, or an argv array) as `<label>: <program>` with a known subcommand,
+ * or "Running a shell command". Only allowlisted words are ever shown.
+ */
+export function summarizeShell(command: unknown, label = "Shell"): string {
+  let described: string | undefined;
+  const text = typeof command === "string" ? command : undefined;
+  const argv = asArray(command)?.filter((part): part is string => typeof part === "string");
+  if (text !== undefined) {
+    described = describeScript(text);
+  } else if (argv && argv.length > 0) {
+    const script = shellScript(argv);
+    if (script !== undefined) {
+      described = describeScript(script);
+    } else {
+      const words = describeWords(argv);
+      described = words && !words.setup ? words.label : undefined;
+    }
+  }
+  return described ? `${label}: ${described}` : SUMMARY_SHELL_FALLBACK;
 }
 
 /** Codex's own reading of a shell command (`parsed_cmd`): read, search, list or unknown. */

@@ -16,6 +16,7 @@ import {
   splitRuns,
   subStepLine,
 } from "../../client/run-view";
+import { createSaveGuard } from "../../client/save-guard";
 import { startError } from "../../client/start-review";
 import { rowReviewerLine, rowSummary } from "../../client/timeline-view";
 import { describeGateValue, gateMessageLines, humanizeKey, itemLabel, summarizeGate } from "../../shared/gate-summary";
@@ -359,5 +360,65 @@ describe("settings form", () => {
     expect(unknownProfile({ ...draft, profile: "reviw" }, ["review", "quick"])).toBe("reviw");
     expect(unknownProfile({ ...draft, profile: "review" }, ["review"])).toBeUndefined();
     expect(unknownProfile({ ...draft, profile: "anything" }, [])).toBeUndefined();
+  });
+});
+
+describe("settings form save guard", () => {
+  function deferred<Value>() {
+    let resolve!: (value: Value) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<Value>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("ignores closing or discarding while a save is pending, and allows it once the save settles", async () => {
+    const states: boolean[] = [];
+    const guard = createSaveGuard((saving) => states.push(saving));
+    let closed = 0;
+    const close = guard.guard(() => (closed += 1));
+
+    const pending = deferred<boolean>();
+    const saving = guard.run(() => pending.promise);
+    expect(guard.saving).toBe(true);
+    close();
+    expect(closed).toBe(0);
+
+    pending.resolve(true);
+    expect(await saving).toBe(true);
+    expect(guard.saving).toBe(false);
+    close();
+    expect(closed).toBe(1);
+    expect(states).toEqual([true, false]);
+  });
+
+  it("re-enables the form when a save fails", async () => {
+    const guard = createSaveGuard(() => {});
+    let closed = 0;
+    const close = guard.guard(() => (closed += 1));
+    const failing = deferred<boolean>();
+    const saving = guard.run(() => failing.promise);
+    close();
+    failing.reject(new Error("conflict"));
+    await expect(saving).rejects.toThrow("conflict");
+    expect(guard.saving).toBe(false);
+    close();
+    expect(closed).toBe(1);
+  });
+
+  it("stays saving until every overlapping save settles", async () => {
+    const guard = createSaveGuard(() => {});
+    const first = deferred<boolean>();
+    const second = deferred<boolean>();
+    const a = guard.run(() => first.promise);
+    const b = guard.run(() => second.promise);
+    first.resolve(true);
+    await a;
+    expect(guard.saving).toBe(true);
+    second.resolve(false);
+    await b;
+    expect(guard.saving).toBe(false);
   });
 });

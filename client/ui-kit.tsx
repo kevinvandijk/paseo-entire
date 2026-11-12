@@ -192,15 +192,27 @@ export function IconButton({
 }
 
 /** A muted text button with a leading icon, such as "Add an extra prompt". */
-export function TextButton({ label, icon, onPress }: { label: string; icon?: string; onPress(): void }) {
+export function TextButton({
+  label,
+  icon,
+  onPress,
+  disabled = false,
+}: {
+  label: string;
+  icon?: string;
+  onPress(): void;
+  disabled?: boolean;
+}) {
   const { theme, compact } = useUi();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
       onPress={onPress}
       hitSlop={compact ? 12 : 6}
-      style={{ flexDirection: "row", alignItems: "center", gap: 4, alignSelf: "flex-start", paddingVertical: 2 }}
+      style={{ flexDirection: "row", alignItems: "center", gap: 4, alignSelf: "flex-start", paddingVertical: 2, opacity: disabled ? 0.5 : 1 }}
     >
       {icon ? <Icon name={icon} size={12} color={theme.colors.foregroundMuted} /> : null}
       <Text style={{ fontSize: 12, lineHeight: 18, color: theme.colors.foregroundMuted }}>{label}</Text>

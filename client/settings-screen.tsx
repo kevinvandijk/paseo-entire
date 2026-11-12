@@ -29,6 +29,7 @@ import {
   unknownProfile,
   validateRepoDraft,
 } from "./repo-draft";
+import { createSaveGuard } from "./save-guard";
 import { subscribeSetup, takeSetup } from "./store";
 import { Button, ErrorLine, TextButton, UiProvider, useText, useUi } from "./ui-kit";
 import { ENTIRE_DOCS_URL } from "./panel/setup";
@@ -169,6 +170,10 @@ function RepoForm({
   const [errors, setErrors] = useState<Partial<Record<RepoDraftField | "path", string>>>({});
   const [inspection, setInspection] = useState<MaybeInspection>(null);
   const [saving, setSaving] = useState(false);
+  // Closing or discarding waits for a pending save, so it cannot persist a discarded draft.
+  const [saveGuard] = useState(() => createSaveGuard(setSaving));
+  const busy = saving || settings.saving;
+  const close = saveGuard.guard(onClose);
   const [removing, setRemoving] = useState(false);
   const [saveError, setSaveError] = useState<MaybeText>(null);
 
@@ -222,6 +227,7 @@ function RepoForm({
   const change = useCallback((field: RepoDraftField) => (value: string) => setDraft((current) => ({ ...current, [field]: value })), []);
 
   const save = async () => {
+    if (saveGuard.saving) return;
     setSaveError(null);
     const validated = validateRepoDraft(draft);
     const nextErrors: Partial<Record<RepoDraftField | "path", string>> = validated.ok ? {} : { ...validated.errors };
@@ -241,17 +247,12 @@ function RepoForm({
     }
     setErrors(nextErrors);
     if (!validated.ok || Object.keys(nextErrors).length > 0 || !key) return;
-    setSaving(true);
-    try {
-      const values = { ...base.values, repos: { ...base.values.repos, [key]: { ...validated.repo, ...(label ? { label } : {}) } } };
-      if (await settings.save(values, base.revision)) {
-        toast.show(copy.settings.saved, { variant: "success" });
-        onClose();
-      } else {
-        setSaveError(settings.saveError ?? "The settings could not be saved.");
-      }
-    } finally {
-      setSaving(false);
+    const values = { ...base.values, repos: { ...base.values.repos, [key]: { ...validated.repo, ...(label ? { label } : {}) } } };
+    if (await saveGuard.run(() => settings.save(values, base.revision))) {
+      toast.show(copy.settings.saved, { variant: "success" });
+      onClose();
+    } else {
+      setSaveError(settings.saveError ?? "The settings could not be saved.");
     }
   };
 
@@ -259,7 +260,7 @@ function RepoForm({
     if (!editing) return;
     const repos = { ...base.values.repos };
     delete repos[target.key];
-    if (await settings.save({ ...base.values, repos }, base.revision)) {
+    if (await saveGuard.run(() => settings.save({ ...base.values, repos }, base.revision))) {
       setRemoving(false);
       onClose();
     } else {
@@ -278,7 +279,7 @@ function RepoForm({
 
   return (
     <View style={{ gap: 16 }}>
-      <TextButton label={copy.settings.back} icon="ChevronLeft" onPress={onClose} />
+      <TextButton label={copy.settings.back} icon="ChevronLeft" onPress={close} disabled={busy} />
 
       <SettingsSection title={copy.settings.repository}>
         <SettingsCard>
@@ -296,7 +297,7 @@ function RepoForm({
               initialValue={path}
               placeholder="/Users/you/dev/acme/api"
               error={errors.path ?? null}
-              disabled={saving}
+              disabled={busy}
               onChangeText={setPath}
             />
           )}
@@ -319,7 +320,7 @@ function RepoForm({
             hint={draft.mode === "profile" ? copy.settings.profileModeHint : copy.settings.commandModeHint}
             value={draft.mode}
             options={MODE_OPTIONS}
-            disabled={saving}
+            disabled={busy}
             error={errors.mode ?? null}
             onValueChange={(mode) => setDraft((current) => ({ ...current, mode }))}
           />
@@ -330,7 +331,7 @@ function RepoForm({
               hint={copy.settings.profilesFound(inspection?.profiles ?? [])}
               initialValue={draft.profile}
               placeholder="review"
-              disabled={saving}
+              disabled={busy}
               error={errors.profile ?? null}
               onChangeText={change("profile")}
             />
@@ -342,7 +343,7 @@ function RepoForm({
                 hint={copy.settings.commandHint}
                 initialValue={draft.command}
                 placeholder="scripts/review-gate run"
-                disabled={saving}
+                disabled={busy}
                 error={errors.command ?? null}
                 onChangeText={change("command")}
               />
@@ -352,7 +353,7 @@ function RepoForm({
                 hint={copy.settings.statusCommandHint}
                 initialValue={draft.statusCommand}
                 placeholder="scripts/review-gate status"
-                disabled={saving}
+                disabled={busy}
                 error={errors.statusCommand ?? null}
                 onChangeText={change("statusCommand")}
               />
@@ -362,7 +363,7 @@ function RepoForm({
                 hint={copy.settings.markerHint}
                 initialValue={draft.markerFile}
                 placeholder="review-gate/lock"
-                disabled={saving}
+                disabled={busy}
                 error={errors.markerFile ?? null}
                 onChangeText={change("markerFile")}
               />
@@ -388,7 +389,7 @@ function RepoForm({
             hint={copy.settings.extraPathHint}
             initialValue={draft.extraPath}
             placeholder="/Users/you/.local/share/mise/shims"
-            disabled={saving}
+            disabled={busy}
             error={errors.extraPath ?? null}
             onChangeText={change("extraPath")}
           />
@@ -402,18 +403,18 @@ function RepoForm({
         </View>
       ) : null}
       <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
-        <Button label={copy.settings.cancel} onPress={onClose} />
-        <Button label={copy.settings.save} busyLabel={copy.settings.saving} variant="primary" busy={saving} onPress={() => void save()} />
+        <Button label={copy.settings.cancel} onPress={close} disabled={busy} />
+        <Button label={copy.settings.save} busyLabel={copy.settings.saving} variant="primary" busy={saving} disabled={busy} onPress={() => void save()} />
       </View>
       {editing ? (
-        <Button label={copy.settings.remove} variant="danger" onPress={() => setRemoving(true)} />
+        <Button label={copy.settings.remove} variant="danger" disabled={busy} onPress={() => setRemoving(true)} />
       ) : null}
-      <Modal title={copy.settings.removeTitle(label)} open={removing} onOpenChange={(next) => (next ? undefined : setRemoving(false))}>
+      <Modal title={copy.settings.removeTitle(label)} open={removing} onOpenChange={(next) => (next || saveGuard.saving ? undefined : setRemoving(false))}>
         <Modal.Content>
           <Text style={text.body}>{copy.settings.removeBody}</Text>
           <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
-            <Button label={copy.settings.cancel} onPress={() => setRemoving(false)} />
-            <Button label={copy.settings.removeConfirm} variant="danger" onPress={() => void remove()} />
+            <Button label={copy.settings.cancel} onPress={saveGuard.guard(() => setRemoving(false))} disabled={busy} />
+            <Button label={copy.settings.removeConfirm} variant="danger" busy={saving} disabled={busy} onPress={() => void remove()} />
           </View>
         </Modal.Content>
       </Modal>

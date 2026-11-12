@@ -79,9 +79,10 @@ Updated with the trial run (Entire CLI 0.13.2, Claude Code, codex-cli 0.162.1):
    `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, both live and per turn (tool calls, model,
    token counts, completion). A Claude reviewer links to the run exactly: its session id is in
    Entire's session state (`<git-common-dir>/entire-sessions/<id>.json` with `transcript_path`,
-   `owner.pid`, `kind: agent_review`) and in `entire session list --json`. A Codex reviewer is
-   linked by Entire only when Codex runs the repo's Entire hooks; otherwise match it by `cwd`, git
-   commit, `originator: codex_exec` and a start time within about a second of the launch.
+   `owner.pid`, `kind: agent_review`) and in `entire session list --json`. A Codex reviewer links
+   just as exactly when Codex runs the repo's Entire hooks (its session state also records the
+   model); without that, match it by `cwd`, git commit, `originator: codex_exec` and a start time
+   within about a second of the launch.
    Internal formats: feature-detect and drop this layer quietly if a format changes.
 4. **Entire's own output (final summary only):** non-TTY stdout is plain text with no JSON mode:
    a header line, then nothing until every reviewer is done, then all reviewer sections at once,
@@ -99,10 +100,18 @@ or agent status for the reviewers.
 - **Clean environment:** when a review is started from an agent, that agent's `CLAUDECODE` and
   `CLAUDE_CODE_*` variables leak into every reviewer and the judge. Launch `entire review` with
   them removed.
-- **Checks before a run:** `entire` on PATH and its version; `entire status` warnings (hooks out
-  of date); for Codex reviewers, whether Codex will run the repo's Entire hooks. Codex only runs
-  project hooks once their trust is saved; without it the Codex reviewer runs but Entire does not
-  record it, and `entire review --agents` still says "hooks installed".
+- **Checks before and after a run:** before, `entire` on PATH and its version, `entire status`
+  warnings (hooks out of date), and for Codex reviewers whether the user's Codex config has hook
+  trust for the repo. Codex only runs a project's hooks once their trust is saved, and skips
+  untrusted hooks silently: the Codex reviewer then runs but Entire does not record it, while
+  `entire review --agents` still says "hooks installed". Trust is saved once per repository (a
+  trust saved from any checkout covers all its worktrees) and per hook content hash, so a changed
+  hooks file needs trust again. The plugin never grants trust itself: before a run it tells the
+  user to run `codex` once in the repo and accept the prompts; after a run it flags a reviewer
+  that ran but is missing from Entire's manifest.
+- **Codex sandbox:** once a project is trusted, Codex reviewers started by Entire run with a
+  `workspace-write` sandbox instead of `read-only` (network still off). Mention it in OVERVIEW.md;
+  a run should report it when the checkout changed during the review.
 - **Side effects to explain in OVERVIEW.md:** a review installs Entire's git hooks into the checkout
   (including a `pre-push` that pushes session data with the user's next push) and copies reviewer
   transcripts into `.entire/metadata/`. That is Entire's behaviour, not the plugin's.
@@ -181,7 +190,7 @@ releases and the Claude Code and Codex session formats.
 - Results: verdict, findings, status, and "Send findings to agent".
 - Monitoring layers 1 (command output and working files) and 2 (reviewer processes, with a stop
   button).
-- Proposed after the trial:
+- Added after the trial (decided):
   - Layer 3 in v0.1, since it is the only live view: per reviewer, current activity (tool calls,
     turns, tokens), feature-detected.
   - Layer 4 only for the final summary, the findings handle and stderr notes, plus Entire's JSON
@@ -194,11 +203,28 @@ releases and the Claude Code and Codex session formats.
 Later (v0.2): importing finished reviewer sessions into Paseo; PR status (trail findings and
 scores, needs Entire's API and auth). Then publish on npm and submit to the directory.
 
+## v0.1 build tickets
+
+| # | Ticket | Who | PR |
+|---|---|---|---|
+| B1 | Scaffold and CI: plugin layout, manifest, package.json, LICENSE, `paseo.json` (setup, typecheck, tests, dev install and reload), Vitest, GitHub Actions (typecheck, tests, `npm pack --dry-run`) | implementer | A |
+| B2 | Settings and shared contracts: host-scoped per-repo settings (repo path, default profile or custom run command, optional status command, marker file, extra PATH entries), RPC contracts and the run-state model | implementer | A |
+| B3 | Run engine: start the command in the workspace with a clean environment and PATH, track the process tree, stop, capture output, parse Entire's final output and manifest, run a gate's status command, watch its marker file | implementer | B |
+| B4 | Checks before and after a run (Entire found and its version, `entire status` warnings, Codex hook trust, reviewers missing from the manifest, checkout changed during the review) | implementer | B |
+| B5 | Reviews started outside the plugin: detect them from the process list, Entire's session state and the gate marker | implementer | B |
+| B6 | Live reviewer activity: link reviewer sessions to the run, follow Claude Code and Codex session files and Entire's JSON log, feature-detected | implementer | C |
+| B7 | UI design spec: workspace panel, timeline row, `/entire-review`, Command Center item, settings screen, "Send findings to agent" | designer | (spec) |
+| B8 | UI build from the spec | implementer | D |
+| B9 | README, OVERVIEW.md (data flows, side effects, Codex trust and sandbox), screenshot, dev install and an end-to-end run on a real repo | implementer | E |
+
+Every PR is a draft, gets an independent review (different model and provider from the
+implementer), and the designer reviews the built UI against the spec. Test fixtures are synthetic.
+
 ## Delivery plan
 
-1. **Trial run first (done):** one Entire review round by hand on a small change, observing
-   output, processes, session files and Entire's local files. A second round follows once Codex
-   hook trust is sorted, to confirm Codex reviewers get recorded.
+1. **Trial run first (done):** two Entire review rounds by hand on a small change, observing
+   output, processes, session files and Entire's local files. The second round, after saving Codex
+   hook trust, recorded both reviewers and completed.
 2. Refine this plan with the findings (done, see above).
 3. Build: designer agent for the panel (real UI), implementer, independent reviewer; PRs in this
    repo, opened as drafts.

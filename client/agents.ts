@@ -1,4 +1,5 @@
 import { agentDisplayName } from "../shared/review-format";
+import { canSteer } from "../shared/send-consent";
 import { copy } from "./copy";
 
 export interface AgentChoice {
@@ -6,6 +7,8 @@ export interface AgentChoice {
   title: string;
   detail: string;
   working: boolean;
+  /** Whether a send can steer its turn instead of replacing it (see `send-consent.ts`). */
+  canSteer: boolean;
   lastActiveMs: number;
 }
 
@@ -22,6 +25,7 @@ export interface AgentLike {
   pendingPermissions?: readonly unknown[];
   updatedAt: string;
   lastUserMessageAt?: string | null;
+  capabilities?: unknown;
 }
 
 /**
@@ -41,6 +45,7 @@ export function agentChoices(agents: readonly AgentLike[], workspaceId: string, 
         title: agent.title?.trim() || copy.untitledAgent,
         detail: [agentDisplayName(agent.provider), agent.model, state].filter(Boolean).join(" · "),
         working,
+        canSteer: canSteer(agent.capabilities),
         lastActiveMs: Number.isFinite(lastActive) ? lastActive : 0,
       };
     });
@@ -60,31 +65,41 @@ export interface AgentPage {
 /** The directory is paged; stop after this many pages. */
 export const MAX_AGENT_PAGES = 25;
 
+export interface WorkspaceAgents {
+  agents: AgentLike[];
+  /** The directory had more pages than were read: other agents may be missing. */
+  partial: boolean;
+}
+
 /**
- * Every open agent of a workspace: pages through the agent directory, and fetches the default
- * recipient on its own when the pages did not include it. Rejects when the directory cannot be
- * read, so the modal can tell a failure from a workspace without agents.
+ * Every open agent of a workspace: pages through the agent directory (at most
+ * `MAX_AGENT_PAGES` pages, then reports the list as partial), and fetches the default recipient
+ * on its own when the pages did not include it. Rejects when the directory cannot be read, so
+ * the modal can tell a failure from a workspace without agents.
  */
 export async function loadWorkspaceAgents(options: {
   workspaceId: string;
   defaultAgentId?: string;
   fetchPage(cursor?: string): Promise<AgentPage>;
   fetchAgent?(agentId: string): Promise<AgentLike | null>;
-}): Promise<AgentLike[]> {
+}): Promise<WorkspaceAgents> {
   const found = new Map<string, AgentLike>();
+  const open = (agent: AgentLike) => agent.workspaceId === options.workspaceId && agent.status !== "closed" && !agent.archivedAt;
   let cursor: string | undefined;
-  for (let page = 0; page < MAX_AGENT_PAGES; page += 1) {
-    const result = await options.fetchPage(cursor);
-    for (const entry of result.entries) {
-      const agent = entry.agent;
-      if (agent.workspaceId === options.workspaceId && agent.status !== "closed" && !agent.archivedAt) found.set(agent.id, agent);
+  let partial = false;
+  for (let page = 0; ; page += 1) {
+    if (page === MAX_AGENT_PAGES) {
+      partial = true;
+      break;
     }
+    const result = await options.fetchPage(cursor);
+    for (const entry of result.entries) if (open(entry.agent)) found.set(entry.agent.id, entry.agent);
     if (!result.pageInfo.nextCursor) break;
     cursor = result.pageInfo.nextCursor;
   }
   if (options.defaultAgentId && !found.has(options.defaultAgentId) && options.fetchAgent) {
     const agent = await options.fetchAgent(options.defaultAgentId).catch(() => null);
-    if (agent && agent.workspaceId === options.workspaceId && agent.status !== "closed" && !agent.archivedAt) found.set(agent.id, agent);
+    if (agent && open(agent)) found.set(agent.id, agent);
   }
-  return [...found.values()];
+  return { agents: [...found.values()], partial };
 }

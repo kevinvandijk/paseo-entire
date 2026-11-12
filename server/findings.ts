@@ -3,6 +3,7 @@ import { type RpcFailure, type RunDetail, rpcFailure } from "../shared/rpc";
 import { agentLabel, findingsCommand, reviewerLabel, verdictDisplay } from "../shared/review-format";
 import type { GateState, RunState } from "../shared/run-state";
 import type { SentFindings } from "../shared/panel";
+import { type SendConsent, canSteer, decideSend } from "../shared/send-consent";
 import type { PaseoApi } from "./workspaces";
 
 /** Messages longer than this shorten each reviewer output in proportion. */
@@ -32,8 +33,12 @@ function defaultTime(iso: string): string {
   );
 }
 
+/** At most this long, so the notice can never eat the message it marks as shortened. */
+export const MAX_NOTICE_LENGTH = 200;
+
 function shortenNotice(handle: string | undefined): string {
-  return handle ? `[Shortened. Full text: ${findingsCommand(handle)}]` : "[Shortened.]";
+  const notice = handle ? `[Shortened. Full text: ${findingsCommand(handle)}]` : "[Shortened.]";
+  return notice.length <= MAX_NOTICE_LENGTH ? notice : "[Shortened.]";
 }
 
 function capText(text: string, max: number): string {
@@ -112,7 +117,9 @@ export function buildFindingsMessage(input: FindingsMessageInput): string {
     );
   }
   // A hard limit, whatever the sections hold (many reviewers, long titles).
-  if (message.length > MESSAGE_LIMIT) message = `${message.slice(0, MESSAGE_LIMIT - notice.length - 1).trimEnd()}\n${notice}`;
+  if (message.length > MESSAGE_LIMIT) {
+    message = `${message.slice(0, Math.max(0, MESSAGE_LIMIT - notice.length - 1)).trimEnd()}\n${notice}`;
+  }
   return message;
 }
 
@@ -154,19 +161,14 @@ export class FindingsService {
   }
 
   /**
-   * Sends to an agent. Paseo's send interrupts a working agent's turn by default, and it has no
-   * option that queues instead: `steer` adds to the running turn only on providers that support
-   * steering and replaces the turn on the others. So without `interrupt`:
-   * - the message is composed first, then the agent's status is read right before sending, and
-   *   a working agent gets `agent_busy` with nothing sent;
-   * - the send asks to steer, so an agent that starts a turn in the remaining moment between
-   *   that check and the daemon's dispatch is steered where its provider allows it.
-   * That moment is the residual window in which a provider without steering could still have
-   * its brand-new turn replaced.
+   * Sends to an agent, under the rules in `send-consent.ts`: without consent only to an idle
+   * agent whose provider can steer (a race then steers, never replaces); a provider that cannot
+   * steer needs `may-interrupt`; a working agent needs `interrupt`. The message is composed
+   * before the agent's status is read, so the read is as close to the send as possible.
    */
   async send(
     paseo: PaseoApi,
-    input: { runId: string; agentId: string; note?: string; interrupt?: boolean },
+    input: { runId: string; agentId: string; note?: string; consent?: SendConsent },
   ): Promise<{ ok: true; agentId: string; sentAt: string } | RpcFailure> {
     const run = this.deps.getRun(input.runId);
     if (!run.ok) return run;
@@ -181,10 +183,15 @@ export class FindingsService {
       return rpcFailure("agent_not_found", "That agent is no longer available.");
     }
     const title = snapshot.agent.title?.trim() || "The agent";
-    if (snapshot.agent.status === "running" && !input.interrupt) {
-      return rpcFailure("agent_busy", `${title} is working. Sending interrupts its turn.`);
+    const decision = decideSend(
+      { working: snapshot.agent.status === "running", canSteer: canSteer(snapshot.agent.capabilities) },
+      input.consent,
+    );
+    if (decision.kind === "busy") return rpcFailure("agent_busy", `${title} is working. Sending interrupts its turn.`);
+    if (decision.kind === "confirm") {
+      return rpcFailure("confirmation_required", `Sending may interrupt ${title} if it starts working. Confirm to send.`);
     }
-    await agent.send(message.text, { activeTurnBehavior: input.interrupt ? "interrupt" : "steer" });
+    await agent.send(message.text, { activeTurnBehavior: decision.behavior });
 
     const sentAt = this.deps.now().toISOString();
     const entry: SentFindings = {

@@ -87,3 +87,13 @@ export async function submitRepoForm(input: {
   };
   return (await input.save(values, input.base.revision)) ? { kind: "saved", key, ...extra } : { kind: "failed", ...extra };
 }
+
+/**
+ * The values and revision a save goes against. Until a reload has finished, the ones the form
+ * opened with (so a save never overwrites changes it has not seen). Once the person's reload
+ * has resolved, the newest snapshot: read at save time, never at the first render after the
+ * reload started (Paseo renders the old values once before refetching).
+ */
+export function saveBase(formBase: FormBase, latest: FormBase, reloadFinished: boolean): FormBase {
+  return reloadFinished ? latest : formBase;
+}

@@ -60,9 +60,10 @@ export const noActivityTracker: ActivityTrackerFactory = () => ({
 
 /**
  * Merges one tracker result into a reviewer. Activity follows the link (a dropped link takes
- * its activity with it). The session id follows the tracker's evidence when the tracker set it:
- * replaced when it links elsewhere, cleared when it drops the link. An id from Entire's records
- * (the manifest) is never touched. `trackerSessionIds` remembers which ids came from the tracker.
+ * its activity with it). The session id follows the tracker's evidence only while the tracker
+ * owns it: ownership is explicit, an entry in `trackerSessionIds`. The tracker takes ownership
+ * when it sets an id the reviewer did not have; applying Entire's manifest removes the entry,
+ * after which the id is never replaced or cleared here.
  */
 export function applyActivityResult(
   reviewer: Pick<Reviewer, "key" | "activity" | "sessionId" | "model">,
@@ -72,13 +73,12 @@ export function applyActivityResult(
   if (result.activity) reviewer.activity = result.activity;
   else if (result.linkedBy === "none") delete reviewer.activity;
 
-  const derived = trackerSessionIds.get(reviewer.key);
-  const ownedByTracker = reviewer.sessionId === undefined || reviewer.sessionId === derived;
-  if (ownedByTracker) {
+  const owned = trackerSessionIds.has(reviewer.key);
+  if (owned || reviewer.sessionId === undefined) {
     if (result.sessionId && result.linkedBy !== "none") {
       reviewer.sessionId = result.sessionId;
       trackerSessionIds.set(reviewer.key, result.sessionId);
-    } else if (derived !== undefined) {
+    } else if (owned) {
       delete reviewer.sessionId;
       trackerSessionIds.delete(reviewer.key);
     }

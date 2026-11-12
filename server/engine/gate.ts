@@ -83,7 +83,9 @@ export class GateStatusCache {
     argv: readonly string[],
     options: { cwd: string; env: NodeJS.ProcessEnv; refresh?: boolean; signal?: AbortSignal },
   ): Promise<StatusResult> {
-    const key = `${cacheKey}\0${argv.join("\0")}`;
+    // The effective PATH is part of the key: a repository's extra PATH entries change which
+    // programs the command finds, so a result from before a settings change is never reused.
+    const key = `${cacheKey}\0${argv.join("\0")}\0${options.env.PATH ?? ""}`;
     const cached = this.entries.get(key);
     const nowMs = this.now().getTime();
     if (cached && !options.refresh && nowMs - cached.atMs < STATUS_CACHE_MS) return cached.result;

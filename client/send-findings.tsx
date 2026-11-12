@@ -5,7 +5,8 @@ import { previewFindingsRpc, sendFindingsRpc } from "../shared/rpc";
 import { type AgentChoice, type AgentLike, agentChoices, loadWorkspaceAgents } from "./agents";
 import { copy } from "./copy";
 import { getClient } from "./store";
-import { Button, ErrorLine, RadioRow, TextButton, useCopy, useText, useUi } from "./ui-kit";
+import { requiredConsent } from "../shared/send-consent";
+import { Button, CheckRow, ErrorLine, RadioRow, TextButton, useCopy, useText, useUi } from "./ui-kit";
 
 const PREVIEW_LINES = 20;
 /** Agent statuses that can take a message (everything but closed). */
@@ -40,9 +41,14 @@ export function SendFindingsModal({
   const [showFull, setShowFull] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MaybeText>(null);
+  // Learned from the daemon since the list loaded: agents that started working, and agents
+  // whose provider turned out unable to steer.
   const [busyAgents, setBusyAgents] = useState<ReadonlyArray<AgentChoice["id"]>>([]);
+  const [noSteerAgents, setNoSteerAgents] = useState<ReadonlyArray<AgentChoice["id"]>>([]);
+  const [confirmed, setConfirmed] = useState(false);
 
   const [agentsAttempt, setAgentsAttempt] = useState(0);
+  const [partial, setPartial] = useState(false);
   useEffect(() => {
     if (!open) return undefined;
     const client = getClient();
@@ -70,7 +76,8 @@ export function SendFindingsModal({
     })
       .then((loaded) => {
         if (cancelled) return;
-        const list = agentChoices(loaded, workspaceId, defaultAgentId);
+        const list = agentChoices(loaded.agents, workspaceId, defaultAgentId);
+        setPartial(loaded.partial);
         setAgents(list);
         setSelected((current) => current ?? list[0]?.id ?? null);
       })
@@ -102,7 +109,15 @@ export function SendFindingsModal({
 
   const agentList = Array.isArray(agents) ? agents : undefined;
   const target = useMemo(() => agentList?.find((agent) => agent.id === selected), [agentList, selected]);
-  const interrupting = Boolean(target && (target.working || busyAgents.includes(target.id)));
+  const consent = target
+    ? requiredConsent({
+        working: target.working || busyAgents.includes(target.id),
+        canSteer: target.canSteer && !noSteerAgents.includes(target.id),
+      })
+    : undefined;
+  const interrupting = consent === "interrupt";
+  const needsConfirmation = consent === "may-interrupt";
+  useEffect(() => setConfirmed(false), [selected]);
 
   const send = async () => {
     const client = getClient();
@@ -114,11 +129,12 @@ export function SendFindingsModal({
         runId,
         agentId: target.id,
         ...(note.trim() ? { note } : {}),
-        ...(interrupting ? { interrupt: true } : {}),
+        ...(consent ? { consent } : {}),
       });
       if (!result.ok) {
-        // It started working since the list loaded: say so, and let the person confirm.
+        // The daemon saw more than the list did: ask for the confirmation it needs.
         if (result.error.code === "agent_busy") setBusyAgents((current) => [...current, target.id]);
+        if (result.error.code === "confirmation_required") setNoSteerAgents((current) => [...current, target.id]);
         setError(copy.send.failed(result.error.message));
         return;
       }
@@ -147,7 +163,7 @@ export function SendFindingsModal({
               <Button label={copy.tryAgain} icon="RefreshCw" onPress={() => setAgentsAttempt((attempt) => attempt + 1)} />
             </View>
           ) : agents.length === 0 ? (
-            <Text style={text.secondary}>{copy.send.noAgents}</Text>
+            <Text style={text.secondary}>{partial ? copy.send.partialEmpty : copy.send.noAgents}</Text>
           ) : (
             agents.map((agent) => (
               <RadioRow
@@ -162,6 +178,7 @@ export function SendFindingsModal({
           )}
         </View>
 
+        {partial && Array.isArray(agents) && agents.length > 0 ? <Text style={text.secondary}>{copy.send.partial}</Text> : null}
         <Text style={text.cardTitle}>{copy.send.note}</Text>
         <TextInput
           accessibilityLabel={copy.send.note}
@@ -199,6 +216,9 @@ export function SendFindingsModal({
         {preview !== null ? <Text style={text.secondary}>{copy.send.characters(preview.length)}</Text> : null}
 
         {interrupting && target ? <Text style={text.warning}>{copy.send.working(target.title)}</Text> : null}
+        {needsConfirmation && target ? (
+          <CheckRow checked={confirmed} onPress={() => setConfirmed(!confirmed)} label={copy.send.mayInterrupt(target.title)} />
+        ) : null}
         {error ? <ErrorLine message={error} /> : null}
         <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
           <Button label={copy.send.cancel} onPress={onClose} style={compact ? { flex: 1 } : undefined} />
@@ -207,7 +227,7 @@ export function SendFindingsModal({
             icon="Send"
             variant="primary"
             busy={busy}
-            disabled={!target}
+            disabled={!target || (needsConfirmation && !confirmed)}
             onPress={() => void send()}
             style={compact ? { flex: 1 } : undefined}
           />

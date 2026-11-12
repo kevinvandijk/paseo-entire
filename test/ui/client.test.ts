@@ -548,7 +548,8 @@ describe("review round 1 regressions", () => {
       fetchPage: async (cursor) => pages[cursor ?? "first"]!,
       fetchAgent: async (id) => agent(id).agent,
     });
-    expect(loaded.map((entry) => entry.id)).toEqual(["a", "b", "starter"]);
+    expect(loaded.agents.map((entry) => entry.id)).toEqual(["a", "b", "starter"]);
+    expect(loaded.partial).toBe(false);
     await expect(
       loadWorkspaceAgents({ workspaceId: "ws-example", fetchPage: async () => Promise.reject(new Error("offline")) }),
     ).rejects.toThrow("offline");
@@ -581,3 +582,34 @@ describe("review round 1 regressions", () => {
 });
 
 type RepoDraftInput = import("../../client/repo-draft").RepoDraft;
+
+describe("review round 3 regressions", () => {
+  it("reports a partial agent list when the directory has more pages, and still offers the default recipient", async () => {
+    const { loadWorkspaceAgents, MAX_AGENT_PAGES } = await import("../../client/agents");
+    let pages = 0;
+    const loaded = await loadWorkspaceAgents({
+      workspaceId: "ws-example",
+      defaultAgentId: "starter",
+      // Every page holds only other workspaces' agents and points to another page.
+      fetchPage: async () => {
+        pages += 1;
+        return { entries: [{ agent: { id: `x${pages}`, workspaceId: "ws-other", title: null, provider: "codex", model: null, status: "idle", updatedAt: iso(0) } }], pageInfo: { nextCursor: `page-${pages}` } };
+      },
+      fetchAgent: async (id) => ({ id, workspaceId: "ws-example", title: "Starter", provider: "claude", model: null, status: "idle", updatedAt: iso(0) }),
+    });
+    expect(pages).toBe(MAX_AGENT_PAGES);
+    expect(loaded.partial).toBe(true);
+    expect(loaded.agents.map((agent) => agent.id)).toEqual(["starter"]);
+  });
+
+  it("saves against the form's revision until a reload has finished, then against the newest snapshot", async () => {
+    const { saveBase } = await import("../../client/settings-form");
+    const opened = { values: { repos: {} }, revision: "r1" };
+    // Paseo renders the old values once while a reload starts: they must not count as reloaded.
+    const duringReload = { values: { repos: {} }, revision: "r1" };
+    expect(saveBase(opened, duringReload, false)).toBe(opened);
+    const refreshed = { values: { repos: { "/tmp/other": { mode: "profile" as const, extraPath: [] } } }, revision: "r2" };
+    expect(saveBase(opened, refreshed, false)).toBe(opened);
+    expect(saveBase(opened, refreshed, true)).toBe(refreshed);
+  });
+});

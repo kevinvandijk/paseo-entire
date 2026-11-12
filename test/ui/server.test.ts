@@ -269,6 +269,25 @@ describe("findings message budget and gate status", () => {
     expect(text.endsWith("]")).toBe(true);
   });
 
+  it("bounds the shortening notice, so a huge findings handle cannot push the message over the limit", () => {
+    const huge = "h".repeat(60_000);
+    for (const handle of [huge, "20260304T100000"]) {
+      const text = buildFindingsMessage({
+        run: doneRun({ findingsHandle: handle, judgeSummary: huge, scope: { branch: huge, base: huge } }),
+        detail: { reviewerOutputs: { "claude-code:claude-model-a": huge, "codex:codex-model-b": huge }, judgeText: huge, changedPaths: [] },
+        repoLabel: huge,
+        gate: { json: { status: huge, errors: [huge] } },
+        note: huge,
+        formatTime: () => huge,
+      });
+      expect(text.length).toBeLessThanOrEqual(MESSAGE_LIMIT);
+      const notices = text.match(/\[Shortened\.[^\]]*\]/g) ?? [];
+      expect(notices.length).toBeGreaterThan(0);
+      for (const notice of notices) expect(notice.length).toBeLessThanOrEqual(200);
+      expect(text).not.toContain(huge.slice(0, 1_000) + "'");
+    }
+  });
+
   it("uses the status the run recorded, or labels the current one with when it was checked", async () => {
     const make = (run: RunState) =>
       new FindingsService({
@@ -286,12 +305,12 @@ describe("findings message budget and gate status", () => {
 });
 
 describe("FindingsService.send", () => {
-  function agentApi(status: string, title = "Implementer") {
+  function agentApi(status: string, title = "Implementer", capabilities: Record<string, boolean> = {}) {
     const sent: unknown[] = [];
     const paseo = {
       agents: {
         ref: () => ({
-          refresh: async () => ({ agent: { status, title, archivedAt: null } }),
+          refresh: async () => ({ agent: { status, title, archivedAt: null, capabilities } }),
           send: async (text: string, options: unknown) => sent.push([text, options]),
         }),
       },
@@ -314,7 +333,12 @@ describe("FindingsService.send", () => {
       rpcFailure("agent_busy", "Implementer is working. Sending interrupts its turn."),
     );
     expect(busy.sent).toEqual([]);
-    expect(await findings.send(busy.paseo, { runId: "run-0001", agentId: "a1", interrupt: true })).toMatchObject({ ok: true });
+    // Confirming that a send may interrupt an idle agent is not "Interrupt and send".
+    expect(await findings.send(busy.paseo, { runId: "run-0001", agentId: "a1", consent: "may-interrupt" })).toMatchObject({
+      ok: false,
+      error: { code: "agent_busy" },
+    });
+    expect(await findings.send(busy.paseo, { runId: "run-0001", agentId: "a1", consent: "interrupt" })).toMatchObject({ ok: true });
     expect(busy.sent).toEqual([[expect.any(String), { activeTurnBehavior: "interrupt" }]]);
   });
 
@@ -344,16 +368,26 @@ describe("FindingsService.send", () => {
     expect(sent).toEqual([]);
   });
 
-  it("asks to steer, never to interrupt, when the person did not confirm interrupting", async () => {
-    const idle = agentApi("idle");
-    await service().send(idle.paseo, { runId: "run-0001", agentId: "a1" });
-    expect(idle.sent).toEqual([[expect.any(String), { activeTurnBehavior: "steer" }]]);
+  it("sends without confirmation only to an agent whose provider can steer, and then steers", async () => {
+    const steering = agentApi("idle", "Implementer", { supportsSteering: true });
+    expect(await service().send(steering.paseo, { runId: "run-0001", agentId: "a1" })).toMatchObject({ ok: true });
+    expect(steering.sent).toEqual([[expect.any(String), { activeTurnBehavior: "steer" }]]);
+  });
+
+  it("needs a confirmation for a provider that cannot steer (or does not say), and then sends", async () => {
+    const plain = agentApi("idle");
+    expect(await service().send(plain.paseo, { runId: "run-0001", agentId: "a1" })).toEqual(
+      rpcFailure("confirmation_required", "Sending may interrupt Implementer if it starts working. Confirm to send."),
+    );
+    expect(plain.sent).toEqual([]);
+    expect(await service().send(plain.paseo, { runId: "run-0001", agentId: "a1", consent: "may-interrupt" })).toMatchObject({ ok: true });
+    expect(plain.sent).toEqual([[expect.any(String), { activeTurnBehavior: "steer" }]]);
   });
 
   it("sends to an idle agent and remembers where the findings went", async () => {
     const findings = service();
     const idle = agentApi("idle");
-    expect(await findings.send(idle.paseo, { runId: "run-0001", agentId: "a1", note: "Please fix." })).toEqual({
+    expect(await findings.send(idle.paseo, { runId: "run-0001", agentId: "a1", note: "Please fix.", consent: "may-interrupt" })).toEqual({
       ok: true,
       agentId: "a1",
       sentAt: iso(0),
@@ -460,5 +494,35 @@ describe("repository info", () => {
     expect(profilesFromSettings({ review_profiles: [{ name: "review" }, "quick", { other: 1 }] })).toEqual(["review", "quick"]);
     expect(profilesFromSettings({})).toEqual([]);
     expect(profilesFromSettings(null)).toEqual([]);
+  });
+});
+
+describe("send consent rules", () => {
+  it("covers every combination of status, steering and consent", async () => {
+    const { canSteer, decideSend, requiredConsent } = await import("../../shared/send-consent");
+    expect(canSteer(undefined)).toBe(false);
+    expect(canSteer({ supportsStreaming: true })).toBe(false);
+    expect(canSteer({ supportsSteering: true })).toBe(true);
+    const cases: [boolean, boolean, "may-interrupt" | "interrupt" | undefined, string][] = [
+      [false, true, undefined, "send:steer"],
+      [false, false, undefined, "confirm"],
+      [false, false, "may-interrupt", "send:steer"],
+      [false, false, "interrupt", "send:interrupt"],
+      [true, true, undefined, "busy"],
+      [true, false, "may-interrupt", "busy"],
+      [true, true, "interrupt", "send:interrupt"],
+    ];
+    for (const [working, steers, consent, expected] of cases) {
+      const decision = decideSend({ working, canSteer: steers }, consent);
+      expect(decision.kind === "send" ? `send:${decision.behavior}` : decision.kind, JSON.stringify({ working, steers, consent })).toBe(expected);
+      // An unconfirmed send never uses "interrupt", and never reaches a provider that cannot steer.
+      if (consent === undefined && decision.kind === "send") {
+        expect(decision.behavior).toBe("steer");
+        expect(steers).toBe(true);
+      }
+    }
+    expect(requiredConsent({ working: true, canSteer: true })).toBe("interrupt");
+    expect(requiredConsent({ working: false, canSteer: false })).toBe("may-interrupt");
+    expect(requiredConsent({ working: false, canSteer: true })).toBeUndefined();
   });
 });

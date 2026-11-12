@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { panelStateSchema } from "./panel";
+import { sendConsentSchema } from "./send-consent";
 import { checkResultSchema, gateStateSchema, runStateSchema } from "./run-state";
 import { isAbsolutePath } from "./settings";
 
@@ -25,6 +26,8 @@ export const rpcErrorCodeSchema = z.enum([
   "agent_not_found",
   /** The agent is working; sending would interrupt its turn. */
   "agent_busy",
+  /** The agent's provider cannot steer: the person must confirm that sending may interrupt it. */
+  "confirmation_required",
   "internal",
 ]);
 export type RpcErrorCode = z.infer<typeof rpcErrorCodeSchema>;
@@ -165,8 +168,10 @@ export const getRunDetailRpc = defineRpc({
 });
 
 /**
- * Send a run's findings to an agent as a prompt, for example to the implementer. Sending to a
- * working agent interrupts its turn, so it fails with `agent_busy` unless `interrupt` is set.
+ * Send a run's findings to an agent as a prompt, for example to the implementer. The rules for
+ * when a send may interrupt the agent, and what `consent` it needs, are in `send-consent.ts`:
+ * `agent_busy` for a working agent without `interrupt`, `confirmation_required` for a provider
+ * that cannot steer without `may-interrupt`.
  */
 export const sendFindingsRpc = defineRpc({
   name: "findings.send",
@@ -175,8 +180,8 @@ export const sendFindingsRpc = defineRpc({
     agentId: agentIdSchema,
     /** Optional text added before the findings. */
     note: z.string().max(20_000).optional(),
-    /** The person confirmed interrupting a working agent. */
-    interrupt: z.boolean().optional(),
+    /** What the person confirmed: that the send may interrupt, or "Interrupt and send". */
+    consent: sendConsentSchema.optional(),
   }),
   output: resultSchema({ agentId: agentIdSchema, sentAt: z.iso.datetime({ offset: true }) }),
 });

@@ -166,9 +166,9 @@ describe("run handlers", () => {
         },
       },
     });
-    const output = await handlers.sendFindings({ runId: "run-1", agentId: "agent-1", interrupt: true }, context);
+    const output = await handlers.sendFindings({ runId: "run-1", agentId: "agent-1", consent: "interrupt" as const }, context);
     expect(sendFindingsRpc.output.parse(output)).toEqual({ ok: true, agentId: "agent-1", sentAt: "2026-01-02T03:04:05.000Z" });
-    expect(sends).toEqual([[paseo, { runId: "run-1", agentId: "agent-1", interrupt: true }]]);
+    expect(sends).toEqual([[paseo, { runId: "run-1", agentId: "agent-1", consent: "interrupt" as const }]]);
     expect(seen).toContain(paseo);
   });
 

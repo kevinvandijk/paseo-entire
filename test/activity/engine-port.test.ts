@@ -48,6 +48,19 @@ describe("merging tracker results into reviewers", () => {
     expect(ids.size).toBe(0);
   });
 
+  it("stops following the tracker once ownership moved to Entire's records, even for the same id", () => {
+    const ids = new Map<string, string>();
+    const reviewer: { key: string; sessionId?: string } = { key: "codex:m" };
+    applyActivityResult(reviewer, { linkedBy: "heuristic", sessionId: "s1" }, ids);
+    expect(ids.get("codex:m")).toBe("s1");
+    // The engine applies the manifest, which names the same session, and takes ownership.
+    ids.delete("codex:m");
+    applyActivityResult(reviewer, { linkedBy: "none" }, ids);
+    expect(reviewer.sessionId).toBe("s1");
+    applyActivityResult(reviewer, { linkedBy: "heuristic", sessionId: "s2" }, ids);
+    expect(reviewer.sessionId).toBe("s1");
+  });
+
   it("never replaces or clears a session id from Entire's records", () => {
     const ids = new Map<string, string>();
     const reviewer = { key: "codex:m", sessionId: "from-manifest" };

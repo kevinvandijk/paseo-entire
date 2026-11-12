@@ -634,6 +634,11 @@ export class ReviewEngine {
       // Entire's printed section holds every message; the manifest only the final one.
       if (!record.reviewerOutputs.has(key)) record.reviewerOutputs.set(key, output);
     }
+    // Entire's records own these reviewers' session ids from now on, even where the tracker
+    // set the same id first.
+    for (const reviewer of state.reviewers) {
+      if (reviewer.inManifest && reviewer.sessionId !== undefined) record.trackerSessionIds.delete(reviewer.key);
+    }
     return true;
   }
 
@@ -826,6 +831,9 @@ export class ReviewEngine {
     record.trackerBusy = true;
     try {
       const results = await record.tracker.poll();
+      // A reply that arrives once the run is being finalized is out of date: the manifest and
+      // Entire's output own the reviewers from here on.
+      if (record.finalizing || isTerminalPhase(state.phase)) return;
       for (const [key, result] of results) {
         const reviewer = state.reviewers.find((entry) => entry.key === key);
         if (!reviewer) continue;

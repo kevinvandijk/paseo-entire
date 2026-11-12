@@ -209,6 +209,22 @@ describe("status command", () => {
     ).toBe("timeout");
   });
 
+  it("keys cached status results by the effective PATH as well as the command", async () => {
+    let runs = 0;
+    const fakeRun: Parameters<typeof runStatusCommand>[0] = async () => {
+      runs += 1;
+      return { exitCode: 0, signal: null, stdout: "{}", stderr: "", timedOut: false, aborted: false, truncated: false };
+    };
+    const cache = new GateStatusCache(fakeRun, now);
+    const argv = ["scripts/review-gate", "status"];
+    await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/usr/bin" } });
+    await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/usr/bin" } });
+    expect(runs).toBe(1);
+    // Extra PATH entries changed in the settings: the old result must not come back.
+    await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/opt/tools/bin:/usr/bin" } });
+    expect(runs).toBe(2);
+  });
+
   it("does not cache a stopped status command", async () => {
     const cache = new GateStatusCache(runCommand, now);
     const controller = new AbortController();

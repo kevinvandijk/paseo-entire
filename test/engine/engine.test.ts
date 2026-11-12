@@ -170,6 +170,53 @@ describe("a profile run from start to done", () => {
     expect(detail.ok && detail.detail.judgeText).toMatch(/^approve — Both reviewers approve/);
   });
 
+  it("ignores a tracker reply that arrives after finalization began, and keeps the manifest's session id", async () => {
+    const system = new FakeSystem();
+    const replies: (() => Promise<Map<string, import("../../server/engine/activity-port").ReviewerActivityResult>>)[] = [];
+    let pending: ((value: Map<string, import("../../server/engine/activity-port").ReviewerActivityResult>) => void) | undefined;
+    const engine = system.engine({
+      createActivityTracker: () => ({
+        poll: () => (replies.shift() ?? (async () => new Map()))(),
+        close: () => {},
+      }),
+    });
+    const id = await started(system, engine);
+    const launch = system.lastLaunch;
+    const pid = launch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    system.process(pid + 2, pid, CODEX, 4);
+    // The tracker links the Claude reviewer to the session the manifest will also name.
+    const thinking = { summary: "Thinking", updatedAt: new Date(system.nowMs).toISOString() };
+    replies.push(async () => new Map([["claude-code:model-a", { linkedBy: "heuristic" as const, sessionId: "00000000-0000-4000-8000-0000000000a1", activity: thinking }]]));
+    await engine.tick();
+    expect((await run(engine, id)).reviewers[0]?.sessionId).toBe("00000000-0000-4000-8000-0000000000a1");
+
+    system.kill(pid + 1);
+    system.kill(pid + 2);
+    system.process(pid + 4, pid, JUDGE, 1);
+    // The next poll hangs until after the run is finalized, then reports the link dropped.
+    replies.push(() => new Promise((resolve) => (pending = resolve)));
+    const inFlight = engine.tick();
+    await settle(() => pending !== undefined);
+
+    launch.print(REVIEW_STDOUT, REVIEW_STDERR);
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
+    system.kill(pid + 4);
+    system.kill(pid);
+    launch.exit({ exitCode: 0 });
+    await settle(() => engine.getRun(id).ok && (engine.getRun(id) as { run: RunState }).run.phase === "done");
+    expect((await run(engine, id)).reviewers[0]?.sessionId).toBe("00000000-0000-4000-8000-0000000000a1");
+    // Only now does the poll that was in flight answer.
+    pending!(new Map([["claude-code:model-a", { linkedBy: "none" as const }]]));
+    await inFlight;
+
+    const state = await run(engine, id);
+    // Neither the session id (owned by the manifest now) nor the activity changed.
+    expect(state.reviewers[0]).toMatchObject({ inManifest: true, sessionId: "00000000-0000-4000-8000-0000000000a1", activity: thinking });
+  });
+
   it("reports a checkout that changed during the review", async () => {
     const system = new FakeSystem();
     system.checkouts = [

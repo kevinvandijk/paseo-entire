@@ -453,3 +453,36 @@ export function ErrorLine({ message }: { message: string }) {
     </Text>
   );
 }
+
+/** A confirmation the person ticks, such as accepting that a send may interrupt an agent. */
+export function CheckRow({ checked, onPress, label }: { checked: boolean; onPress(): void; label: string }) {
+  const { theme, compact } = useUi();
+  const text = useText();
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked }}
+      accessibilityLabel={label}
+      onPress={onPress}
+      hitSlop={compact ? 8 : 0}
+      style={{ flexDirection: "row", gap: 8, alignItems: "flex-start", paddingVertical: compact ? 8 : 4 }}
+    >
+      <View
+        style={{
+          width: 16,
+          height: 16,
+          marginTop: 2,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: checked ? theme.colors.accent : theme.colors.border,
+          backgroundColor: checked ? theme.colors.accent : "transparent",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {checked ? <Icon name="Check" size={12} color={theme.colors.accentForeground} /> : null}
+      </View>
+      <Text style={[text.body, { flex: 1 }]}>{label}</Text>
+    </Pressable>
+  );
+}

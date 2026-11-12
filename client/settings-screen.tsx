@@ -29,7 +29,7 @@ import {
   unknownProfile,
 } from "./repo-draft";
 import { createSaveGuard } from "./save-guard";
-import { type FormBase, type FormErrors, type FormTarget, type InspectOutcome, submitRepoForm } from "./settings-form";
+import { type FormBase, type FormErrors, type FormTarget, type InspectOutcome, saveBase, submitRepoForm } from "./settings-form";
 import { subscribeSetup, takeSetup } from "./store";
 import { Button, ErrorLine, TextButton, UiProvider, useText, useUi } from "./ui-kit";
 import { ENTIRE_DOCS_URL } from "./panel/setup";
@@ -176,12 +176,10 @@ function RepoForm({
   // The values and revision the draft saves against: those the form opened with, until the
   // person reloads, so a save never overwrites changes it has not seen.
   const [base, setBase] = useState<FormBase>(() => ready);
-  const rebaseRequested = useRef(false);
-  useEffect(() => {
-    if (!rebaseRequested.current || settings.status !== "ready") return;
-    rebaseRequested.current = false;
-    setBase(ready);
-  }, [settings.status, ready]);
+  // The newest ready snapshot, read when saving after a reload has finished.
+  const latestReady = useRef(ready);
+  latestReady.current = ready;
+  const reloadFinished = useRef(false);
   const editing = target.kind === "edit";
   const [path, setPath] = useState(target.kind === "add" ? target.path : target.key);
   const [draft, setDraft] = useState<RepoDraft>(() => {
@@ -256,8 +254,11 @@ function RepoForm({
   const save = async () => {
     if (saveGuard.saving) return;
     setSaveFailed(false);
+    const saveAgainst = saveBase(base, latestReady.current, reloadFinished.current);
+    if (saveAgainst !== base) setBase(saveAgainst);
+    reloadFinished.current = false;
     const outcome = await saveGuard.run(() =>
-      submitRepoForm({ target, draft, path, base, inspection, inspect: inspectPath, save: settings.save }),
+      submitRepoForm({ target, draft, path, base: saveAgainst, inspection, inspect: inspectPath, save: settings.save }),
     );
     if (outcome.inspection) showInspection({ inspection: outcome.inspection });
     if (outcome.kind === "invalid") {
@@ -274,16 +275,19 @@ function RepoForm({
   };
 
   const reload = async () => {
-    rebaseRequested.current = true;
+    reloadFinished.current = false;
     setSaveFailed(false);
     await settings.reload();
+    // Only now is the refreshed snapshot (or the next one) the right base for a save.
+    reloadFinished.current = true;
   };
 
   const remove = async () => {
     if (!editing || saveGuard.saving) return;
-    const repos = { ...base.values.repos };
+    const removeBase = saveBase(base, latestReady.current, reloadFinished.current);
+    const repos = { ...removeBase.values.repos };
     delete repos[target.key];
-    const saved = await saveGuard.run(() => settings.save({ ...base.values, repos }, base.revision));
+    const saved = await saveGuard.run(() => settings.save({ ...removeBase.values, repos }, removeBase.revision));
     setRemoving(false);
     if (saved) onClose();
     else setSaveFailed(true);

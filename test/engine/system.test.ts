@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compareCheckouts, porcelainEntries, snapshotCheckout } from "../../server/engine/checkout";
-import { runCommand } from "../../server/engine/command";
+import { killCommandTree, runCommand } from "../../server/engine/command";
 import { GateStatusCache, runStatusCommand } from "../../server/engine/gate";
 import {
   LogTail,
@@ -16,7 +16,7 @@ import {
   sweepRunDirectories,
 } from "../../server/engine/launcher";
 import { createProcessCwdReader, parseLsofCwd } from "../../server/engine/process-cwd";
-import { ProcessTree, inspectReviewTree, listProcesses } from "../../server/engine/processes";
+import { ProcessTree, createProcessStartReader, inspectReviewTree, listProcesses } from "../../server/engine/processes";
 import { gitEnvironment } from "../../server/git";
 
 // These tests run real processes (node, git, ps), never through a shell.
@@ -35,6 +35,36 @@ async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
+
+// Any unhandled rejection during these tests is a failure (cleanup must never reject).
+const unhandled: unknown[] = [];
+const onUnhandled = (reason: unknown) => unhandled.push(reason);
+beforeAll(() => {
+  process.on("unhandledRejection", onUnhandled);
+});
+afterAll(() => {
+  process.off("unhandledRejection", onUnhandled);
+  expect(unhandled).toEqual([]);
+});
+
+const processStart = createProcessStartReader(runCommand);
+
+describe("process start times", () => {
+  it("do not depend on the daemon's or the system's time zone", async () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    try {
+      const self = new ProcessTree(await listProcesses(runCommand)).get(process.pid);
+      const expected = Date.now() - process.uptime() * 1000;
+      expect(Math.abs((self?.startedAtMs ?? 0) - expected)).toBeLessThan(2_000);
+      expect(await processStart(process.pid)).toBe(self?.startedAtMs);
+      expect(await processStart(99_998)).toBeNull();
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+});
 
 describe("runCommand", () => {
   it("captures output and exit codes without a shell", async () => {
@@ -85,6 +115,18 @@ describe("runCommand", () => {
     const descendant = Number(result.stdout.trim());
     expect(isProcessAlive(descendant)).toBe(true);
     process.kill(descendant, "SIGKILL");
+  });
+
+  it("kills its own group even when ps cannot run, without throwing", async () => {
+    const launch = await launchReview({ argv: node("setInterval(() => {}, 1000)"), cwd: "/", env });
+    const pid = launch.pid as number;
+    expect(() =>
+      killCommandTree(pid, () => {
+        throw Object.assign(new Error("spawn ps EPERM"), { code: "EPERM" });
+      }),
+    ).not.toThrow();
+    expect((await launch.exited).signal).toBe("SIGKILL");
+    await launch.dispose();
   });
 
   it("bounds a timeout and ends the descendants it started", async () => {
@@ -180,9 +222,9 @@ describe("launchReview and stopProcessTree", () => {
     expect(observed.pids).toContain(childPid);
     const result = await stopProcessTree({
       rootPid,
-      rootExited: () => launch.hasExited(),
+      ownsRoot: () => !launch.hasExited(),
       known: () => observed.identities,
-      snapshot: async () => new ProcessTree(await listProcesses(runCommand)),
+      processStart,
       signal: (pid, signal) => {
         try {
           process.kill(pid, signal);
@@ -193,7 +235,7 @@ describe("launchReview and stopProcessTree", () => {
       graceMs: 2_000,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     });
-    expect(result.survivors).toEqual([]);
+    expect(result).toEqual({ survivors: [], unconfirmed: [] });
     expect((await launch.exited).signal).toBe("SIGTERM");
     expect(isProcessAlive(childPid)).toBe(false);
     await launch.dispose();
@@ -211,13 +253,13 @@ describe("launchReview and stopProcessTree", () => {
     const signals: [number, string][] = [];
     const result = await stopProcessTree({
       rootPid,
-      rootExited: () => launch.hasExited(),
+      ownsRoot: () => !launch.hasExited(),
       // A stale identity: this pid "started" at another time, so it must not be signalled.
       known: () => [
         { pid: rootPid, startedAtMs: live?.startedAtMs as number },
         { pid: process.pid, startedAtMs: 0 },
       ],
-      snapshot: async () => new ProcessTree(await listProcesses(runCommand)),
+      processStart,
       signal: (pid, signal) => {
         signals.push([pid, signal]);
         try {
@@ -230,7 +272,7 @@ describe("launchReview and stopProcessTree", () => {
       pollMs: 100,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     });
-    expect(result.survivors).toEqual([]);
+    expect(result).toEqual({ survivors: [], unconfirmed: [] });
     expect((await launch.exited).signal).toBe("SIGKILL");
     expect(signals.some(([pid]) => pid === process.pid)).toBe(false);
     expect(signals.map(([, signal]) => signal)).toContain("SIGKILL");

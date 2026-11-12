@@ -3,7 +3,7 @@ import { closeSync, openSync } from "node:fs";
 import { mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { ProcessIdentity, ProcessTree } from "./processes";
+import type { ProcessIdentity } from "./processes";
 
 /**
  * Starts a review command directly (never through a shell) in its own process group, with stdin
@@ -219,68 +219,103 @@ export const signalProcess: Signaller = (pid, signal) => {
 };
 
 export interface StopOptions {
-  rootPid: number;
-  /** True once the root was reaped; until then its pid and group id are safe to signal. */
-  rootExited: () => boolean;
-  /** Every process identity seen in the run's tree so far. */
+  rootPid?: number;
+  /**
+   * True while the engine still holds the unreaped root child. Only then is the root's pid (and
+   * its process group id) guaranteed to be the run's, so only then is the group signalled.
+   */
+  ownsRoot: () => boolean;
+  /** Process identities to end: everything seen in the run's tree. */
   known: () => Iterable<ProcessIdentity>;
-  /** A fresh process snapshot. */
-  snapshot: () => Promise<ProcessTree>;
+  /** Identities currently below the root, to pick up late descendants while the root is owned. */
+  descendants?: () => Promise<ProcessIdentity[]>;
+  /** One process's start time right now (null when gone); used right before each signal. */
+  processStart: (pid: number) => Promise<number | null>;
   signal: Signaller;
   graceMs: number;
   pollMs?: number;
   sleep: (ms: number) => Promise<void>;
 }
 
+export interface StopResult {
+  /** Processes of the run still running at the end. */
+  survivors: number[];
+  /** Processes whose state could not be checked, so they may still run. */
+  unconfirmed: number[];
+}
+
 /**
- * Ends a review's process tree: the root's process group while the root is ours and alive, and
- * every process seen in the tree. Reviewers can start their own groups and outlive the root.
- * A pid is only signalled after a fresh snapshot confirms it is the same process (same start
- * time), right before each signal, so a reused pid is never hit. SIGTERM first, SIGKILL for
- * what is left after the grace period. Returns the pids that were still running at the end.
+ * Ends a review's process tree without ever signalling a process that is not the run's:
+ *
+ * - The process group is signalled only while the engine holds the unreaped root child.
+ * - Any other pid is signalled only right after a fresh check that the process with that pid has
+ *   the start time recorded for it; a reused pid has another start time and is left alone. No
+ *   signal is ever sent from an earlier snapshot.
+ * - A pid that cannot be checked is not signalled, and is reported as unconfirmed.
+ *
+ * SIGTERM first, SIGKILL for what is left after the grace period, then a bounded wait.
  */
-export async function stopProcessTree(options: StopOptions): Promise<{ survivors: number[] }> {
+export async function stopProcessTree(options: StopOptions): Promise<StopResult> {
   const poll = options.pollMs ?? 250;
   const targets = new Map<number, number>();
+  const unconfirmed = new Set<number>();
+  for (const identity of options.known()) targets.set(identity.pid, identity.startedAtMs);
 
-  const refresh = async (): Promise<ProcessTree> => {
-    const tree = await options.snapshot();
-    for (const identity of options.known()) {
-      if (tree.isRunning(identity)) targets.set(identity.pid, identity.startedAtMs);
-    }
-    const root = tree.get(options.rootPid);
-    if (!options.rootExited() && root) {
-      targets.set(root.pid, root.startedAtMs);
-      for (const info of tree.descendants(options.rootPid)) targets.set(info.pid, info.startedAtMs);
-    }
-    for (const [pid, startedAtMs] of targets) {
-      if (!tree.isRunning({ pid, startedAtMs })) targets.delete(pid);
-    }
-    return tree;
-  };
-
-  const send = async (signal: NodeJS.Signals) => {
-    const tree = await refresh();
-    if (!options.rootExited()) options.signal(-options.rootPid, signal);
-    for (const [pid, startedAtMs] of targets) {
-      if (tree.isRunning({ pid, startedAtMs })) options.signal(pid, signal);
+  const discover = async () => {
+    if (!options.descendants || !options.ownsRoot()) return;
+    try {
+      for (const identity of await options.descendants()) {
+        if (!targets.has(identity.pid)) targets.set(identity.pid, identity.startedAtMs);
+      }
+    } catch {
+      // The known identities still get signalled.
     }
   };
 
-  const settled = async (budgetMs: number): Promise<boolean> => {
+  /** Rechecks each target; signals it right after a successful check when `signal` is given. */
+  const sweep = async (signal?: NodeJS.Signals) => {
+    for (const [pid, startedAtMs] of [...targets]) {
+      let current: number | null;
+      try {
+        current = await options.processStart(pid);
+      } catch {
+        unconfirmed.add(pid);
+        continue;
+      }
+      unconfirmed.delete(pid);
+      if (current !== startedAtMs) {
+        // Gone, or the pid now belongs to another process.
+        targets.delete(pid);
+        continue;
+      }
+      if (signal) options.signal(pid, signal);
+    }
+  };
+
+  const signalAll = async (signal: NodeJS.Signals) => {
+    await discover();
+    if (options.rootPid !== undefined && options.ownsRoot()) options.signal(-options.rootPid, signal);
+    await sweep(signal);
+  };
+
+  const waitForEnd = async (budgetMs: number): Promise<boolean> => {
     for (let waited = 0; waited < budgetMs; waited += poll) {
       await options.sleep(poll);
-      await refresh();
-      if (targets.size === 0 && options.rootExited()) return true;
+      await sweep();
+      if (targets.size === 0 && unconfirmed.size === 0 && !options.ownsRoot()) return true;
     }
     return false;
   };
 
-  await send("SIGTERM");
-  if (await settled(options.graceMs)) return { survivors: [] };
-  await send("SIGKILL");
-  await settled(Math.max(poll * 8, 2_000));
-  return { survivors: [...targets.keys()] };
+  await signalAll("SIGTERM");
+  if (await waitForEnd(options.graceMs)) return { survivors: [], unconfirmed: [] };
+  await signalAll("SIGKILL");
+  await waitForEnd(Math.max(poll * 8, 2_000));
+  const survivors = [...targets.keys()].filter((pid) => !unconfirmed.has(pid));
+  if (options.rootPid !== undefined && options.ownsRoot() && !survivors.includes(options.rootPid)) {
+    survivors.push(options.rootPid);
+  }
+  return { survivors, unconfirmed: [...unconfirmed] };
 }
 
 export function isProcessAlive(pid: number): boolean {

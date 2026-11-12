@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   type FileReader,
   SessionStateCache,
+  sameOwnerProcess,
   agentIdFromType,
   findRunManifest,
   isLiveReviewSession,
@@ -65,44 +66,51 @@ describe("readManifests", () => {
 });
 
 describe("findRunManifest", () => {
-  const entry = (stamp: string, overrides: Record<string, unknown> = {}) => ({
+  const entry = (stamp: string, created: string | undefined, overrides: Record<string, unknown> = {}) => ({
     file: `${manifests}/${stamp}-x.json`,
     stamp,
     stampMs: stampToMs(stamp) as number,
-    manifest: { version: 1, worktree_path: CHECKOUT, sources: [], ...overrides },
+    manifest: { version: 1, worktree_path: CHECKOUT, created_at: created, sources: [], ...overrides },
   });
-  const launchedAtMs = Date.UTC(2026, 0, 2, 3, 4, 5, 600);
-  const run = { worktreePath: CHECKOUT, launchedAtMs };
+  const entireStartedAtMs = Date.UTC(2026, 0, 2, 3, 4, 5, 600);
+  const endedAtMs = Date.UTC(2026, 0, 2, 3, 5, 0);
+  const run = { worktreePath: CHECKOUT, entireStartedAtMs, endedAtMs };
 
-  it("never takes a manifest from before the launch", () => {
-    // A command that failed before Entire ran must not inherit an earlier review's result.
-    expect(findRunManifest([entry("20260102T030404")], run)).toBeUndefined();
-    expect(
-      findRunManifest([entry("20260102T030405", { created_at: "2026-01-02T03:04:05.200Z" })], run),
-    ).toBeUndefined();
-    expect(
-      findRunManifest([entry("20260102T030405", { created_at: "2026-01-02T03:04:05.700Z" })], run)?.stamp,
-    ).toBe("20260102T030405");
+  it("only takes a manifest created while this run's Entire process ran", () => {
+    // 50 ms before Entire started: an earlier review's manifest, never this run's result.
+    expect(findRunManifest([entry("20260102T030405", "2026-01-02T03:04:05.550Z")], run)).toBeUndefined();
+    expect(findRunManifest([entry("20260102T030404", "2026-01-02T03:04:04.000Z")], run)).toBeUndefined();
+    // After the run ended.
+    expect(findRunManifest([entry("20260102T030501", "2026-01-02T03:05:01.000Z")], run)).toBeUndefined();
+    // Missing or invalid creation time.
+    expect(findRunManifest([entry("20260102T030410", undefined)], run)).toBeUndefined();
+    expect(findRunManifest([entry("20260102T030410", "soon")], run)).toBeUndefined();
+    expect(findRunManifest([entry("20260102T030405", "2026-01-02T03:04:05.700Z")], run)?.stamp).toBe("20260102T030405");
   });
 
-  it("takes the earliest manifest for this checkout after the launch and before the end", () => {
-    const all = [entry("20260102T030900"), entry("20260102T030410"), entry("20260102T030409", { worktree_path: "/tmp/example-repo-other" })];
+  it("takes the earliest eligible manifest for this checkout", () => {
+    const all = [
+      entry("20260102T030450", "2026-01-02T03:04:50Z"),
+      entry("20260102T030410", "2026-01-02T03:04:10Z"),
+      entry("20260102T030409", "2026-01-02T03:04:09Z", { worktree_path: "/tmp/example-repo-other" }),
+      entry("20260102T030408", "2026-01-02T03:04:08Z", { worktree_path: undefined }),
+    ];
     expect(findRunManifest(all, run)?.stamp).toBe("20260102T030410");
-    expect(findRunManifest(all, { ...run, endedAtMs: Date.UTC(2026, 0, 2, 3, 4, 9) })).toBeUndefined();
-    expect(findRunManifest([entry("20260102T030410", { worktree_path: undefined })], run)).toBeUndefined();
   });
 
   it("uses only the printed findings handle when there is one", () => {
-    const all = [entry("20260102T030410"), entry("20260102T030420")];
+    const all = [entry("20260102T030410", "2026-01-02T03:04:10Z"), entry("20260102T030420", "2026-01-02T03:04:20Z")];
     expect(findRunManifest(all, { ...run, findingsHandle: "20260102T030420" })?.stamp).toBe("20260102T030420");
     expect(findRunManifest(all, { ...run, findingsHandle: "20260102T030430" })).toBeUndefined();
   });
 
   it("requires one of this run's reviewer sessions when they are known", () => {
-    const other = entry("20260102T030410", { sources: [{ session_id: "session-other" }] });
-    const ours = entry("20260102T030420", { sources: [{ session_id: "session-ours" }] });
-    expect(findRunManifest([other, ours], { ...run, sessionIds: new Set(["session-ours"]) })?.stamp).toBe("20260102T030420");
-    expect(findRunManifest([other], { ...run, sessionIds: new Set(["session-ours"]) })).toBeUndefined();
+    const other = entry("20260102T030410", "2026-01-02T03:04:10Z", { sources: [{ session_id: "session-other" }] });
+    const ours = entry("20260102T030420", "2026-01-02T03:04:20Z", { sources: [{ session_id: "session-ours" }] });
+    const empty = entry("20260102T030415", "2026-01-02T03:04:15Z", { sources: [] });
+    const known = { ...run, sessionIds: new Set(["session-ours"]) };
+    expect(findRunManifest([other, empty, ours], known)?.stamp).toBe("20260102T030420");
+    expect(findRunManifest([other, empty], known)).toBeUndefined();
     expect(findRunManifest([other], { ...run, sessionIds: new Set() })?.stamp).toBe("20260102T030410");
   });
 });
@@ -172,6 +180,15 @@ describe("session state", () => {
     expect(reads.count).toBe(101);
     delete files[changed];
     expect(await cache.read(COMMON_DIR)).toHaveLength(99);
+  });
+
+  it("tells a session's owner from a later process with the same pid", async () => {
+    const files = memoryFiles({ [`${sessions}/00000000-0000-4000-8000-0000000000b1.json`]: sessionStateJson() });
+    const [state] = await readSessionStates(COMMON_DIR, files);
+    expect(state?.ownerStartedAtMs).toBe(1767322446100);
+    expect(sameOwnerProcess(state?.ownerStartedAtMs, 1767322446000)).toBe(true);
+    expect(sameOwnerProcess(state?.ownerStartedAtMs, 1767322460000)).toBe(false);
+    expect(sameOwnerProcess(undefined, 1767322446000)).toBe(false);
   });
 
   it("maps agent display names to ids", () => {

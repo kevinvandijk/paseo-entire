@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 /** The outcome of a short command run to completion (checks, status command, `ps`, git). */
 export interface CommandResult {
@@ -100,8 +100,9 @@ export const runCommand: CommandRunner = (argv, options) =>
       }, ms);
     };
     const kill = () => {
-      // After the exit its pid may already belong to another process.
-      if (!exitInfo) void killTree(child.pid);
+      // Only while the child is unreaped are its pid and group ours. Reaping happens on the event
+      // loop, so it cannot happen during the synchronous cleanup.
+      if (!exitInfo && child.pid !== undefined) killCommandTree(child.pid);
       settleWithin(SETTLE_AFTER_KILL_MS);
     };
     const timer = setTimeout(() => {
@@ -143,55 +144,57 @@ export const runCommand: CommandRunner = (argv, options) =>
     );
   });
 
-/** Pids below `pid`, from one `ps` listing. */
-function descendantsOf(pid: number): Promise<number[]> {
-  return new Promise((resolve) => {
-    execFile(
-      "ps",
-      ["-A", "-o", "pid=,ppid="],
-      { env: { PATH: "/bin:/usr/bin", LC_ALL: "C" }, timeout: 2_000, maxBuffer: 8 * 1024 * 1024 },
-      (error, stdout) => {
-        if (error) return resolve([]);
-        const children = new Map<number, number[]>();
-        for (const line of stdout.split("\n")) {
-          const match = /^\s*(\d+)\s+(\d+)/.exec(line);
-          if (!match) continue;
-          const list = children.get(Number(match[2])) ?? [];
-          list.push(Number(match[1]));
-          children.set(Number(match[2]), list);
-        }
-        const found: number[] = [];
-        const queue = [pid];
-        while (queue.length > 0) {
-          for (const child of children.get(queue.shift() as number) ?? []) {
-            if (found.includes(child)) continue;
-            found.push(child);
-            queue.push(child);
-          }
-        }
-        resolve(found);
-      },
-    );
-  });
-}
+const PS_ENV = { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" };
 
-/** Kills a command we started and everything below it, including descendants in other groups. */
-async function killTree(pid: number | undefined): Promise<void> {
-  if (pid === undefined) return;
-  // List first: once the command dies, its descendants are no longer below it.
-  const descendants = await descendantsOf(pid);
-  killGroup(pid);
-  for (const descendant of descendants) {
-    try {
-      process.kill(descendant, "SIGKILL");
-    } catch {
-      // Already gone.
+export type SyncPs = (args: string[]) => string | null;
+
+/** Synchronous `ps` call; null when it fails. */
+const psSync: SyncPs = (args) => {
+  try {
+    return execFileSync("ps", args, { env: PS_ENV, timeout: 1_000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch (error) {
+    // ps exits 1 when a single -p pid does not exist; its output is still meaningful.
+    const stdout = (error as { stdout?: unknown }).stdout;
+    return typeof stdout === "string" ? stdout : null;
+  }
+};
+
+/** Descendants of `pid` outside its process group, with their lstart text, from one listing. */
+function descendantsOutsideGroup(pid: number, ps: SyncPs): { pid: number; lstart: string }[] {
+  const output = ps(["-A", "-o", "pid=,ppid=,pgid=,lstart="]);
+  if (output === null) return [];
+  const rows = new Map<number, { ppid: number; pgid: number; lstart: string }>();
+  for (const line of output.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    if (match) rows.set(Number(match[1]), { ppid: Number(match[2]), pgid: Number(match[3]), lstart: match[4] as string });
+  }
+  const found: { pid: number; lstart: string }[] = [];
+  const queue = [pid];
+  const seen = new Set(queue);
+  while (queue.length > 0) {
+    const parent = queue.shift() as number;
+    for (const [candidate, row] of rows) {
+      if (row.ppid !== parent || seen.has(candidate)) continue;
+      seen.add(candidate);
+      queue.push(candidate);
+      if (row.pgid !== pid) found.push({ pid: candidate, lstart: row.lstart });
     }
   }
+  return found;
 }
 
-function killGroup(pid: number | undefined): void {
-  if (pid === undefined) return;
+/**
+ * Ends a command we started and is still unreaped: its whole process group first, then
+ * descendants that left the group (detached ones), each only after a fresh check that the pid
+ * still has the start time it had when listed. Never throws.
+ */
+export function killCommandTree(pid: number, ps: SyncPs = psSync): void {
+  let detached: { pid: number; lstart: string }[] = [];
+  try {
+    detached = descendantsOutsideGroup(pid, ps);
+  } catch {
+    detached = [];
+  }
   try {
     process.kill(-pid, "SIGKILL");
   } catch {
@@ -199,6 +202,15 @@ function killGroup(pid: number | undefined): void {
       process.kill(pid, "SIGKILL");
     } catch {
       // Already gone.
+    }
+  }
+  for (const descendant of detached) {
+    try {
+      const current = ps(["-o", "lstart=", "-p", String(descendant.pid)]);
+      if (current === null || current.trim() !== descendant.lstart.trim()) continue;
+      process.kill(descendant.pid, "SIGKILL");
+    } catch {
+      // Gone, or not ours.
     }
   }
 }

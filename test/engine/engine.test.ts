@@ -19,6 +19,10 @@ const CLAUDE = "/tmp/example-home/.local/bin/claude -p --output-format stream-js
 const CODEX = "node /tmp/example-home/.npm/bin/codex exec --json --model model-b.1 -";
 const JUDGE = "claude --print --output-format json --model model-c --setting-sources  --tools  --strict-mcp-config";
 
+function isTerminal(phase: string): boolean {
+  return phase === "done" || phase === "failed" || phase === "stopped";
+}
+
 async function run(engine: ReviewEngine, id: string): Promise<RunState> {
   const result = engine.getRun(id);
   if (!result.ok) throw new Error(result.error.message);
@@ -268,6 +272,22 @@ describe("command mode", () => {
     expect(state.verdict).toBe("approve");
   });
 
+  it("never takes a manifest when no entire review process was seen in the run", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    system.on((argv) => argv[0] === "scripts/review-gate", () => ({ exitCode: 0, stdout: "{}" }));
+    const engine = system.engine();
+    const id = await started(system, engine);
+    // Created during the run, for this checkout, but no Entire process ran in this run's tree.
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
+    system.lastLaunch.exit({ exitCode: 2 });
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    const state = await run(engine, id);
+    expect(state.phase).toBe("failed");
+    expect(state.verdict).toBeUndefined();
+  });
+
   it("does not inherit an earlier review's manifest when the command fails first", async () => {
     const system = new FakeSystem();
     commandMode(system);
@@ -436,6 +456,74 @@ describe("stopping", () => {
     expect(system.alive.has(pid + 1)).toBe(false);
   });
 
+  it("retries a failed identity check instead of giving up", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    system.ignoresTerm.add(pid + 1);
+    system.startFailures.set(pid + 1, 2);
+    await engine.tick();
+    await engine.stop(id);
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "stopped");
+    expect(system.alive.has(pid + 1)).toBe(false);
+    expect((await run(engine, id)).problems).toEqual([]);
+  });
+
+  it("reports a shutdown it cannot confirm instead of a clean stop", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    system.ignoresTerm.add(pid + 1);
+    // The reviewer's identity can never be checked, so it is never signalled on its own.
+    system.startFailures.set(pid + 1, 1_000);
+    await engine.tick();
+    await engine.stop(id);
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "stopped");
+    const state = await run(engine, id);
+    expect(state.problems).toEqual([
+      expect.objectContaining({
+        code: "incomplete-shutdown",
+        severity: "error",
+        detail: `Could not check whether these ended: ${pid + 1}.`,
+      }),
+    ]);
+    expect(system.signals.filter(([target]) => target === pid + 1)).toEqual([]);
+  });
+
+  it("signals the process group only while the root is still the engine's child", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    let statusStarted = false;
+    system.on(
+      (argv) => argv.join(" ") === "scripts/review-gate status",
+      (_argv, options) =>
+        new Promise((resolve) => {
+          statusStarted = true;
+          options.signal?.addEventListener("abort", () => resolve({ exitCode: null, aborted: true }));
+        }),
+    );
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "bun scripts/review-gate.ts run");
+    await engine.tick();
+    system.kill(pid);
+    system.lastLaunch.exit({ exitCode: 1 });
+    await settle(() => statusStarted);
+    // The root was reaped; another process now has its pid.
+    system.process(pid, 1, "/usr/bin/vim notes.txt", 0);
+    await engine.stop(id);
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    expect(system.signals).toEqual([]);
+    expect(system.alive.has(pid)).toBe(true);
+  });
+
   it("treats a printed result as finishing, so Stop keeps it", async () => {
     const system = new FakeSystem();
     const engine = system.engine();
@@ -503,8 +591,10 @@ describe("reviews started outside Paseo", () => {
   it("are found through Entire's live reviewer sessions when the working directory is unreadable", async () => {
     const system = new FakeSystem();
     system.process(5000, 1, "entire review --profile quick");
-    system.process(4103, 5000, CLAUDE);
-    system.files[`${COMMON_DIR}/entire-sessions/00000000-0000-4000-8000-0000000000b1.json`] = sessionStateJson();
+    const owner = system.process(4103, 5000, CLAUDE);
+    system.files[`${COMMON_DIR}/entire-sessions/00000000-0000-4000-8000-0000000000b1.json`] = sessionStateJson({
+      owner: { pid: 4103, start: String(owner.startedAtMs / 1000 + 0.4) },
+    });
     const engine = system.engine();
     const listed = await engine.listRuns("ws-example");
     expect(listed.ok && listed.runs.map((entry) => entry.pid)).toEqual([5000]);
@@ -561,6 +651,41 @@ describe("reviews started outside Paseo", () => {
     const engine = system.engine();
     const listed = await engine.listRuns("ws-example");
     expect(listed.ok && listed.runs.map((entry) => entry.pid)).toEqual([5100]);
+  });
+
+  it("ignore session evidence whose owner pid now belongs to another process", async () => {
+    const system = new FakeSystem();
+    system.process(5000, 1, "entire review --profile quick", 3);
+    system.process(4103, 5000, CLAUDE, 2);
+    // The session's owner started long before the process that has its pid now.
+    system.files[`${COMMON_DIR}/entire-sessions/00000000-0000-4000-8000-0000000000b1.json`] = sessionStateJson({
+      owner: { pid: 4103, start: String(system.nowMs / 1000 - 3_600) },
+    });
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    expect(listed.ok && listed.runs).toEqual([]);
+  });
+
+  it("let an observed nested-worktree directory outweigh session evidence", async () => {
+    const system = new FakeSystem();
+    const nested = `${CHECKOUT}/.worktrees/other`;
+    system.toplevels.set(nested, nested);
+    system.process(5000, 1, "entire review --profile quick", 3);
+    system.cwds.set(5000, nested);
+    const owner = system.process(4103, 5000, CLAUDE, 2);
+    system.files[`${COMMON_DIR}/entire-sessions/00000000-0000-4000-8000-0000000000b1.json`] = sessionStateJson({
+      owner: { pid: 4103, start: String(owner.startedAtMs / 1000) },
+    });
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    expect(listed.ok && listed.runs).toEqual([]);
+  });
+
+  it("share one in-flight process snapshot between concurrent queries", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine({ workspaceDirectory: async () => CHECKOUT });
+    await Promise.all([engine.listRuns("ws-example"), engine.listRuns("ws-other"), engine.listRuns("ws-third")]);
+    expect(system.listings.ps).toBe(1);
   });
 
   it("share one discovery snapshot and cached session state across queries", async () => {

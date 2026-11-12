@@ -9,14 +9,16 @@ import {
   programOf,
 } from "../../server/engine/processes";
 
-/** `ps` lstart for a local time. */
+/** `ps` lstart as printed with TZ=UTC. */
 function lstart(seconds: number): string {
-  const date = new Date(2026, 0, 2, 3, 9, seconds);
-  const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getDay()];
-  const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map((part) => String(part).padStart(2, "0")).join(":");
-  return `${day} Jan ${String(date.getDate()).padStart(2)} ${time} 2026`;
+  const date = new Date(Date.UTC(2026, 0, 2, 3, 9, seconds));
+  const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getUTCDay()];
+  const time = [date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds()]
+    .map((part) => String(part).padStart(2, "0"))
+    .join(":");
+  return `${day} Jan ${String(date.getUTCDate()).padStart(2)} ${time} 2026`;
 }
-const AT = (seconds: number) => new Date(2026, 0, 2, 3, 9, seconds).getTime();
+const AT = (seconds: number) => Date.UTC(2026, 0, 2, 3, 9, seconds);
 
 /** A synthetic `ps -A -ww -o pid=,ppid=,lstart=,args=` listing of a gate running a review. */
 const PS_OUTPUT = [
@@ -35,9 +37,16 @@ const PS_OUTPUT = [
 ].join("\n");
 
 describe("parseStartTime", () => {
-  it("reads ps lstart in local time", () => {
-    expect(parseStartTime("Fri Jan  2 03:09:16 2026")).toBe(new Date(2026, 0, 2, 3, 9, 16).getTime());
-    expect(parseStartTime("Thu Nov 12 18:37:00 2026")).toBe(new Date(2026, 10, 12, 18, 37, 0).getTime());
+  it("reads ps lstart as UTC, whatever Node's time zone is", () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "Europe/Amsterdam";
+    try {
+      expect(parseStartTime("Fri Jan  2 03:09:16 2026")).toBe(Date.UTC(2026, 0, 2, 3, 9, 16));
+      expect(parseStartTime("Thu Nov 12 18:37:00 2026")).toBe(Date.UTC(2026, 10, 12, 18, 37, 0));
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
     expect(parseStartTime("yesterday")).toBeNull();
     expect(parseStartTime("Thu Foo 12 18:37:00 2026")).toBeNull();
   });

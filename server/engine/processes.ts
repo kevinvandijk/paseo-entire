@@ -28,15 +28,21 @@ export interface ProcessIdentity {
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/** Parses `ps` lstart in the C locale (`Thu Nov 12 18:37:00 2026`, local time). */
+/**
+ * Parses `ps` lstart (`Thu Nov 12 18:37:00 2026`). `ps` runs with `TZ=UTC` and `LC_ALL=C`, so the
+ * value is UTC whatever the daemon's or the system's time zone is.
+ */
 export function parseStartTime(value: string): number | null {
   const match = /^\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})$/.exec(value.trim());
   if (!match) return null;
   const month = MONTHS.indexOf(match[1] as string);
   if (month === -1) return null;
   const [, , day, hours, minutes, seconds, year] = match.map(Number) as number[];
-  return new Date(year as number, month, day, hours, minutes, seconds).getTime();
+  return Date.UTC(year as number, month, day, hours, minutes, seconds);
 }
+
+/** The environment every `ps` call runs with: fixed locale and UTC times. */
+export const PS_ENV = { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" };
 
 const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{1,2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/;
 
@@ -57,7 +63,7 @@ export function parseProcessList(output: string): ProcessInfo[] {
 export async function listProcesses(run: CommandRunner): Promise<ProcessInfo[]> {
   const result = await run(["ps", "-A", "-ww", "-o", "pid=,ppid=,lstart=,args="], {
     cwd: "/",
-    env: { PATH: "/bin:/usr/bin", LC_ALL: "C" },
+    env: PS_ENV,
     timeoutMs: 10_000,
     maxOutputBytes: 16 * 1024 * 1024,
   });
@@ -65,6 +71,24 @@ export async function listProcesses(run: CommandRunner): Promise<ProcessInfo[]> 
     throw new Error(`ps failed: ${result.startError ?? (result.stderr.trim() || result.exitCode)}`);
   }
   return parseProcessList(result.stdout);
+}
+
+/**
+ * The start time of one process right now: null when no process has that pid, an error when `ps`
+ * could not tell. Used right before signalling a pid that is not the engine's own child.
+ */
+export type ProcessStartReader = (pid: number) => Promise<number | null>;
+
+export function createProcessStartReader(run: CommandRunner): ProcessStartReader {
+  return async (pid) => {
+    const result = await run(["ps", "-o", "lstart=", "-p", String(pid)], { cwd: "/", env: PS_ENV, timeoutMs: 5_000 });
+    if (result.startError || result.timedOut) throw new Error(`ps failed: ${result.startError ?? "timed out"}`);
+    const started = parseStartTime(result.stdout);
+    if (started !== null) return started;
+    // ps exits 1 with no output when the process does not exist.
+    if (result.exitCode === 1 && result.stdout.trim() === "") return null;
+    throw new Error(`ps could not report process ${pid}: ${result.stderr.trim() || `exit code ${result.exitCode}`}`);
+  };
 }
 
 export class ProcessTree {

@@ -72,6 +72,8 @@ export class FakeSystem {
   fileReads = 0;
   /** Processes that ignore SIGTERM (they still die on SIGKILL). */
   ignoresTerm = new Set<number>();
+  /** How many more times `processStart` fails, per pid. */
+  startFailures = new Map<number, number>();
   markers = new Set<string>();
   executables = new Set(["entire"]);
   settings: EntireSettings = entireSettingsSchema.parse({
@@ -183,6 +185,14 @@ export class FakeSystem {
       listProcesses: async () => {
         this.listings.ps += 1;
         return [...this.processes];
+      },
+      processStart: async (pid) => {
+        const failures = this.startFailures.get(pid) ?? 0;
+        if (failures > 0) {
+          this.startFailures.set(pid, failures - 1);
+          throw new Error("ps failed");
+        }
+        return this.processes.find((entry) => entry.pid === pid)?.startedAtMs ?? null;
       },
       readProcessCwds: async (pids) => new Map(pids.flatMap((pid) => (this.cwds.has(pid) ? [[pid, this.cwds.get(pid) as string]] : []))),
       workspaceDirectory: async (workspaceId) => (workspaceId === "ws-example" ? CHECKOUT : null),

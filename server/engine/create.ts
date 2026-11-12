@@ -13,7 +13,7 @@ import { resolveExecutable } from "./environment";
 import { markerExists } from "./gate";
 import { launchReview, signalProcess, sweepRunDirectories } from "./launcher";
 import { createProcessCwdReader } from "./process-cwd";
-import { listProcesses } from "./processes";
+import { createProcessStartReader, listProcesses } from "./processes";
 
 /** The engine wired to the real system: processes, files, git and the plugin settings. */
 export function createReviewEngine(options: {
@@ -31,6 +31,7 @@ export function createReviewEngine(options: {
     run: runCommand,
     launch: launchReview,
     listProcesses: () => listProcesses(runCommand),
+    processStart: createProcessStartReader(runCommand),
     readProcessCwds: createProcessCwdReader(runCommand),
     async workspaceDirectory(workspaceId) {
       const paseo = options.paseo();

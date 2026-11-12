@@ -103,42 +103,44 @@ export async function readManifests(
   return found.sort((a, b) => b.stampMs - a.stampMs);
 }
 
-/** What ties a manifest to one run. */
+/**
+ * What ties a manifest to one run. A manifest can only belong to a run in which an `entire
+ * review` process was observed: without one there is no correlation at all.
+ */
 export interface RunCorrelation {
   worktreePath: string;
-  /** When the review command was launched (or the outside `entire review` started), epoch ms. */
-  launchedAtMs: number;
-  /** When the run ended, if it has. */
-  endedAtMs?: number;
+  /** Start of the `entire review` process observed in this run (epoch ms). */
+  entireStartedAtMs: number;
+  /** When the run ended. */
+  endedAtMs: number;
   /** The handle Entire printed for this run. When set, no other manifest is accepted. */
   findingsHandle?: string;
-  /** Session ids known to belong to this run's reviewers. */
+  /** Session ids Entire's session state shows for this run's reviewer processes. */
   sessionIds?: ReadonlySet<string>;
 }
 
 function belongsToRun(entry: ManifestFile, run: RunCorrelation): boolean {
   const { manifest } = entry;
-  // A manifest must name this checkout.
   if (manifest.worktree_path === undefined) return false;
   if (path.resolve(manifest.worktree_path) !== path.resolve(run.worktreePath)) return false;
-  // Entire starts after the launch: its stamp (whole seconds) and creation time are not earlier.
-  if (entry.stampMs < Math.floor(run.launchedAtMs / 1000) * 1000) return false;
+  // Created by this Entire process: a valid creation time within its lifetime.
   const createdMs = manifest.created_at ? Date.parse(manifest.created_at) : Number.NaN;
-  if (!Number.isNaN(createdMs) && createdMs < run.launchedAtMs - 100) return false;
-  if (run.endedAtMs !== undefined && entry.stampMs > run.endedAtMs) return false;
+  if (Number.isNaN(createdMs)) return false;
+  if (createdMs < run.entireStartedAtMs || createdMs > run.endedAtMs) return false;
+  if (entry.stampMs < Math.floor(run.entireStartedAtMs / 1000) * 1000 || entry.stampMs > run.endedAtMs) return false;
   // When this run's reviewer sessions are known, the manifest must list one of them.
-  const listed = manifest.sources.flatMap((source) => (source.session_id ? [source.session_id] : []));
-  if (run.sessionIds && run.sessionIds.size > 0 && listed.length > 0) {
+  if (run.sessionIds && run.sessionIds.size > 0) {
+    const listed = manifest.sources.flatMap((source) => (source.session_id ? [source.session_id] : []));
     if (!listed.some((id) => run.sessionIds?.has(id))) return false;
   }
   return true;
 }
 
 /**
- * The manifest of one run: with a printed findings handle, only the manifest stamped with it;
- * otherwise the earliest manifest for this checkout created after the launch (and before the
- * end) that lists this run's reviewer sessions when they are known. An older manifest never
- * counts, so a command that fails before Entire ran cannot inherit an earlier review's result.
+ * The manifest of one run: with a printed findings handle only the manifest stamped with it,
+ * otherwise the earliest eligible one. Eligible means: this checkout, created (valid time) while
+ * this run's `entire review` process ran, and listing one of this run's reviewer sessions when
+ * they are known. Anything else never supplies a result.
  */
 export function findRunManifest(
   manifests: readonly ManifestFile[],
@@ -166,7 +168,7 @@ const sessionStateSchema = z.looseObject({
   started_at: z.string().optional(),
   ended_at: z.string().optional(),
   transcript_path: z.string().optional(),
-  owner: z.looseObject({ pid: z.number().optional() }).optional(),
+  owner: z.looseObject({ pid: z.number().optional(), start: z.union([z.string(), z.number()]).optional() }).optional(),
 });
 
 export interface EntireSessionState {
@@ -180,9 +182,23 @@ export interface EntireSessionState {
   endedAt?: string;
   transcriptPath?: string;
   ownerPid?: number;
+  /** The owner process's start time (epoch ms), to tell it from a later process with its pid. */
+  ownerStartedAtMs?: number;
 }
 
 const SESSION_FILE = /^[0-9A-Za-z][0-9A-Za-z_-]*\.json$/;
+
+/** `owner.start` is epoch seconds with a fraction (`"1767322446.1"`). */
+function ownerStart(value: string | number | undefined): number | undefined {
+  const seconds = typeof value === "number" ? value : value === undefined ? Number.NaN : Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined;
+}
+
+/** Whether a process start time (whole seconds from `ps`) matches a session's recorded owner start. */
+export function sameOwnerProcess(sessionOwnerStartMs: number | undefined, processStartedAtMs: number): boolean {
+  if (sessionOwnerStartMs === undefined) return false;
+  return Math.abs(sessionOwnerStartMs - processStartedAtMs) < 1_500;
+}
 
 function sessionFromJson(text: string, name: string): EntireSessionState | undefined {
   try {
@@ -200,6 +216,7 @@ function sessionFromJson(text: string, name: string): EntireSessionState | undef
       endedAt: state.ended_at,
       transcriptPath: state.transcript_path,
       ownerPid: state.owner?.pid,
+      ownerStartedAtMs: ownerStart(state.owner?.start),
     };
   } catch {
     // Partly written.

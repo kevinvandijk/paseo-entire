@@ -21,6 +21,7 @@ import {
   findRunManifest,
   isLiveReviewSession,
   readManifests,
+  sameOwnerProcess,
 } from "./entire-files";
 import { reviewEnvironment } from "./environment";
 import { GateStatusCache } from "./gate";
@@ -30,6 +31,7 @@ import type { ProcessCwdReader } from "./process-cwd";
 import {
   type ProcessIdentity,
   type ProcessInfo,
+  type ProcessStartReader,
   ProcessTree,
   commandWords,
   inspectReviewTree,
@@ -56,6 +58,8 @@ export interface EngineDependencies {
   run: CommandRunner;
   launch: Launcher;
   listProcesses(): Promise<ProcessInfo[]>;
+  /** One process's start time right now; checked right before signalling it. */
+  processStart: ProcessStartReader;
   readProcessCwds: ProcessCwdReader;
   workspaceDirectory(workspaceId: string): Promise<string | null>;
   resolveRepo(cwd: string): Promise<RepoLocation>;
@@ -107,9 +111,16 @@ interface RunRecord {
   abort: AbortController;
   /** Ending the process tree; the run stays stopping until it completes. */
   termination?: Promise<void>;
-  survivors: number[];
+  /** Set when the shutdown could not be confirmed: processes may still run. */
+  shutdownProblem?: string;
   finalizing: boolean;
   sawEntire: boolean;
+  /**
+   * Start of the `entire review` process observed in this run: the launch time for a profile run
+   * (the plugin started Entire itself), otherwise its `ps` start time. Without it no manifest can
+   * belong to the run.
+   */
+  entireStartedAtMs?: number;
   checkoutBefore?: CheckoutState;
   /** Every process seen in the run's tree (pid to start time), for stopping it later. */
   identities: Map<number, number>;
@@ -157,7 +168,7 @@ export class ReviewEngine {
   private readonly locations = new Map<string, { atMs: number; repo: RepoLocation }>();
   private readonly checksCache = new Map<string, { atMs: number; signature: string; report: CheckReport; checkedAt: string }>();
   private readonly lastDetection = new Map<string, number>();
-  private discovery?: { atMs: number; tree: ProcessTree; cwds: Map<number, string | null> };
+  private discovery?: { atMs: number; snapshot: Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> };
   private readonly checkoutOfCwd = new Map<string, { atMs: number; toplevel: string | null }>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private ticking = false;
@@ -400,7 +411,6 @@ export class ReviewEngine {
       context,
       stopRequested: false,
       abort: new AbortController(),
-      survivors: [],
       finalizing: false,
       sawEntire: false,
       identities: new Map(),
@@ -438,7 +448,10 @@ export class ReviewEngine {
       const launched = await this.deps.launch({ argv: state.command, cwd: context.cwd, env: context.env });
       record.launched = launched;
       // In profile mode the launched process is Entire itself.
-      if (repo.mode === "profile") record.sawEntire = true;
+      if (repo.mode === "profile") {
+        record.sawEntire = true;
+        record.entireStartedAtMs = record.launchedAtMs;
+      }
       if (launched.pid !== undefined) {
         record.rootPid = launched.pid;
         state.pid = launched.pid;
@@ -520,7 +533,7 @@ export class ReviewEngine {
         }),
       );
     }
-    this.reportSurvivors(record);
+    this.reportShutdown(record);
 
     if (record.stopRequested && !stoppedWhileFinishing) {
       this.finish(record, "stopped");
@@ -564,13 +577,13 @@ export class ReviewEngine {
     await record.launched?.dispose().catch(() => {});
   }
 
-  private reportSurvivors(record: RunRecord): void {
-    if (record.survivors.length === 0) return;
+  private reportShutdown(record: RunRecord): void {
+    if (!record.shutdownProblem) return;
     record.state.problems.push({
-      code: "processes-survived",
+      code: "incomplete-shutdown",
       severity: "error",
-      title: "Some processes did not stop",
-      detail: `These processes were still running after SIGKILL: ${record.survivors.join(", ")}.`,
+      title: "The review's processes may still be running",
+      detail: record.shutdownProblem,
     });
   }
 
@@ -583,13 +596,12 @@ export class ReviewEngine {
     const ids = new Set<string>();
     const reviewerPids = new Set([...record.reviewerPids.values()].flat());
     if (reviewerPids.size === 0) return ids;
-    const launchedAtMs = record.launchedAtMs ?? Date.parse(record.state.createdAt);
     for (const session of await this.sessions.read(record.context.repo.commonDir)) {
       if (session.kind !== "agent_review" || session.ownerPid === undefined || !reviewerPids.has(session.ownerPid)) continue;
       if (session.worktreePath && path.resolve(session.worktreePath) !== path.resolve(record.context.cwd)) continue;
-      const startedMs = session.startedAt ? Date.parse(session.startedAt) : Number.NaN;
-      // A pid alone could be reused: the session must also have started during this run.
-      if (!Number.isNaN(startedMs) && startedMs < launchedAtMs - 1_000) continue;
+      // The owner must be the process this run saw with that pid, not an earlier one.
+      const seenStart = record.identities.get(session.ownerPid);
+      if (seenStart === undefined || !sameOwnerProcess(session.ownerStartedAtMs, seenStart)) continue;
       ids.add(session.sessionId);
     }
     return ids;
@@ -597,11 +609,13 @@ export class ReviewEngine {
 
   private async applyRunManifest(record: RunRecord): Promise<boolean> {
     const { state, context } = record;
-    const launchedAtMs = record.launchedAtMs ?? Date.parse(state.startedAt ?? state.createdAt);
-    const manifests = await readManifests(context.repo.commonDir, { sinceMs: launchedAtMs - 2_000, files: this.deps.files });
+    // No `entire review` process observed in this run: no manifest can be its result.
+    const entireStartedAtMs = record.entireStartedAtMs;
+    if (entireStartedAtMs === undefined) return false;
+    const manifests = await readManifests(context.repo.commonDir, { sinceMs: entireStartedAtMs - 2_000, files: this.deps.files });
     const manifest = findRunManifest(manifests, {
       worktreePath: context.cwd,
-      launchedAtMs,
+      entireStartedAtMs,
       endedAtMs: record.exitedAtMs ?? this.deps.now().getTime(),
       findingsHandle: state.findingsHandle,
       sessionIds: await this.runSessionIds(record).catch(() => new Set<string>()),
@@ -632,20 +646,29 @@ export class ReviewEngine {
 
   /** Ends the run's process tree, once; later calls wait for the same termination. */
   private terminate(record: RunRecord): Promise<void> {
+    const rootPid = record.rootPid;
     record.termination ??= stopProcessTree({
-      rootPid: record.rootPid ?? 0,
-      rootExited: () => record.rootPid === undefined || record.launched?.hasExited() !== false,
+      rootPid,
+      ownsRoot: () => record.launched !== undefined && rootPid !== undefined && !record.launched.hasExited(),
       known: () => [...record.identities].map(([pid, startedAtMs]) => ({ pid, startedAtMs })),
-      snapshot: async () => new ProcessTree(await this.deps.listProcesses()),
+      descendants: async () =>
+        rootPid === undefined ? [] : inspectReviewTree(new ProcessTree(await this.deps.listProcesses()), rootPid).identities,
+      processStart: this.deps.processStart,
       signal: this.deps.signal,
       graceMs: this.deps.stopGraceMs ?? 5_000,
       pollMs: this.deps.stopPollMs ?? 250,
       sleep: this.deps.sleep,
     })
-      .then(({ survivors }) => {
-        record.survivors = survivors;
+      .then(({ survivors, unconfirmed }) => {
+        const parts: string[] = [];
+        if (survivors.length > 0) parts.push(`Still running after SIGKILL: ${survivors.join(", ")}.`);
+        if (unconfirmed.length > 0) parts.push(`Could not check whether these ended: ${unconfirmed.join(", ")}.`);
+        if (parts.length > 0) record.shutdownProblem = parts.join(" ");
       })
-      .catch((error) => console.error("Stopping a review failed", error));
+      .catch((error) => {
+        console.error("Stopping a review failed", error);
+        record.shutdownProblem = `Stopping the review failed: ${describe(error)}`;
+      });
     return record.termination;
   }
 
@@ -725,6 +748,7 @@ export class ReviewEngine {
       for (const identity of observation.identities) record.identities.set(identity.pid, identity.startedAtMs);
       if (observation.entire) {
         record.sawEntire = true;
+        record.entireStartedAtMs ??= observation.entire.startedAtMs;
         entireRunning = true;
       }
       applyObservedProcesses(state, observation, this.deps.now().toISOString());
@@ -806,12 +830,20 @@ export class ReviewEngine {
 
   // ---------------------------------------------------------------- reviews started outside Paseo
 
-  /** One process snapshot (and the working directories read from it) shared by all queries. */
-  private async discoverySnapshot(): Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> {
+  /**
+   * One process snapshot (and the working directories read from it) shared by all queries,
+   * including ones that arrive while it is still being taken.
+   */
+  private discoverySnapshot(): Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> {
     const nowMs = this.deps.now().getTime();
-    if (this.discovery && nowMs - this.discovery.atMs < DISCOVERY_SNAPSHOT_MS) return this.discovery;
-    this.discovery = { atMs: nowMs, tree: new ProcessTree(await this.deps.listProcesses()), cwds: new Map() };
-    return this.discovery;
+    if (this.discovery && nowMs - this.discovery.atMs < DISCOVERY_SNAPSHOT_MS) return this.discovery.snapshot;
+    const snapshot = this.deps.listProcesses().then((processes) => ({ tree: new ProcessTree(processes), cwds: new Map<number, string | null>() }));
+    const entry = { atMs: nowMs, snapshot };
+    this.discovery = entry;
+    snapshot.catch(() => {
+      if (this.discovery === entry) this.discovery = undefined;
+    });
+    return snapshot;
   }
 
   /** The checkout (git toplevel) a directory belongs to, so nested worktrees are told apart. */
@@ -857,18 +889,28 @@ export class ReviewEngine {
       const read = await this.deps.readProcessCwds(unread);
       for (const pid of unread) cwds.set(pid, read.get(pid) ?? null);
     }
+    /** True or false when the process's working directory is known, undefined when it is not. */
+    const inThisCheckout = async (info: ProcessInfo): Promise<boolean | undefined> => {
+      const cwd = cwds.get(info.pid);
+      if (!cwd) return undefined;
+      if (!within(context.cwd, cwd)) return false;
+      // A subdirectory of this checkout, but not a nested worktree or repository inside it.
+      return cwd === context.cwd || (await this.checkoutOf(cwd)) === context.cwd;
+    };
     const found = new Map<number, ProcessInfo>();
     for (const info of candidates) {
-      const cwd = cwds.get(info.pid);
-      if (!cwd || !within(context.cwd, cwd)) continue;
-      // A subdirectory of this checkout, but not a nested worktree or repository inside it.
-      if (cwd !== context.cwd && (await this.checkoutOf(cwd)) !== context.cwd) continue;
-      found.set(info.pid, info);
+      if ((await inThisCheckout(info)) === true) found.set(info.pid, info);
     }
     for (const session of await this.sessions.read(context.repo.commonDir)) {
       if (!isLiveReviewSession(session, context.cwd) || session.ownerPid === undefined) continue;
-      const entire = tree.findAncestor(session.ownerPid, (info) => isEntireReviewRun(info.args));
-      if (entire && !owned.has(entire.pid)) found.set(entire.pid, entire);
+      // The pid must still be the session's own process, not a later one that reused it.
+      const owner = tree.get(session.ownerPid);
+      if (!owner || !sameOwnerProcess(session.ownerStartedAtMs, owner.startedAtMs)) continue;
+      const entire = tree.findAncestor(owner.pid, (info) => isEntireReviewRun(info.args));
+      if (!entire || owned.has(entire.pid)) continue;
+      // An observed working directory elsewhere outweighs session evidence.
+      if ((await inThisCheckout(entire)) === false) continue;
+      found.set(entire.pid, entire);
     }
 
     const external = this.store.activeFor(context.workspaceId).filter((record) => record.state.origin === "external");
@@ -923,6 +965,7 @@ export class ReviewEngine {
     record.rootPid = info.pid;
     record.rootStartedAtMs = info.startedAtMs;
     record.launchedAtMs = info.startedAtMs;
+    record.entireStartedAtMs = info.startedAtMs;
     record.sawEntire = true;
     record.identities.set(info.pid, info.startedAtMs);
     record.state.pid = info.pid;

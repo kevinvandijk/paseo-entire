@@ -11,7 +11,7 @@ import { ReviewEngine, defaultRunId } from "./engine";
 import { nodeFileReader } from "./entire-files";
 import { resolveExecutable } from "./environment";
 import { markerExists } from "./gate";
-import { isProcessAlive, launchReview, signalProcess } from "./launcher";
+import { launchReview, signalProcess, sweepRunDirectories } from "./launcher";
 import { createProcessCwdReader } from "./process-cwd";
 import { listProcesses } from "./processes";
 
@@ -22,6 +22,7 @@ export function createReviewEngine(options: {
   createActivityTracker?: ActivityTrackerFactory;
 }): ReviewEngine {
   const now = () => new Date();
+  void sweepRunDirectories().catch(() => {});
   return new ReviewEngine({
     now,
     newRunId: defaultRunId,
@@ -29,7 +30,7 @@ export function createReviewEngine(options: {
     homeDir: homedir(),
     run: runCommand,
     launch: launchReview,
-    listProcesses: () => listProcesses(runCommand, now().getTime()),
+    listProcesses: () => listProcesses(runCommand),
     readProcessCwds: createProcessCwdReader(runCommand),
     async workspaceDirectory(workspaceId) {
       const paseo = options.paseo();
@@ -55,7 +56,6 @@ export function createReviewEngine(options: {
     markerExists,
     snapshotCheckout: (cwd) => snapshotCheckout(runCommand, cwd),
     signal: signalProcess,
-    isAlive: isProcessAlive,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     createActivityTracker: options.createActivityTracker,
   });

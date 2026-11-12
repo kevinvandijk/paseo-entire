@@ -2,7 +2,7 @@ import path from "node:path";
 import type { CheckResult } from "../../shared/run-state";
 import type { RepoSettings } from "../../shared/settings";
 import { type CommandRunner, commandFailureReason } from "./command";
-import { codexConfigPath, evaluateCodexTrust } from "./codex-trust";
+import { codexConfigPath, codexTrustPath, evaluateCodexTrust } from "./codex-trust";
 import {
   type ReviewProfile,
   parseEntireStatusJson,
@@ -39,6 +39,8 @@ export interface CheckDependencies {
 export interface CheckReport {
   checks: CheckResult[];
   entireVersion?: string;
+  /** The directory a `cd '…' && codex` command should target to save Codex trust. */
+  codexTrustPath: string;
 }
 
 const ENTIRE_TIMEOUT_MS = 20_000;
@@ -198,12 +200,16 @@ async function checkCodexTrust(
   target: CheckTarget,
   deps: CheckDependencies,
   profile: ReviewProfile | undefined,
-): Promise<CheckResult | undefined> {
+): Promise<{ check?: CheckResult; trustPath: string }> {
+  const configText = await deps.readFile(codexConfigPath(target.env, target.homeDir));
+  const trustPath = codexTrustPath(configText, target.cwd, target.repoKey);
+  const command = codexTrustCommand(trustPath);
+  const named = trustPath === target.repoKey ? "" : ` Codex has its own entry for ${trustPath}, which it reads before the repository's.`;
   const hooksText = await deps.readFile(path.join(target.cwd, ".codex", "hooks.json"));
   const profileHasCodex = profile?.reviewerAgents.includes("codex") === true;
   // Only relevant when Codex reviewers can run here.
-  if (hooksText === null && !profileHasCodex) return undefined;
-  if (profile && profile.reviewerAgents.length > 0 && !profileHasCodex) return undefined;
+  if (hooksText === null && !profileHasCodex) return { trustPath };
+  if (profile && profile.reviewerAgents.length > 0 && !profileHasCodex) return { trustPath };
 
   const unknown = (reason: string) =>
     item({
@@ -211,37 +217,50 @@ async function checkCodexTrust(
       level: "info",
       title: "Could not check Codex hook trust",
       detail: `${reason} If Codex reviewers are missing from results, run codex once in this repo and accept the prompts.`,
-      command: codexTrustCommand(target.repoKey),
+      command,
     });
   const missing = (reason: string) =>
     item({
       id: "codex-trust-missing",
       level: "warning",
       title: "Codex hook trust is not saved",
-      detail: `${reason} Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.`,
-      command: codexTrustCommand(target.repoKey),
+      detail: `${reason}${named} Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.`,
+      command,
     });
 
-  if (hooksText === null) return missing("This checkout has no .codex/hooks.json, so Entire's Codex hooks are not installed here.");
+  if (hooksText === null) {
+    return { trustPath, check: missing("This checkout has no .codex/hooks.json, so Entire's Codex hooks are not installed here.") };
+  }
   let hooksJson: unknown;
   try {
     hooksJson = JSON.parse(hooksText);
   } catch {
-    return unknown(".codex/hooks.json is not valid JSON.");
+    return { trustPath, check: unknown(".codex/hooks.json is not valid JSON.") };
   }
-  const configText = await deps.readFile(codexConfigPath(target.env, target.homeDir));
-  if (configText === null) return missing("Codex has no config file yet.");
-  const trust = evaluateCodexTrust({ configText, hooksJson, roots: [target.repoKey, target.cwd] });
-  if (trust.totalHooks === 0) return unknown("No hooks were found in .codex/hooks.json.");
-  if (trust.projectTrusted && trust.trustedHooks === trust.totalHooks) {
-    return item({ id: "codex-trust", level: "ok", title: "Codex trusts this repository's hooks" });
+  if (configText === null) return { trustPath, check: missing("Codex has no config file yet.") };
+  const trust = evaluateCodexTrust({ configText, hooksJson, checkout: target.cwd, mainCheckout: target.repoKey });
+  if (trust.totalHooks === 0) return { trustPath, check: unknown("No hooks were found in .codex/hooks.json.") };
+  if (!trust.projectTrusted || trust.savedHooks < trust.totalHooks) {
+    const reasons: string[] = [];
+    if (!trust.projectTrusted) {
+      reasons.push(trust.hasOwnEntry ? `Codex does not trust ${trust.effectivePath}.` : "Codex does not trust this repository.");
+    }
+    if (trust.savedHooks < trust.totalHooks) {
+      reasons.push(`${trust.totalHooks - trust.savedHooks} of ${trust.totalHooks} hooks are not trusted.`);
+    }
+    return { trustPath, check: missing(reasons.join(" ")) };
   }
-  const reasons: string[] = [];
-  if (!trust.projectTrusted) reasons.push("Codex does not trust this repository.");
-  if (trust.trustedHooks < trust.totalHooks) {
-    reasons.push(`${trust.totalHooks - trust.trustedHooks} of ${trust.totalHooks} hooks are not trusted.`);
-  }
-  return missing(reasons.join(" "));
+  // Codex saves a hash of each hook's content, which cannot be checked here.
+  return {
+    trustPath,
+    check: item({
+      id: "codex-trust-unverified",
+      level: "info",
+      title: "Codex hook trust is saved, but may be stale",
+      detail: `Codex trusts hooks by their content. If .codex/hooks.json changed after the trust was saved, Codex skips the changed hooks and Entire does not record Codex reviewers.${named} If that happens, run codex once in this repo and accept the prompts.`,
+      command,
+    }),
+  };
 }
 
 export async function runPreRunChecks(target: CheckTarget, deps: CheckDependencies): Promise<CheckReport> {
@@ -249,7 +268,10 @@ export async function runPreRunChecks(target: CheckTarget, deps: CheckDependenci
   const programChecks = await checkPrograms(target, deps);
   if (!entireResult.entire) {
     const codex = await checkCodexTrust(target, deps, undefined);
-    return { checks: [entireResult.check, ...programChecks, ...(codex ? [codex] : [])] };
+    return {
+      checks: [entireResult.check, ...programChecks, ...(codex.check ? [codex.check] : [])],
+      codexTrustPath: codex.trustPath,
+    };
   }
   const entire = entireResult.entire;
   const [profileResult, statusChecks] = await Promise.all([
@@ -263,9 +285,10 @@ export async function runPreRunChecks(target: CheckTarget, deps: CheckDependenci
       ...programChecks,
       ...(profileResult.check ? [profileResult.check] : []),
       ...statusChecks,
-      ...(codex ? [codex] : []),
+      ...(codex.check ? [codex.check] : []),
     ],
     ...(entireResult.version ? { entireVersion: entireResult.version } : {}),
+    codexTrustPath: codex.trustPath,
   };
 }
 

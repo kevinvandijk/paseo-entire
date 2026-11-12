@@ -15,20 +15,36 @@ import path from "node:path";
  */
 
 const SCRUBBED_NAMES = new Set([
+  // Claude Code session state.
   "CLAUDECODE",
   "CLAUDE_EFFORT",
   "CLAUDE_PID",
-  "CODEX_SANDBOX",
-  "CODEX_SANDBOX_NETWORK_DISABLED",
+  "CLAUDE_PROJECT_DIR",
+  // Codex session state.
   "CODEX_THREAD_ID",
   "CODEX_SESSION_ID",
   "CODEX_CI",
+  "CODEX_MANAGED_BY_NPM",
   "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
-  "PASEO_AGENT_ID",
-  "PASEO_AGENT_CWD",
+  // Paseo workspace-script context.
+  "PASEO_SOURCE_CHECKOUT_PATH",
+  "PASEO_BRANCH_NAME",
+  "PASEO_PORT",
+  "PASEO_URL",
+  "PASEO_SCRIPTNAME",
+  "PASEO_WORKSPACE_ID",
 ]);
 
-const SCRUBBED_PREFIXES = ["CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "ENTIRE_REVIEW_", "GIT_"];
+const SCRUBBED_PREFIXES = [
+  "CLAUDE_CODE_",
+  "CLAUDE_AGENT_SDK_",
+  "CODEX_SANDBOX",
+  "PASEO_AGENT_",
+  "PASEO_WORKTREE_",
+  "PASEO_SERVICE_",
+  "ENTIRE_REVIEW_",
+  "GIT_",
+];
 
 /** Configuration a Claude Code reviewer may need; everything else under CLAUDE_CODE_ is session state. */
 const KEPT_NAMES = new Set([

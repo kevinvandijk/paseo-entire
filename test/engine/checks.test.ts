@@ -21,6 +21,7 @@ function harness(options: {
   files?: Record<string, string>;
   executables?: string[];
   repo?: Record<string, unknown>;
+  cwd?: string;
 }) {
   const responses: Responses = {
     "entire version": { exitCode: 0, stdout: "Entire CLI 0.13.2\n" },
@@ -32,7 +33,7 @@ function harness(options: {
   const executables = new Set(options.executables ?? ["entire"]);
   const calls: string[] = [];
   const target: CheckTarget = {
-    cwd: CHECKOUT,
+    cwd: options.cwd ?? CHECKOUT,
     repoKey: CHECKOUT,
     repo: repoSettingsSchema.parse(options.repo ?? { profile: "solo" }),
     env: { PATH: "/opt/tools/bin:/usr/bin" },
@@ -151,12 +152,36 @@ describe("Codex hook trust check", () => {
     expect(report.checks.some((check) => check.id.startsWith("codex"))).toBe(false);
   });
 
-  it("passes when the main checkout and every hook are trusted", async () => {
+  it("reports saved trust as possibly stale, never as confirmed", async () => {
     const report = await harness({
       repo: { profile: "quick" },
       files: { [HOOKS_FILE]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents) },
     }).check();
-    expect(report.checks.at(-1)).toMatchObject({ id: "codex-trust", level: "ok" });
+    expect(report.checks.at(-1)).toMatchObject({
+      id: "codex-trust-unverified",
+      level: "info",
+      title: "Codex hook trust is saved, but may be stale",
+      command: `cd '${CHECKOUT}' && codex`,
+    });
+    expect(report.codexTrustPath).toBe(CHECKOUT);
+  });
+
+  it("targets the workspace's own path when Codex has an entry for it", async () => {
+    const worktree = "/tmp/example-repo-feature";
+    const config = [codexConfig(CHECKOUT, allEvents), `[projects."${worktree}"]`, 'trust_level = "untrusted"'].join("\n");
+    const { check } = harness({
+      repo: { profile: "quick" },
+      cwd: worktree,
+      files: { [`${worktree}/.codex/hooks.json`]: HOOKS_JSON, [CODEX_CONFIG]: config },
+    });
+    const report = await check();
+    expect(report.checks.at(-1)).toMatchObject({
+      id: "codex-trust-missing",
+      command: `cd '${worktree}' && codex`,
+    });
+    expect(report.checks.at(-1)?.detail).toContain(`Codex does not trust ${worktree}.`);
+    expect(report.checks.at(-1)?.detail).toContain(`Codex has its own entry for ${worktree}`);
+    expect(report.codexTrustPath).toBe(worktree);
   });
 
   it("warns about missing trust with a copyable command", async () => {

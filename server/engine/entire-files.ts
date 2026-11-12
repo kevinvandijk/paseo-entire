@@ -1,4 +1,4 @@
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 
@@ -55,11 +55,16 @@ export function stampToMs(stamp: string): number | null {
 export interface FileReader {
   readFile(file: string): Promise<string>;
   readdir(directory: string): Promise<string[]>;
+  stat(file: string): Promise<{ mtimeMs: number; size: number }>;
 }
 
 export const nodeFileReader: FileReader = {
   readFile: (file) => readFile(file, "utf8"),
   readdir: (directory) => readdir(directory),
+  stat: async (file) => {
+    const info = await stat(file);
+    return { mtimeMs: info.mtimeMs, size: info.size };
+  },
 };
 
 export function manifestDirectory(commonDir: string): string {
@@ -98,26 +103,50 @@ export async function readManifests(
   return found.sort((a, b) => b.stampMs - a.stampMs);
 }
 
+/** What ties a manifest to one run. */
+export interface RunCorrelation {
+  worktreePath: string;
+  /** When the review command was launched (or the outside `entire review` started), epoch ms. */
+  launchedAtMs: number;
+  /** When the run ended, if it has. */
+  endedAtMs?: number;
+  /** The handle Entire printed for this run. When set, no other manifest is accepted. */
+  findingsHandle?: string;
+  /** Session ids known to belong to this run's reviewers. */
+  sessionIds?: ReadonlySet<string>;
+}
+
+function belongsToRun(entry: ManifestFile, run: RunCorrelation): boolean {
+  const { manifest } = entry;
+  // A manifest must name this checkout.
+  if (manifest.worktree_path === undefined) return false;
+  if (path.resolve(manifest.worktree_path) !== path.resolve(run.worktreePath)) return false;
+  // Entire starts after the launch: its stamp (whole seconds) and creation time are not earlier.
+  if (entry.stampMs < Math.floor(run.launchedAtMs / 1000) * 1000) return false;
+  const createdMs = manifest.created_at ? Date.parse(manifest.created_at) : Number.NaN;
+  if (!Number.isNaN(createdMs) && createdMs < run.launchedAtMs - 100) return false;
+  if (run.endedAtMs !== undefined && entry.stampMs > run.endedAtMs) return false;
+  // When this run's reviewer sessions are known, the manifest must list one of them.
+  const listed = manifest.sources.flatMap((source) => (source.session_id ? [source.session_id] : []));
+  if (run.sessionIds && run.sessionIds.size > 0 && listed.length > 0) {
+    if (!listed.some((id) => run.sessionIds?.has(id))) return false;
+  }
+  return true;
+}
+
 /**
- * The manifest of one run: the one whose stamp is the printed findings handle, else the earliest
- * for this checkout stamped after the run started (stamps have one-second precision).
+ * The manifest of one run: with a printed findings handle, only the manifest stamped with it;
+ * otherwise the earliest manifest for this checkout created after the launch (and before the
+ * end) that lists this run's reviewer sessions when they are known. An older manifest never
+ * counts, so a command that fails before Entire ran cannot inherit an earlier review's result.
  */
 export function findRunManifest(
   manifests: readonly ManifestFile[],
-  options: { worktreePath: string; startedAtMs: number; findingsHandle?: string },
+  run: RunCorrelation,
 ): ManifestFile | undefined {
-  const sameCheckout = manifests.filter(
-    (entry) =>
-      entry.manifest.worktree_path === undefined ||
-      path.resolve(entry.manifest.worktree_path) === path.resolve(options.worktreePath),
-  );
-  if (options.findingsHandle) {
-    const exact = sameCheckout.find((entry) => entry.stamp === options.findingsHandle);
-    if (exact) return exact;
-  }
-  return sameCheckout
-    .filter((entry) => entry.stampMs >= options.startedAtMs - 2_000)
-    .sort((a, b) => a.stampMs - b.stampMs)[0];
+  const matching = manifests.filter((entry) => belongsToRun(entry, run));
+  if (run.findingsHandle) return matching.find((entry) => entry.stamp === run.findingsHandle);
+  return matching.sort((a, b) => a.stampMs - b.stampMs)[0];
 }
 
 /** `codex:gpt-6-1-sol  (codex, model gpt-6.1-sol)` → slot, agent and model. */
@@ -155,43 +184,99 @@ export interface EntireSessionState {
 
 const SESSION_FILE = /^[0-9A-Za-z][0-9A-Za-z_-]*\.json$/;
 
+function sessionFromJson(text: string, name: string): EntireSessionState | undefined {
+  try {
+    const parsed = sessionStateSchema.safeParse(JSON.parse(text));
+    if (!parsed.success) return undefined;
+    const state = parsed.data;
+    return {
+      sessionId: state.session_id ?? name.slice(0, -".json".length),
+      kind: state.kind,
+      phase: state.phase,
+      worktreePath: state.worktree_path,
+      agentType: state.agent_type,
+      model: state.model_name,
+      startedAt: state.started_at,
+      endedAt: state.ended_at,
+      transcriptPath: state.transcript_path,
+      ownerPid: state.owner?.pid,
+    };
+  } catch {
+    // Partly written.
+    return undefined;
+  }
+}
+
+/**
+ * Entire's session state files, read through a cache keyed by size and modification time, so a
+ * pass rereads only files that changed, and at most `maxReadsPerPass` of them.
+ */
+export class SessionStateCache {
+  private readonly entries = new Map<string, { mtimeMs: number; size: number; state?: EntireSessionState }>();
+
+  constructor(
+    private readonly files: FileReader = nodeFileReader,
+    private readonly maxReadsPerPass = 50,
+  ) {}
+
+  /** For tests: how many files were read in total. */
+  reads = 0;
+
+  async read(commonDir: string): Promise<EntireSessionState[]> {
+    const directory = path.join(commonDir, "entire-sessions");
+    let names: string[];
+    try {
+      names = await this.files.readdir(directory);
+    } catch {
+      return [];
+    }
+    const states: EntireSessionState[] = [];
+    const present = new Set<string>();
+    let readsLeft = this.maxReadsPerPass;
+    for (const name of names) {
+      if (!SESSION_FILE.test(name)) continue;
+      const file = path.join(directory, name);
+      present.add(file);
+      let info: { mtimeMs: number; size: number };
+      try {
+        info = await this.files.stat(file);
+      } catch {
+        continue;
+      }
+      const cached = this.entries.get(file);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        if (cached.state) states.push(cached.state);
+        continue;
+      }
+      if (readsLeft <= 0) {
+        // Over this pass's budget: use what was read before, read it on a later pass.
+        if (cached?.state) states.push(cached.state);
+        continue;
+      }
+      readsLeft -= 1;
+      this.reads += 1;
+      let state: EntireSessionState | undefined;
+      try {
+        state = sessionFromJson(await this.files.readFile(file), name);
+      } catch {
+        state = undefined;
+      }
+      this.entries.set(file, { ...info, state });
+      if (state) states.push(state);
+    }
+    for (const file of this.entries.keys()) {
+      if (file.startsWith(directory + path.sep) && !present.has(file)) this.entries.delete(file);
+    }
+    return states;
+  }
+}
+
+/** Reads every session state once, without a cache. */
 export async function readSessionStates(
   commonDir: string,
   files: FileReader = nodeFileReader,
 ): Promise<EntireSessionState[]> {
-  const directory = path.join(commonDir, "entire-sessions");
-  let names: string[];
-  try {
-    names = await files.readdir(directory);
-  } catch {
-    return [];
-  }
-  const states: EntireSessionState[] = [];
-  for (const name of names) {
-    if (!SESSION_FILE.test(name)) continue;
-    try {
-      const parsed = sessionStateSchema.safeParse(
-        JSON.parse(await files.readFile(path.join(directory, name))),
-      );
-      if (!parsed.success) continue;
-      const state = parsed.data;
-      states.push({
-        sessionId: state.session_id ?? name.slice(0, -".json".length),
-        kind: state.kind,
-        phase: state.phase,
-        worktreePath: state.worktree_path,
-        agentType: state.agent_type,
-        model: state.model_name,
-        startedAt: state.started_at,
-        endedAt: state.ended_at,
-        transcriptPath: state.transcript_path,
-        ownerPid: state.owner?.pid,
-      });
-    } catch {
-      // Partly written; skip.
-    }
-  }
-  return states;
+  return new SessionStateCache(files, Number.POSITIVE_INFINITY).read(commonDir);
 }
 
 /** A reviewer session Entire still considers live, for the given checkout. */

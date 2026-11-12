@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   codexConfigPath,
+  codexTrustPath,
   evaluateCodexTrust,
   hookIdentifiers,
   parseTableHeader,
@@ -80,15 +81,34 @@ describe("Codex config reading", () => {
   it("evaluates trust saved under the main checkout", () => {
     const hooksJson = JSON.parse(HOOKS_JSON);
     const all = ["session_start", "post_tool_use", "stop"];
+    const worktree = "/tmp/example-wt";
     expect(
-      evaluateCodexTrust({ configText: codexConfig(CHECKOUT, all), hooksJson, roots: [CHECKOUT, "/tmp/example-wt"] }),
-    ).toEqual({ projectTrusted: true, totalHooks: 3, trustedHooks: 3 });
+      evaluateCodexTrust({ configText: codexConfig(CHECKOUT, all), hooksJson, checkout: worktree, mainCheckout: CHECKOUT }),
+    ).toEqual({ effectivePath: CHECKOUT, hasOwnEntry: false, projectTrusted: true, totalHooks: 3, savedHooks: 3 });
     expect(
-      evaluateCodexTrust({ configText: codexConfig(CHECKOUT, ["stop"]), hooksJson, roots: [CHECKOUT] }),
-    ).toEqual({ projectTrusted: true, totalHooks: 3, trustedHooks: 1 });
+      evaluateCodexTrust({ configText: codexConfig(CHECKOUT, ["stop"]), hooksJson, checkout: CHECKOUT, mainCheckout: CHECKOUT }),
+    ).toMatchObject({ projectTrusted: true, savedHooks: 1 });
     expect(
-      evaluateCodexTrust({ configText: codexConfig("/tmp/other-repo", all), hooksJson, roots: [CHECKOUT] }),
-    ).toEqual({ projectTrusted: false, totalHooks: 3, trustedHooks: 0 });
+      evaluateCodexTrust({ configText: codexConfig("/tmp/other-repo", all), hooksJson, checkout: CHECKOUT, mainCheckout: CHECKOUT }),
+    ).toMatchObject({ projectTrusted: false, savedHooks: 0 });
+  });
+
+  it("reads a checkout's own project entry before the main checkout's", () => {
+    const hooksJson = JSON.parse(HOOKS_JSON);
+    const worktree = "/tmp/example-wt";
+    const config = [
+      codexConfig(CHECKOUT, ["session_start", "post_tool_use", "stop"]),
+      `[projects."${worktree}"]`,
+      'trust_level = "untrusted"',
+    ].join("\n");
+    expect(evaluateCodexTrust({ configText: config, hooksJson, checkout: worktree, mainCheckout: CHECKOUT })).toMatchObject({
+      effectivePath: worktree,
+      hasOwnEntry: true,
+      projectTrusted: false,
+    });
+    expect(codexTrustPath(config, worktree, CHECKOUT)).toBe(worktree);
+    expect(codexTrustPath(codexConfig(CHECKOUT, []), worktree, CHECKOUT)).toBe(CHECKOUT);
+    expect(codexTrustPath(null, worktree, CHECKOUT)).toBe(CHECKOUT);
   });
 
   it("finds the config through CODEX_HOME or the home directory", () => {

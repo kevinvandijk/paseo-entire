@@ -19,6 +19,11 @@ export class FakeLaunch implements LaunchedReview {
     this.resolveExit = resolve;
   });
   disposed = false;
+  private reaped = false;
+
+  hasExited(): boolean {
+    return this.reaped;
+  }
 
   constructor(
     readonly pid: number | undefined,
@@ -31,6 +36,8 @@ export class FakeLaunch implements LaunchedReview {
   }
 
   exit(exit: Partial<ExitInfo> = {}): void {
+    if (this.reaped) return;
+    this.reaped = true;
     this.resolveExit({ exitCode: 0, signal: null, ...exit });
   }
 
@@ -61,6 +68,10 @@ export class FakeSystem {
   processes: ProcessInfo[] = [];
   cwds = new Map<number, string>();
   files: Record<string, string> = {};
+  fileTimes: Record<string, number> = {};
+  fileReads = 0;
+  /** Processes that ignore SIGTERM (they still die on SIGKILL). */
+  ignoresTerm = new Set<number>();
   markers = new Set<string>();
   executables = new Set(["entire"]);
   settings: EntireSettings = entireSettingsSchema.parse({
@@ -72,7 +83,20 @@ export class FakeSystem {
   nextPid = 7000;
   signals: [number, string][] = [];
   alive = new Set<number>();
+  /** pids sharing a process group with a root, by root pid. */
+  groups = new Map<number, number[]>();
   checkouts: CheckoutState[] = [];
+  /** Directories that are their own checkout (nested worktrees), mapped to their toplevel. */
+  toplevels = new Map<string, string>();
+  listings = { ps: 0, repo: 0 };
+  /** When set, every sleep waits for `releaseSleeps()`. */
+  holdSleeps = false;
+  private sleepers: (() => void)[] = [];
+
+  releaseSleeps(): void {
+    this.holdSleeps = false;
+    for (const wake of this.sleepers.splice(0)) wake();
+  }
   trackers: ActivityTrackerOptions[] = [];
   activity = new Map<string, ReviewerActivityResult>();
   trackerClosed = 0;
@@ -94,8 +118,9 @@ export class FakeSystem {
     this.nowMs += ms;
   }
 
+  /** Start times are whole seconds, as `ps` lstart reports them. */
   process(pid: number, ppid: number, args: string, ageSeconds = 5): ProcessInfo {
-    const info = { pid, ppid, startedAtMs: this.nowMs - ageSeconds * 1000, args };
+    const info = { pid, ppid, startedAtMs: Math.floor((this.nowMs - ageSeconds * 1000) / 1000) * 1000, args };
     this.processes = [...this.processes.filter((entry) => entry.pid !== pid), info];
     this.alive.add(pid);
     return info;
@@ -116,7 +141,12 @@ export class FakeSystem {
     return {
       readFile: async (file) => {
         if (!(file in this.files)) throw new Error(`ENOENT ${file}`);
+        this.fileReads += 1;
         return this.files[file] as string;
+      },
+      stat: async (file) => {
+        if (!(file in this.files)) throw new Error(`ENOENT ${file}`);
+        return { mtimeMs: this.fileTimes[file] ?? 0, size: (this.files[file] as string).length };
       },
       readdir: async (directory) => {
         const names = Object.keys(this.files)
@@ -150,10 +180,17 @@ export class FakeSystem {
         this.launches.push(launch);
         return launch;
       },
-      listProcesses: async () => [...this.processes],
+      listProcesses: async () => {
+        this.listings.ps += 1;
+        return [...this.processes];
+      },
       readProcessCwds: async (pids) => new Map(pids.flatMap((pid) => (this.cwds.has(pid) ? [[pid, this.cwds.get(pid) as string]] : []))),
       workspaceDirectory: async (workspaceId) => (workspaceId === "ws-example" ? CHECKOUT : null),
-      resolveRepo: async () => REPO,
+      resolveRepo: async (cwd) => {
+        this.listings.repo += 1;
+        const toplevel = [...this.toplevels.keys()].find((prefix) => cwd === prefix || cwd.startsWith(`${prefix}/`));
+        return toplevel ? { ...REPO, toplevel: this.toplevels.get(toplevel) as string } : REPO;
+      },
       readSettings: async () => ({ ok: true, settings: this.settings }),
       files: this.fileReader(),
       readFile: async (file) => this.files[file] ?? null,
@@ -163,12 +200,15 @@ export class FakeSystem {
       snapshotCheckout: async () => this.checkouts.shift() ?? { head: "0123456789abcdef", entries: new Map() },
       signal: (pid, signal) => {
         this.signals.push([pid, signal]);
-        const target = Math.abs(pid);
-        this.kill(target);
-        for (const launch of this.launches) if (launch.pid === target) launch.exit({ exitCode: null, signal: signal as NodeJS.Signals });
+        const targets = pid < 0 ? [-pid, ...(this.groups.get(-pid) ?? [])] : [pid];
+        for (const target of targets) {
+          if (signal === "SIGTERM" && this.ignoresTerm.has(target)) continue;
+          this.kill(target);
+          for (const launch of this.launches) if (launch.pid === target) launch.exit({ exitCode: null, signal: signal as NodeJS.Signals });
+        }
       },
-      isAlive: (pid) => this.alive.has(pid),
-      sleep: async () => {},
+      sleep: () =>
+        this.holdSleeps ? new Promise<void>((resolve) => this.sleepers.push(resolve)) : Promise.resolve(),
       pollIntervalMs: 0,
       detectionIntervalMs: 0,
       createActivityTracker: (options) => {

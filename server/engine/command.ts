@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 
 /** The outcome of a short command run to completion (checks, status command, `ps`, git). */
 export interface CommandResult {
@@ -29,10 +29,16 @@ export interface CommandOptions {
 export type CommandRunner = (argv: readonly string[], options: CommandOptions) => Promise<CommandResult>;
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
+/** After the process exited, how long to wait for its output streams to close. */
+export const SETTLE_AFTER_EXIT_MS = 1_000;
+/** After a timeout or abort, how long the result may still take. */
+export const SETTLE_AFTER_KILL_MS = 2_000;
 
 /**
- * Runs argv directly (never through a shell) with stdin closed, collects capped output, and kills
- * the whole process group when the timeout passes.
+ * Runs argv directly (never through a shell) with stdin closed and collects capped output. On a
+ * timeout or abort it kills the command's descendants and process group. It always settles in
+ * bounded time: a descendant that keeps the output pipes open (for example one started in its
+ * own group) cannot keep the result pending.
  */
 export const runCommand: CommandRunner = (argv, options) =>
   new Promise((resolve) => {
@@ -80,13 +86,31 @@ export const runCommand: CommandRunner = (argv, options) =>
     child.stdout?.on("data", collect("stdout", stdout));
     child.stderr?.on("data", collect("stderr", stderr));
 
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    const settleWithin = (ms: number) => {
+      if (settleTimer || settled) return;
+      settleTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish({
+          exitCode: timedOut || aborted ? null : (exitInfo?.code ?? null),
+          signal: exitInfo?.signal ?? null,
+        });
+      }, ms);
+    };
+    const kill = () => {
+      // After the exit its pid may already belong to another process.
+      if (!exitInfo) void killTree(child.pid);
+      settleWithin(SETTLE_AFTER_KILL_MS);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      killGroup(child.pid);
+      kill();
     }, options.timeoutMs);
     const abort = () => {
       aborted = true;
-      killGroup(child.pid);
+      kill();
     };
     if (options.signal?.aborted) abort();
     else options.signal?.addEventListener("abort", abort, { once: true });
@@ -95,6 +119,7 @@ export const runCommand: CommandRunner = (argv, options) =>
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (settleTimer) clearTimeout(settleTimer);
       options.signal?.removeEventListener("abort", abort);
       resolve({
         exitCode: null,
@@ -109,10 +134,61 @@ export const runCommand: CommandRunner = (argv, options) =>
     };
 
     child.on("error", (error) => finish({ startError: error.message }));
+    child.on("exit", (code, signal) => {
+      exitInfo = { code, signal };
+      settleWithin(SETTLE_AFTER_EXIT_MS);
+    });
     child.on("close", (code, signal) =>
       finish({ exitCode: timedOut || aborted ? null : code, signal: signal ?? null }),
     );
   });
+
+/** Pids below `pid`, from one `ps` listing. */
+function descendantsOf(pid: number): Promise<number[]> {
+  return new Promise((resolve) => {
+    execFile(
+      "ps",
+      ["-A", "-o", "pid=,ppid="],
+      { env: { PATH: "/bin:/usr/bin", LC_ALL: "C" }, timeout: 2_000, maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) return resolve([]);
+        const children = new Map<number, number[]>();
+        for (const line of stdout.split("\n")) {
+          const match = /^\s*(\d+)\s+(\d+)/.exec(line);
+          if (!match) continue;
+          const list = children.get(Number(match[2])) ?? [];
+          list.push(Number(match[1]));
+          children.set(Number(match[2]), list);
+        }
+        const found: number[] = [];
+        const queue = [pid];
+        while (queue.length > 0) {
+          for (const child of children.get(queue.shift() as number) ?? []) {
+            if (found.includes(child)) continue;
+            found.push(child);
+            queue.push(child);
+          }
+        }
+        resolve(found);
+      },
+    );
+  });
+}
+
+/** Kills a command we started and everything below it, including descendants in other groups. */
+async function killTree(pid: number | undefined): Promise<void> {
+  if (pid === undefined) return;
+  // List first: once the command dies, its descendants are no longer below it.
+  const descendants = await descendantsOf(pid);
+  killGroup(pid);
+  for (const descendant of descendants) {
+    try {
+      process.kill(descendant, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+}
 
 function killGroup(pid: number | undefined): void {
   if (pid === undefined) return;

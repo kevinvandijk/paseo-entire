@@ -11,8 +11,12 @@ import path from "node:path";
  *   [hooks.state."<main checkout>/.codex/hooks.json:<event>:<group>:<hook>"]
  *   trusted_hash = "sha256:…"
  *
- * The plugin only reads this file; it never grants trust. The hash covers the hook's content and
- * cannot be recomputed here, so a hook counts as trusted when it has an entry at all.
+ * Codex reads a directory's own `[projects."<path>"]` entry before the repository root's, so an
+ * explicit entry for a worktree (trusted or not) wins over the main checkout's.
+ *
+ * The plugin only reads this file; it never grants trust. The saved hash covers the hook's
+ * content and cannot be recomputed here, so saved trust is reported as possibly stale, never as
+ * confirmed.
  */
 
 type TomlValue = string | number | boolean;
@@ -138,35 +142,54 @@ export function hookIdentifiers(hooksJson: unknown): string[] {
 }
 
 export interface CodexTrust {
+  /** The directory whose project entry Codex uses, and where trust should be saved. */
+  effectivePath: string;
+  /** Whether the checkout has its own `[projects."<checkout>"]` entry (which wins). */
+  hasOwnEntry: boolean;
   projectTrusted: boolean;
   totalHooks: number;
-  trustedHooks: number;
+  /** Hooks with a saved trust hash; whether it still matches their content is unknown. */
+  savedHooks: number;
 }
 
-/**
- * Trust for the hooks of one checkout. Codex saves trust under the repository's main checkout,
- * which covers its worktrees; entries saved under the checkout itself count too.
- */
+function projectEntry(tables: Map<string, Map<string, TomlValue>>, directory: string) {
+  return tables.get(JSON.stringify(["projects", path.resolve(directory)]));
+}
+
+/** Where Codex looks for this checkout's trust: its own entry if it has one, else the main checkout. */
+export function codexTrustPath(configText: string | null, checkout: string, mainCheckout: string): string {
+  if (configText === null || path.resolve(checkout) === path.resolve(mainCheckout)) return mainCheckout;
+  return projectEntry(readTomlTables(configText), checkout) ? checkout : mainCheckout;
+}
+
+/** Trust for the hooks of one checkout, with Codex's precedence. */
 export function evaluateCodexTrust(options: {
   configText: string;
   hooksJson: unknown;
-  roots: readonly string[];
+  checkout: string;
+  mainCheckout: string;
 }): CodexTrust {
   const tables = readTomlTables(options.configText);
-  const roots = [...new Set(options.roots.map((root) => path.resolve(root)))];
-  const projectTrusted = roots.some(
-    (root) => tables.get(JSON.stringify(["projects", root]))?.get("trust_level") === "trusted",
-  );
+  const own = path.resolve(options.checkout) === path.resolve(options.mainCheckout) ? undefined : projectEntry(tables, options.checkout);
+  const entry = own ?? projectEntry(tables, options.mainCheckout);
+  const effectivePath = own ? options.checkout : options.mainCheckout;
+  const roots = [...new Set([effectivePath, options.mainCheckout, options.checkout].map((root) => path.resolve(root)))];
   const identifiers = hookIdentifiers(options.hooksJson);
-  const trustedHooks = identifiers.filter((identifier) =>
+  const savedHooks = identifiers.filter((identifier) =>
     roots.some((root) => {
-      const entry = tables.get(
+      const state = tables.get(
         JSON.stringify(["hooks", "state", `${path.join(root, ".codex", "hooks.json")}:${identifier}`]),
       );
-      return typeof entry?.get("trusted_hash") === "string";
+      return typeof state?.get("trusted_hash") === "string";
     }),
   ).length;
-  return { projectTrusted, totalHooks: identifiers.length, trustedHooks };
+  return {
+    effectivePath,
+    hasOwnEntry: own !== undefined,
+    projectTrusted: entry?.get("trust_level") === "trusted",
+    totalHooks: identifiers.length,
+    savedHooks,
+  };
 }
 
 export function codexConfigPath(env: NodeJS.ProcessEnv, homeDir: string): string {

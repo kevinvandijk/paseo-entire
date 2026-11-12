@@ -12,42 +12,50 @@ import type { CommandRunner } from "./command";
 export interface ProcessInfo {
   pid: number;
   ppid: number;
-  /** Start time in epoch milliseconds, accurate to about a second. */
+  /**
+   * Start time in epoch milliseconds (whole seconds, from `ps` lstart). Together with the pid it
+   * identifies a process: a reused pid has a different start time.
+   */
   startedAtMs: number;
   args: string;
 }
 
-/** Parses `ps` elapsed time: `[[dd-]hh:]mm:ss`. */
-export function parseElapsedSeconds(value: string): number | null {
-  const match = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(value.trim());
-  if (!match) return null;
-  const [, days, hours, minutes, seconds] = match;
-  return (
-    Number(days ?? 0) * 86_400 + Number(hours ?? 0) * 3_600 + Number(minutes) * 60 + Number(seconds)
-  );
+/** A process identity: pid plus start time. */
+export interface ProcessIdentity {
+  pid: number;
+  startedAtMs: number;
 }
 
-/** Parses `ps -A -ww -o pid=,ppid=,etime=,args=` output. Unreadable lines are skipped. */
-export function parseProcessList(output: string, nowMs: number): ProcessInfo[] {
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** Parses `ps` lstart in the C locale (`Thu Nov 12 18:37:00 2026`, local time). */
+export function parseStartTime(value: string): number | null {
+  const match = /^\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})$/.exec(value.trim());
+  if (!match) return null;
+  const month = MONTHS.indexOf(match[1] as string);
+  if (month === -1) return null;
+  const [, , day, hours, minutes, seconds, year] = match.map(Number) as number[];
+  return new Date(year as number, month, day, hours, minutes, seconds).getTime();
+}
+
+const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{1,2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/;
+
+/** Parses `ps -A -ww -o pid=,ppid=,lstart=,args=` output. Unreadable lines are skipped. */
+export function parseProcessList(output: string): ProcessInfo[] {
   const processes: ProcessInfo[] = [];
   for (const line of output.split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    const match = PS_LINE.exec(line);
     if (!match) continue;
-    const [, pid, ppid, elapsed, args] = match;
-    const seconds = parseElapsedSeconds(elapsed as string);
-    if (seconds === null) continue;
-    processes.push({
-      pid: Number(pid),
-      ppid: Number(ppid),
-      startedAtMs: nowMs - seconds * 1000,
-      args: (args as string).trim(),
-    });
+    const [, pid, ppid, started, args] = match;
+    const startedAtMs = parseStartTime(started as string);
+    if (startedAtMs === null) continue;
+    processes.push({ pid: Number(pid), ppid: Number(ppid), startedAtMs, args: (args as string).trim() });
   }
   return processes;
 }
 
-export async function listProcesses(run: CommandRunner, nowMs: number): Promise<ProcessInfo[]> {
-  const result = await run(["ps", "-A", "-ww", "-o", "pid=,ppid=,etime=,args="], {
+export async function listProcesses(run: CommandRunner): Promise<ProcessInfo[]> {
+  const result = await run(["ps", "-A", "-ww", "-o", "pid=,ppid=,lstart=,args="], {
     cwd: "/",
     env: { PATH: "/bin:/usr/bin", LC_ALL: "C" },
     timeoutMs: 10_000,
@@ -56,7 +64,7 @@ export async function listProcesses(run: CommandRunner, nowMs: number): Promise<
   if (result.exitCode !== 0) {
     throw new Error(`ps failed: ${result.startError ?? (result.stderr.trim() || result.exitCode)}`);
   }
-  return parseProcessList(result.stdout, nowMs);
+  return parseProcessList(result.stdout);
 }
 
 export class ProcessTree {
@@ -79,6 +87,11 @@ export class ProcessTree {
 
   has(pid: number): boolean {
     return this.byPid.has(pid);
+  }
+
+  /** Whether this exact process (same pid and start time) is still running. */
+  isRunning(identity: ProcessIdentity): boolean {
+    return this.byPid.get(identity.pid)?.startedAtMs === identity.startedAtMs;
   }
 
   children(pid: number): ProcessInfo[] {
@@ -148,12 +161,43 @@ const NON_RUN_FLAGS = new Set([
   "-h",
 ]);
 
-/** An `entire review` process that runs a review (not `--list`, `--findings` and the like). */
+/** `entire review` options followed by a value, which is data, not an option. */
+const VALUE_FLAGS = new Set([
+  "--profile",
+  "--timeout",
+  "--base",
+  "--target",
+  "--agent",
+  "--model",
+  "--trust-target",
+  "--context",
+  "--set-agents",
+  "--set-judge",
+  "--set-output",
+  "--set-task",
+  "--set-model",
+  "--set-slot",
+  "--set-config",
+]);
+
+/**
+ * An `entire review` process that runs a review (not `--list`, `--findings` and the like).
+ * `ps` loses quoting, so option values are skipped, and everything after `--prompt` is treated
+ * as the prompt: its words can look like options (`--prompt Review --help handling`).
+ */
 export function isEntireReviewRun(args: string): boolean {
   const { program, rest } = programOf(commandWords(args));
-  if (program !== "entire") return false;
-  if (rest[0] !== "review") return false;
-  return !rest.some((word) => NON_RUN_FLAGS.has(word));
+  if (program !== "entire" || rest[0] !== "review") return false;
+  for (let index = 1; index < rest.length; index += 1) {
+    const word = rest[index] as string;
+    if (word === "--prompt" || word.startsWith("--prompt=")) return true;
+    if (VALUE_FLAGS.has(word)) {
+      index += 1;
+      continue;
+    }
+    if (NON_RUN_FLAGS.has(word) || NON_RUN_FLAGS.has(word.split("=")[0] as string)) return false;
+  }
+  return true;
 }
 
 export type AgentRole = { role: "reviewer" | "judge"; agent: string; model?: string };
@@ -180,13 +224,15 @@ function agentOf(words: readonly string[]): string | undefined {
   return undefined;
 }
 
+/** The last `--model` value: earlier occurrences can sit inside prompt text on the command line. */
 function modelOf(words: readonly string[]): string | undefined {
+  let model: string | undefined;
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index] as string;
-    if (word === "--model" || word === "-m") return words[index + 1];
-    if (word.startsWith("--model=")) return word.slice("--model=".length);
+    if ((word === "--model" || word === "-m") && index + 1 < words.length) model = words[index + 1];
+    else if (word.startsWith("--model=")) model = word.slice("--model=".length);
   }
-  return undefined;
+  return model;
 }
 
 /** What a direct child of `entire review` is: a reviewer, the judge, or something else. */
@@ -216,16 +262,27 @@ export interface ReviewTreeObservation {
   judge?: ObservedAgentProcess;
   /** Every process in the tree, root included, for stopping it. */
   pids: number[];
+  /** The same processes with their start times. */
+  identities: ProcessIdentity[];
 }
 
-/** Finds `entire review` at or below `rootPid` and classifies its children. */
-export function inspectReviewTree(tree: ProcessTree, rootPid: number): ReviewTreeObservation {
+/**
+ * Finds `entire review` at or below `rootPid` and classifies its children. `rootIsEntire` skips
+ * recognizing the root from its command line when the caller launched `entire review` itself.
+ */
+export function inspectReviewTree(
+  tree: ProcessTree,
+  rootPid: number,
+  options: { rootIsEntire?: boolean } = {},
+): ReviewTreeObservation {
   const root = tree.get(rootPid);
-  if (!root) return { reviewers: [], pids: [] };
+  if (!root) return { reviewers: [], pids: [], identities: [] };
   const below = tree.descendants(rootPid);
-  const pids = [rootPid, ...below.map((info) => info.pid)];
-  const entire = [root, ...below].find((info) => isEntireReviewRun(info.args));
-  if (!entire) return { reviewers: [], pids };
+  const all = [root, ...below];
+  const pids = all.map((info) => info.pid);
+  const identities = all.map((info) => ({ pid: info.pid, startedAtMs: info.startedAtMs }));
+  const entire = options.rootIsEntire ? root : all.find((info) => isEntireReviewRun(info.args));
+  if (!entire) return { reviewers: [], pids, identities };
 
   const reviewers: ObservedAgentProcess[] = [];
   let judge: ObservedAgentProcess | undefined;
@@ -242,5 +299,5 @@ export function inspectReviewTree(tree: ProcessTree, rootPid: number): ReviewTre
     if (role.role === "judge") judge = observed;
     else reviewers.push(observed);
   }
-  return { entire, reviewers, judge, pids };
+  return { entire, reviewers, judge, pids, identities };
 }

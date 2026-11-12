@@ -1,12 +1,20 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compareCheckouts, porcelainEntries, snapshotCheckout } from "../../server/engine/checkout";
 import { runCommand } from "../../server/engine/command";
 import { GateStatusCache, runStatusCommand } from "../../server/engine/gate";
-import { isProcessAlive, launchReview, stopProcessTree } from "../../server/engine/launcher";
+import {
+  LogTail,
+  MAX_BACKLOG_BYTES,
+  RUN_DIRECTORY_PREFIX,
+  isProcessAlive,
+  launchReview,
+  stopProcessTree,
+  sweepRunDirectories,
+} from "../../server/engine/launcher";
 import { createProcessCwdReader, parseLsofCwd } from "../../server/engine/process-cwd";
 import { ProcessTree, inspectReviewTree, listProcesses } from "../../server/engine/processes";
 import { gitEnvironment } from "../../server/git";
@@ -61,6 +69,31 @@ describe("runCommand", () => {
   it("reports programs that do not start", async () => {
     const result = await runCommand(["/nonexistent/program"], { cwd: "/", env, timeoutMs: 1_000 });
     expect(result.startError).toMatch(/ENOENT/);
+  });
+
+  // A descendant in its own process group that inherits stdout keeps the pipe open.
+  const holdPipes = (exit: boolean) =>
+    node(
+      `const { spawn } = require("node:child_process"); const child = spawn(${JSON.stringify(NODE)}, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"], detached: true }); console.log(child.pid); ${exit ? "process.exit(0)" : "setInterval(() => {}, 1000)"}`,
+    );
+
+  it("settles when the command exits while a descendant holds its output", async () => {
+    const started = Date.now();
+    const result = await runCommand(holdPipes(true), { cwd: "/", env, timeoutMs: 30_000 });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.exitCode).toBe(0);
+    const descendant = Number(result.stdout.trim());
+    expect(isProcessAlive(descendant)).toBe(true);
+    process.kill(descendant, "SIGKILL");
+  });
+
+  it("bounds a timeout and ends the descendants it started", async () => {
+    const started = Date.now();
+    const result = await runCommand(holdPipes(false), { cwd: "/", env, timeoutMs: 500 });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.timedOut).toBe(true);
+    const descendant = Number(result.stdout.trim());
+    await waitFor(() => !isProcessAlive(descendant));
   });
 });
 
@@ -142,11 +175,14 @@ describe("launchReview and stopProcessTree", () => {
       return childPid > 0;
     });
     // The child started its own process group, so only the tree walk reaches it.
-    const tree = new ProcessTree(await listProcesses(runCommand, Date.now()));
-    expect(inspectReviewTree(tree, rootPid).pids).toContain(childPid);
-    await stopProcessTree({
+    const tree = new ProcessTree(await listProcesses(runCommand));
+    const observed = inspectReviewTree(tree, rootPid);
+    expect(observed.pids).toContain(childPid);
+    const result = await stopProcessTree({
       rootPid,
-      treePids: async () => inspectReviewTree(new ProcessTree(await listProcesses(runCommand, Date.now())), rootPid).pids,
+      rootExited: () => launch.hasExited(),
+      known: () => observed.identities,
+      snapshot: async () => new ProcessTree(await listProcesses(runCommand)),
       signal: (pid, signal) => {
         try {
           process.kill(pid, signal);
@@ -154,13 +190,97 @@ describe("launchReview and stopProcessTree", () => {
           // Gone.
         }
       },
-      isAlive: isProcessAlive,
       graceMs: 2_000,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     });
+    expect(result.survivors).toEqual([]);
     expect((await launch.exited).signal).toBe("SIGTERM");
-    await waitFor(() => !isProcessAlive(childPid));
+    expect(isProcessAlive(childPid)).toBe(false);
     await launch.dispose();
+  });
+
+  it("escalates to SIGKILL for a process that ignores SIGTERM, and never signals a reused pid", async () => {
+    const launch = await launchReview({
+      argv: node('process.on("SIGTERM", () => {}); console.log("ready"); setInterval(() => {}, 1000)'),
+      cwd: "/",
+      env,
+    });
+    await waitFor(async () => (await launch.readOutput()).stdout.includes("ready"));
+    const rootPid = launch.pid as number;
+    const live = new ProcessTree(await listProcesses(runCommand)).get(rootPid);
+    const signals: [number, string][] = [];
+    const result = await stopProcessTree({
+      rootPid,
+      rootExited: () => launch.hasExited(),
+      // A stale identity: this pid "started" at another time, so it must not be signalled.
+      known: () => [
+        { pid: rootPid, startedAtMs: live?.startedAtMs as number },
+        { pid: process.pid, startedAtMs: 0 },
+      ],
+      snapshot: async () => new ProcessTree(await listProcesses(runCommand)),
+      signal: (pid, signal) => {
+        signals.push([pid, signal]);
+        try {
+          process.kill(pid, signal);
+        } catch {
+          // Gone.
+        }
+      },
+      graceMs: 500,
+      pollMs: 100,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    });
+    expect(result.survivors).toEqual([]);
+    expect((await launch.exited).signal).toBe("SIGKILL");
+    expect(signals.some(([pid]) => pid === process.pid)).toBe(false);
+    expect(signals.map(([, signal]) => signal)).toContain("SIGKILL");
+    await launch.dispose();
+  });
+});
+
+describe("LogTail", () => {
+  it("keeps reading past any size and finds the summary at the end", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "paseo-entire-tail-"));
+    const file = path.join(directory, "stdout.log");
+    try {
+      writeFileSync(file, "Reviewing main vs abc: 1 commit\n");
+      const tail = new LogTail(file);
+      expect(await tail.read(false)).toEqual(["Reviewing main vs abc: 1 commit"]);
+      const chunk = `${"x".repeat(1023)}\n`.repeat(1024);
+      for (let index = 0; index < MAX_BACKLOG_BYTES / chunk.length + 2; index += 1) appendFileSync(file, chunk);
+      appendFileSync(file, "Review complete.\n  entire review --findings '20260102T030405'\n");
+      const lines = await tail.read(true);
+      expect(lines.slice(-2)).toEqual(["Review complete.", "  entire review --findings '20260102T030405'"]);
+      expect(lines.every((line) => line.length <= 64 * 1024)).toBe(true);
+
+      appendFileSync(file, `${"y".repeat(100 * 1024)}`);
+      const long = await tail.read(false);
+      expect(long[0]?.length).toBe(64 * 1024);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sweepRunDirectories", () => {
+  it("removes only run directories that have not changed for a day", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "paseo-entire-sweep-"));
+    try {
+      const old = path.join(root, `${RUN_DIRECTORY_PREFIX}old`);
+      const fresh = path.join(root, `${RUN_DIRECTORY_PREFIX}fresh`);
+      const other = path.join(root, "someone-else");
+      for (const directory of [old, fresh, other]) {
+        mkdirSync(directory);
+        writeFileSync(path.join(directory, "stdout.log"), "x");
+      }
+      const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
+      for (const target of [old, path.join(old, "stdout.log"), other, path.join(other, "stdout.log")]) {
+        utimesSync(target, twoDaysAgo, twoDaysAgo);
+      }
+      expect(await sweepRunDirectories({ root })).toEqual([old]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

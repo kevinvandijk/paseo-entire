@@ -261,6 +261,11 @@ export function postRunProblems(input: {
   manifestExpected: boolean;
   manifestFound: boolean;
   checkoutChange: CheckoutChange | null;
+  /**
+   * Where `cd '…' && codex` should point: the main checkout, or the workspace's own path when
+   * the Codex config has its own entry for it.
+   */
+  codexTrustPath?: string;
 }): RunProblem[] {
   const problems: RunProblem[] = [];
   const { state } = input;
@@ -276,14 +281,16 @@ export function postRunProblems(input: {
     const name = reviewerName(reviewer);
     if (input.manifestFound && reviewer.inManifest === false) {
       const codex = reviewer.agent === "codex";
+      const trustPath = input.codexTrustPath ?? state.repoKey;
+      const named = trustPath === state.repoKey ? "" : ` Codex reads the trust for ${trustPath} from its own entry.`;
       problems.push({
         code: "reviewer-unrecorded",
         severity: "warning",
         title: `${name} ran, but Entire did not record it`,
         detail: codex
-          ? "Codex skips a repository's hooks until their trust is saved, so Entire has no record of this reviewer. Run codex once in this repo and accept the prompts, then start a new review."
+          ? `Codex skips a repository's hooks until their trust is saved, so Entire has no record of this reviewer.${named} Run codex once in this repo and accept the prompts, then start a new review.`
           : "Entire has no record of this reviewer. Its output is shown if Entire printed it.",
-        ...(codex ? { command: codexTrustCommand(state.repoKey) } : {}),
+        ...(codex ? { command: codexTrustCommand(trustPath) } : {}),
         reviewerKey: reviewer.key,
       });
     }

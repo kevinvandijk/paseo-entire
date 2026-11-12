@@ -113,6 +113,7 @@ describe("a profile run from start to done", () => {
     // Entire prints everything at the end, writes the manifest and exits 0.
     launch.print(REVIEW_STDOUT, REVIEW_STDERR);
     system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
     system.kill(pid + 4);
     system.kill(pid);
     launch.exit({ exitCode: 0 });
@@ -256,7 +257,7 @@ describe("command mode", () => {
     expect(state.subStep).toBe("Waiting for scripts/review-gate run to finish");
 
     system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson({ sources: [] });
-    system.nowMs = Date.UTC(2026, 0, 2, 3, 4, 0);
+    system.nowMs = Date.UTC(2026, 0, 2, 3, 4, 30);
     system.kill(pid);
     system.lastLaunch.exit({ exitCode: 1 });
     await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "done");
@@ -265,6 +266,40 @@ describe("command mode", () => {
     expect(state.problems[1]?.title).toBe("scripts/review-gate run exited with code 1");
     expect(state.gate).toMatchObject({ state: "ok", json: { complete: false, round: 1 }, exitCode: 1 });
     expect(state.verdict).toBe("approve");
+  });
+
+  it("does not inherit an earlier review's manifest when the command fails first", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    system.on((argv) => argv[0] === "scripts/review-gate", () => ({ exitCode: 0, stdout: "{}" }));
+    // A manifest stamped one second before the launch.
+    system.files[`${MANIFESTS}/20260102T030359-00000000-0000-4000-8000-0000000000a1.json`] = manifestJson({
+      created_at: "2026-01-02T03:03:59.500Z",
+    });
+    const engine = system.engine();
+    const id = await started(system, engine);
+    system.advance(5_000);
+    system.lastLaunch.exit({ exitCode: 2 });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "failed");
+    const state = await run(engine, id);
+    expect(state.verdict).toBeUndefined();
+    expect(state.reviewers).toEqual([]);
+    expect(state.failure).toMatch(/exited with code 2 before Entire produced a result/);
+  });
+
+  it("does not fall back to another manifest when Entire printed a handle", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    system.lastLaunch.print(REVIEW_STDOUT.map((line) => line.replace("20260102T030405", "20260102T030410")));
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
+    system.lastLaunch.exit({ exitCode: 0 });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "done");
+    const state = await run(engine, id);
+    expect(state.findingsHandle).toBe("20260102T030410");
+    expect(state.reviewers.every((reviewer) => reviewer.inManifest === undefined)).toBe(true);
+    expect(state.problems.map((problem) => problem.code)).toEqual(["manifest-missing"]);
   });
 
   it("fails when the command ends before Entire produced a result", async () => {
@@ -314,6 +349,7 @@ describe("stopping", () => {
     await engine.tick();
     system.kill(pid + 1);
     system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
     await engine.tick();
     expect((await run(engine, id)).phase).toBe("finishing");
 
@@ -345,6 +381,7 @@ describe("stopping", () => {
     system.process(pid + 1, pid, "entire review --profile quick");
     await engine.tick();
     system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
     system.kill(pid + 1);
     system.kill(pid);
     system.lastLaunch.exit({ exitCode: 0 });
@@ -357,6 +394,65 @@ describe("stopping", () => {
     expect(state.problems.map((problem) => problem.code)).toEqual(["stopped-while-finishing"]);
     expect(state.problems[0]?.detail).toMatch(/^The status command was stopped/);
     expect(state.gate?.state).toBeUndefined();
+  });
+
+  it("never signals a pid that now belongs to another process", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    await engine.tick();
+    // The reviewer exits and an unrelated process gets its pid.
+    system.kill(pid + 1);
+    system.advance(2_000);
+    system.process(pid + 1, 1, "/usr/bin/vim notes.txt", 0);
+    await engine.stop(id);
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "stopped");
+    expect(system.signals.filter(([target]) => target === pid + 1)).toEqual([]);
+    expect(system.alive.has(pid + 1)).toBe(true);
+  });
+
+  it("stays stopping until every process is gone, escalating to SIGKILL", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    system.ignoresTerm.add(pid + 1);
+    await engine.tick();
+    system.holdSleeps = true;
+    await engine.stop(id);
+    // The root ended on SIGTERM; the reviewer ignores it.
+    await settle(() => system.lastLaunch.hasExited());
+    await settle();
+    expect((await run(engine, id)).phase).toBe("stopping");
+    expect(system.alive.has(pid + 1)).toBe(true);
+    system.releaseSleeps();
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "stopped");
+    expect(system.signals).toContainEqual([pid + 1, "SIGKILL"]);
+    expect(system.alive.has(pid + 1)).toBe(false);
+  });
+
+  it("treats a printed result as finishing, so Stop keeps it", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.lastLaunch.print(REVIEW_STDOUT);
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
+    await engine.tick();
+    expect(await run(engine, id)).toMatchObject({ phase: "finishing", subStep: "Waiting for entire review --profile quick to finish" });
+    await engine.stop(id);
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "done");
+    const state = await run(engine, id);
+    expect(state.problems.map((problem) => problem.code)).toEqual(["reviewer-unrecorded", "stopped-while-finishing"]);
+    expect(state.problems[1]?.detail).toMatch(/^entire review --profile quick was stopped/);
+    expect(state.verdict).toBe("approve");
   });
 
   it("does not stop runs started outside Paseo, and reports unknown runs", async () => {
@@ -391,7 +487,7 @@ describe("reviews started outside Paseo", () => {
     expect(await run(engine, id)).toMatchObject({ phase: "reviewing", command: ["entire", "review", "--profile", "quick"] });
 
     system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
-    system.nowMs = Date.UTC(2026, 0, 2, 3, 4, 0);
+    system.nowMs = Date.UTC(2026, 0, 2, 3, 4, 30);
     system.kill(5001);
     system.kill(5000);
     await engine.tick();
@@ -427,7 +523,61 @@ describe("reviews started outside Paseo", () => {
     expect((await run(engine, id)).phase).toBe("starting");
     system.markers.clear();
     await engine.tick();
-    expect((await run(engine, id)).phase).toBe("done");
+    // No Entire result was found for the round, so it is not reported as done.
+    expect(await run(engine, id)).toMatchObject({
+      phase: "failed",
+      failure: "The gate's round ended, and no Entire review result was found for it.",
+    });
+  });
+
+  it("end as failed when Entire recorded no result for them", async () => {
+    const system = new FakeSystem();
+    system.process(5000, 1, "entire review --profile quick", 3);
+    system.cwds.set(5000, CHECKOUT);
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    const id = (listed.ok && listed.runs[0]?.id) as string;
+    // An older manifest does not count for this run.
+    system.files[`${MANIFESTS}/20260102T030300-00000000-0000-4000-8000-0000000000a9.json`] = manifestJson({
+      created_at: "2026-01-02T03:03:00Z",
+    });
+    system.kill(5000);
+    system.advance(30_000);
+    await engine.tick();
+    expect(await run(engine, id)).toMatchObject({
+      phase: "failed",
+      failure: "The review ended outside Paseo, and Entire recorded no result for it.",
+    });
+  });
+
+  it("ignore reviews in a nested worktree inside this checkout", async () => {
+    const system = new FakeSystem();
+    const nested = `${CHECKOUT}/.worktrees/other`;
+    system.toplevels.set(nested, nested);
+    system.process(5000, 1, "entire review --profile quick", 3);
+    system.cwds.set(5000, `${nested}/src`);
+    system.process(5100, 1, "entire review --profile quick", 3);
+    system.cwds.set(5100, `${CHECKOUT}/src`);
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    expect(listed.ok && listed.runs.map((entry) => entry.pid)).toEqual([5100]);
+  });
+
+  it("share one discovery snapshot and cached session state across queries", async () => {
+    const system = new FakeSystem();
+    for (let index = 0; index < 20; index += 1) {
+      system.files[`${COMMON_DIR}/entire-sessions/00000000-0000-4000-8000-${String(index).padStart(12, "0")}.json`] =
+        sessionStateJson({ phase: "ended", ended_at: "2026-01-02T04:05:00+01:00" });
+    }
+    const engine = system.engine({ workspaceDirectory: async () => CHECKOUT });
+    await engine.listRuns("ws-example");
+    await engine.listRuns("ws-other");
+    expect(system.listings.ps).toBe(1);
+    const reads = system.fileReads;
+    system.advance(5_000);
+    await engine.listRuns("ws-example");
+    expect(system.listings.ps).toBe(2);
+    expect(system.fileReads).toBe(reads);
   });
 
   it("do not include the plugin's own runs", async () => {

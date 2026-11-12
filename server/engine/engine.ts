@@ -17,17 +17,24 @@ import { type CheckDependencies, type CheckReport, hasBlocker, runPreRunChecks }
 import type { CommandRunner } from "./command";
 import {
   type FileReader,
+  SessionStateCache,
   findRunManifest,
   isLiveReviewSession,
   readManifests,
-  readSessionStates,
 } from "./entire-files";
 import { reviewEnvironment } from "./environment";
 import { GateStatusCache } from "./gate";
 import { type ExitInfo, type LaunchedReview, type Launcher, type Signaller, stopProcessTree } from "./launcher";
 import { ReviewOutputParser } from "./output";
 import type { ProcessCwdReader } from "./process-cwd";
-import { type ProcessInfo, ProcessTree, commandWords, inspectReviewTree, isEntireReviewRun } from "./processes";
+import {
+  type ProcessIdentity,
+  type ProcessInfo,
+  ProcessTree,
+  commandWords,
+  inspectReviewTree,
+  isEntireReviewRun,
+} from "./processes";
 import {
   applyManifest,
   applyObservedProcesses,
@@ -59,12 +66,12 @@ export interface EngineDependencies {
   markerExists(gitDir: string, markerFile: string): Promise<boolean>;
   snapshotCheckout(cwd: string): Promise<CheckoutState>;
   signal: Signaller;
-  isAlive(pid: number): boolean;
   sleep(ms: number): Promise<void>;
   createActivityTracker?: ActivityTrackerFactory;
   /** Interval of the observation loop; 0 disables the timer (tests call `tick()`). */
   pollIntervalMs?: number;
   stopGraceMs?: number;
+  stopPollMs?: number;
   /** Minimum time between scans for reviews started outside the plugin, per workspace. */
   detectionIntervalMs?: number;
 }
@@ -82,9 +89,14 @@ interface RunRecord {
   state: RunState;
   context: WorkspaceContext;
   launched?: LaunchedReview;
+  /** Epoch ms right before the launch (plugin runs) or the outside process's start time. */
+  launchedAtMs?: number;
   rootPid?: number;
+  /** The root's start time, once seen, so a reused pid is not mistaken for it. */
+  rootStartedAtMs?: number;
   parser?: ReviewOutputParser;
   exit?: ExitInfo;
+  exitedAtMs?: number;
   stopRequested: boolean;
   /**
    * Set when Stop came after Entire produced its result: what it ended. The run still ends as
@@ -93,11 +105,14 @@ interface RunRecord {
   stoppedWhileFinishing?: "command" | "status-command";
   /** Ends the status command when the run is stopped while finishing. */
   abort: AbortController;
+  /** Ending the process tree; the run stays stopping until it completes. */
+  termination?: Promise<void>;
+  survivors: number[];
   finalizing: boolean;
   sawEntire: boolean;
   checkoutBefore?: CheckoutState;
-  /** Every pid seen in the run's process tree, for stopping it after the root ended. */
-  treePids: Set<number>;
+  /** Every process seen in the run's tree (pid to start time), for stopping it later. */
+  identities: Map<number, number>;
   tracker?: ActivityTracker;
   trackerBusy: boolean;
   /** Each reviewer's process tree, by reviewer key, from the latest observation. */
@@ -105,12 +120,17 @@ interface RunRecord {
   outputQueue: Promise<void>;
   reviewerOutputs: Map<string, string>;
   changedPaths: string[];
+  /** Where a `cd '…' && codex` command should point, from the checks. */
+  codexTrustPath?: string;
 }
 
 type ContextResult = { ok: true; context: WorkspaceContext } | { ok: false; failure: RpcFailure };
 
 const LOCATION_CACHE_MS = 30_000;
 const CHECKS_CACHE_MS = 60_000;
+/** Discovery data shared by every workspace query within this window. */
+const DISCOVERY_SNAPSHOT_MS = 1_000;
+const CHECKOUT_CACHE_MS = 30_000;
 
 function snapshot(state: RunState): RunState {
   return structuredClone(state);
@@ -133,9 +153,12 @@ export class ReviewEngine {
   private readonly store = new RunStore<RunRecord>();
   private readonly gateCache: GateStatusCache;
   private readonly createTracker: ActivityTrackerFactory;
+  private readonly sessions: SessionStateCache;
   private readonly locations = new Map<string, { atMs: number; repo: RepoLocation }>();
   private readonly checksCache = new Map<string, { atMs: number; signature: string; report: CheckReport; checkedAt: string }>();
   private readonly lastDetection = new Map<string, number>();
+  private discovery?: { atMs: number; tree: ProcessTree; cwds: Map<number, string | null> };
+  private readonly checkoutOfCwd = new Map<string, { atMs: number; toplevel: string | null }>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private ticking = false;
   private disposed = false;
@@ -143,6 +166,7 @@ export class ReviewEngine {
   constructor(private readonly deps: EngineDependencies) {
     this.gateCache = new GateStatusCache(deps.run, deps.now);
     this.createTracker = deps.createActivityTracker ?? noActivityTracker;
+    this.sessions = new SessionStateCache(deps.files);
   }
 
   // ---------------------------------------------------------------- RPC entry points
@@ -208,7 +232,8 @@ export class ReviewEngine {
   /**
    * Stops a run the plugin started. While reviewing or judging that ends the review (the run ends
    * stopped). While finishing, Entire's result already exists: it ends whatever still runs (the
-   * command, or the status command) and the run ends done with `stopped-while-finishing`.
+   * command, or the status command) and the run ends done with `stopped-while-finishing`. The
+   * run stays stopping until every process of its tree is gone (or the SIGKILL escalation ended).
    */
   async stop(runId: string): Promise<{ ok: true; run: RunState } | RpcFailure> {
     const record = this.store.get(runId);
@@ -222,7 +247,7 @@ export class ReviewEngine {
     record.stopRequested = true;
     state.stopRequested = true;
     const command = formatCommandLine(state.command);
-    const rootRunning = record.rootPid !== undefined && record.exit === undefined;
+    const rootRunning = record.launched !== undefined && !record.launched.hasExited();
     if (state.phase === "finishing") {
       record.stoppedWhileFinishing = rootRunning ? "command" : "status-command";
       state.subStep = rootRunning ? `Ending ${command}` : "Ending the status command";
@@ -235,7 +260,7 @@ export class ReviewEngine {
     state.phase = "stopping";
     this.touch(record);
     record.abort.abort();
-    if (rootRunning) void this.terminate(record);
+    if (record.launched) void this.terminate(record);
     return { ok: true, run: snapshot(state) };
   }
 
@@ -375,14 +400,16 @@ export class ReviewEngine {
       context,
       stopRequested: false,
       abort: new AbortController(),
+      survivors: [],
       finalizing: false,
       sawEntire: false,
-      treePids: new Set(),
+      identities: new Map(),
       trackerBusy: false,
       reviewerPids: new Map(),
       outputQueue: Promise.resolve(),
       reviewerOutputs: new Map(),
       changedPaths: [],
+      codexTrustPath: this.checksCache.get(context.workspaceId)?.report.codexTrustPath,
     };
   }
 
@@ -390,7 +417,9 @@ export class ReviewEngine {
     const { state, context } = record;
     const repo = context.settings as RepoSettings;
     try {
-      state.checks = (await this.checksFor(context, repo)).checks;
+      const report = await this.checksFor(context, repo);
+      state.checks = report.checks;
+      record.codexTrustPath = report.codexTrustPath;
       this.touch(record);
       if (record.stopRequested) return this.finish(record, "stopped");
       const blocker = state.checks.find((check) => check.level === "blocker");
@@ -403,22 +432,26 @@ export class ReviewEngine {
 
       state.phase = "starting";
       state.subStep = repo.mode === "profile" ? "Waiting for Entire to start the reviewers" : `Running ${formatCommandLine(state.command)}`;
-      state.startedAt = this.deps.now().toISOString();
+      record.launchedAtMs = this.deps.now().getTime();
+      state.startedAt = new Date(record.launchedAtMs).toISOString();
       this.touch(record);
       const launched = await this.deps.launch({ argv: state.command, cwd: context.cwd, env: context.env });
       record.launched = launched;
+      // In profile mode the launched process is Entire itself.
+      if (repo.mode === "profile") record.sawEntire = true;
       if (launched.pid !== undefined) {
         record.rootPid = launched.pid;
-        record.treePids.add(launched.pid);
         state.pid = launched.pid;
       }
-      if (record.stopRequested && record.rootPid !== undefined) void this.terminate(record);
+      if (record.stopRequested) void this.terminate(record);
       this.schedulePoll();
       record.exit = await launched.exited;
+      record.exitedAtMs = this.deps.now().getTime();
       await this.completePluginRun(record);
     } catch (error) {
       console.error("A review run failed", error);
       state.failure = `The review failed: ${describe(error)}`;
+      if (record.termination) await record.termination;
       this.finish(record, record.stopRequested ? "stopped" : "failed");
     }
   }
@@ -442,8 +475,6 @@ export class ReviewEngine {
     const exit = record.exit as ExitInfo;
     const command = formatCommandLine(state.command);
     await this.readOutput(record, true).catch((error) => console.error("Reading review output failed", error));
-    const now = this.deps.now().toISOString();
-    markReviewersFinished(state, now);
     if (state.phase !== "stopping") state.phase = "finishing";
     state.exitCode = exit.exitCode;
     if (exit.signal) state.signal = exit.signal;
@@ -471,6 +502,11 @@ export class ReviewEngine {
     if (checkoutChange) record.changedPaths = checkoutChange.changedPaths;
     if (statusStopped) record.stoppedWhileFinishing ??= "status-command";
     const stoppedWhileFinishing = record.stoppedWhileFinishing;
+
+    // A stopped run stays stopping until its whole process tree is gone.
+    if (record.stopRequested) await this.terminate(record);
+    markReviewersFinished(state, this.deps.now().toISOString());
+
     if (!exit.startError) {
       // A run the user stopped has no result to compare with Entire's records.
       const userStopped = record.stopRequested && !stoppedWhileFinishing;
@@ -480,9 +516,11 @@ export class ReviewEngine {
           manifestExpected: manifestExpected && !userStopped,
           manifestFound: manifestFound && !userStopped,
           checkoutChange,
+          codexTrustPath: record.codexTrustPath,
         }),
       );
     }
+    this.reportSurvivors(record);
 
     if (record.stopRequested && !stoppedWhileFinishing) {
       this.finish(record, "stopped");
@@ -526,11 +564,48 @@ export class ReviewEngine {
     await record.launched?.dispose().catch(() => {});
   }
 
+  private reportSurvivors(record: RunRecord): void {
+    if (record.survivors.length === 0) return;
+    record.state.problems.push({
+      code: "processes-survived",
+      severity: "error",
+      title: "Some processes did not stop",
+      detail: `These processes were still running after SIGKILL: ${record.survivors.join(", ")}.`,
+    });
+  }
+
+  /**
+   * Session ids Entire tracks for this run's reviewers, from its session state for their
+   * processes. Sessions linked another way (for example an unrecorded Codex reviewer's) are left
+   * out: Entire's manifest would not list them.
+   */
+  private async runSessionIds(record: RunRecord): Promise<Set<string>> {
+    const ids = new Set<string>();
+    const reviewerPids = new Set([...record.reviewerPids.values()].flat());
+    if (reviewerPids.size === 0) return ids;
+    const launchedAtMs = record.launchedAtMs ?? Date.parse(record.state.createdAt);
+    for (const session of await this.sessions.read(record.context.repo.commonDir)) {
+      if (session.kind !== "agent_review" || session.ownerPid === undefined || !reviewerPids.has(session.ownerPid)) continue;
+      if (session.worktreePath && path.resolve(session.worktreePath) !== path.resolve(record.context.cwd)) continue;
+      const startedMs = session.startedAt ? Date.parse(session.startedAt) : Number.NaN;
+      // A pid alone could be reused: the session must also have started during this run.
+      if (!Number.isNaN(startedMs) && startedMs < launchedAtMs - 1_000) continue;
+      ids.add(session.sessionId);
+    }
+    return ids;
+  }
+
   private async applyRunManifest(record: RunRecord): Promise<boolean> {
     const { state, context } = record;
-    const startedAtMs = Date.parse(state.startedAt ?? state.createdAt);
-    const manifests = await readManifests(context.repo.commonDir, { sinceMs: startedAtMs - 5_000, files: this.deps.files });
-    const manifest = findRunManifest(manifests, { worktreePath: context.cwd, startedAtMs, findingsHandle: state.findingsHandle });
+    const launchedAtMs = record.launchedAtMs ?? Date.parse(state.startedAt ?? state.createdAt);
+    const manifests = await readManifests(context.repo.commonDir, { sinceMs: launchedAtMs - 2_000, files: this.deps.files });
+    const manifest = findRunManifest(manifests, {
+      worktreePath: context.cwd,
+      launchedAtMs,
+      endedAtMs: record.exitedAtMs ?? this.deps.now().getTime(),
+      findingsHandle: state.findingsHandle,
+      sessionIds: await this.runSessionIds(record).catch(() => new Set<string>()),
+    });
     if (!manifest) return false;
     for (const [key, output] of applyManifest(state, manifest)) {
       // Entire's printed section holds every message; the manifest only the final one.
@@ -555,30 +630,23 @@ export class ReviewEngine {
     return false;
   }
 
-  private async terminate(record: RunRecord): Promise<void> {
-    const rootPid = record.rootPid;
-    if (rootPid === undefined) return;
-    try {
-      await stopProcessTree({
-        rootPid,
-        treePids: async () => {
-          const pids = new Set(record.treePids);
-          try {
-            const tree = new ProcessTree(await this.deps.listProcesses());
-            for (const pid of inspectReviewTree(tree, rootPid).pids) pids.add(pid);
-          } catch {
-            // Use what was seen before.
-          }
-          return [...pids];
-        },
-        signal: this.deps.signal,
-        isAlive: this.deps.isAlive,
-        graceMs: this.deps.stopGraceMs ?? 5_000,
-        sleep: this.deps.sleep,
-      });
-    } catch (error) {
-      console.error("Stopping a review failed", error);
-    }
+  /** Ends the run's process tree, once; later calls wait for the same termination. */
+  private terminate(record: RunRecord): Promise<void> {
+    record.termination ??= stopProcessTree({
+      rootPid: record.rootPid ?? 0,
+      rootExited: () => record.rootPid === undefined || record.launched?.hasExited() !== false,
+      known: () => [...record.identities].map(([pid, startedAtMs]) => ({ pid, startedAtMs })),
+      snapshot: async () => new ProcessTree(await this.deps.listProcesses()),
+      signal: this.deps.signal,
+      graceMs: this.deps.stopGraceMs ?? 5_000,
+      pollMs: this.deps.stopPollMs ?? 250,
+      sleep: this.deps.sleep,
+    })
+      .then(({ survivors }) => {
+        record.survivors = survivors;
+      })
+      .catch((error) => console.error("Stopping a review failed", error));
+    return record.termination;
   }
 
   private finish(record: RunRecord, phase: "done" | "failed" | "stopped"): void {
@@ -634,16 +702,27 @@ export class ReviewEngine {
     }
   }
 
+  /** Whether the run's root is still the process that was started (not a reused pid). */
+  private rootRunning(record: RunRecord, tree: ProcessTree): boolean {
+    if (record.rootPid === undefined) return false;
+    const root = tree.get(record.rootPid);
+    if (!root) return false;
+    if (record.launched) return !record.launched.hasExited();
+    return record.rootStartedAtMs === undefined || root.startedAtMs === record.rootStartedAtMs;
+  }
+
   private async observe(record: RunRecord, tree: ProcessTree | undefined): Promise<void> {
     const { state, context } = record;
     if (record.finalizing) return;
     if (record.parser && record.launched) await this.readOutput(record, false);
 
-    let rootAlive = record.rootPid !== undefined && tree?.has(record.rootPid) === true;
+    let rootAlive = tree !== undefined && this.rootRunning(record, tree);
     let entireRunning = false;
     if (tree && record.rootPid !== undefined && rootAlive) {
-      const observation = inspectReviewTree(tree, record.rootPid);
-      for (const pid of observation.pids) record.treePids.add(pid);
+      const rootIsEntire = state.origin === "external" || context.settings?.mode === "profile";
+      const observation = inspectReviewTree(tree, record.rootPid, { rootIsEntire });
+      record.rootStartedAtMs ??= tree.get(record.rootPid)?.startedAtMs;
+      for (const identity of observation.identities) record.identities.set(identity.pid, identity.startedAtMs);
       if (observation.entire) {
         record.sawEntire = true;
         entireRunning = true;
@@ -668,8 +747,11 @@ export class ReviewEngine {
       launched: record.launched !== undefined || state.origin === "external",
       reviewersSeen: state.reviewers.length > 0,
       judging: state.judge !== undefined || parser?.reviewersDone === true,
-      // A command that wraps Entire can keep running after Entire's review ended.
-      entireDone: tree !== undefined && rootAlive && record.sawEntire && !entireRunning && state.origin === "plugin",
+      // Entire printed its result while still running, or a command that wraps Entire keeps
+      // running after Entire's review ended.
+      entireDone:
+        parser?.complete === true ||
+        (tree !== undefined && rootAlive && record.sawEntire && !entireRunning && state.origin === "plugin"),
     });
     if (state.phase !== before && state.phase !== "stopping") {
       if (state.phase === "finishing") state.subStep = `Waiting for ${formatCommandLine(state.command)} to finish`;
@@ -724,10 +806,33 @@ export class ReviewEngine {
 
   // ---------------------------------------------------------------- reviews started outside Paseo
 
+  /** One process snapshot (and the working directories read from it) shared by all queries. */
+  private async discoverySnapshot(): Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> {
+    const nowMs = this.deps.now().getTime();
+    if (this.discovery && nowMs - this.discovery.atMs < DISCOVERY_SNAPSHOT_MS) return this.discovery;
+    this.discovery = { atMs: nowMs, tree: new ProcessTree(await this.deps.listProcesses()), cwds: new Map() };
+    return this.discovery;
+  }
+
+  /** The checkout (git toplevel) a directory belongs to, so nested worktrees are told apart. */
+  private async checkoutOf(directory: string): Promise<string | null> {
+    const nowMs = this.deps.now().getTime();
+    const cached = this.checkoutOfCwd.get(directory);
+    if (cached && nowMs - cached.atMs < CHECKOUT_CACHE_MS) return cached.toplevel;
+    let toplevel: string | null;
+    try {
+      toplevel = (await this.deps.resolveRepo(directory)).toplevel;
+    } catch {
+      toplevel = null;
+    }
+    this.checkoutOfCwd.set(directory, { atMs: nowMs, toplevel });
+    return toplevel;
+  }
+
   /**
    * Finds reviews running in this workspace's checkout that the plugin did not start: `entire
-   * review` processes whose working directory is the checkout, live reviewer sessions in Entire's
-   * session state for this checkout, and the gate's "round running" marker.
+   * review` processes whose working directory belongs to this checkout (not a nested worktree),
+   * live reviewer sessions in Entire's session state for this checkout, and the gate's marker.
    */
   private async detectExternal(context: WorkspaceContext, force: boolean): Promise<void> {
     const nowMs = this.deps.now().getTime();
@@ -736,26 +841,31 @@ export class ReviewEngine {
     if (!force && last !== undefined && nowMs - last < interval) return;
     this.lastDetection.set(context.workspaceId, nowMs);
 
-    const tree = new ProcessTree(await this.deps.listProcesses());
+    const { tree, cwds } = await this.discoverySnapshot();
     const owned = new Set<number>();
     for (const record of this.store.active()) {
       if (record.state.origin !== "plugin") continue;
-      for (const pid of record.treePids) owned.add(pid);
-      if (record.rootPid !== undefined) {
+      for (const pid of record.identities.keys()) owned.add(pid);
+      if (record.rootPid !== undefined && this.rootRunning(record, tree)) {
         for (const pid of inspectReviewTree(tree, record.rootPid).pids) owned.add(pid);
       }
     }
 
     const candidates = tree.processes.filter((info) => isEntireReviewRun(info.args) && !owned.has(info.pid));
-    const found = new Map<number, ProcessInfo>();
-    if (candidates.length > 0) {
-      const cwds = await this.deps.readProcessCwds(candidates.map((info) => info.pid));
-      for (const info of candidates) {
-        const cwd = cwds.get(info.pid);
-        if (cwd && within(context.cwd, cwd)) found.set(info.pid, info);
-      }
+    const unread = candidates.filter((info) => !cwds.has(info.pid)).map((info) => info.pid);
+    if (unread.length > 0) {
+      const read = await this.deps.readProcessCwds(unread);
+      for (const pid of unread) cwds.set(pid, read.get(pid) ?? null);
     }
-    for (const session of await readSessionStates(context.repo.commonDir, this.deps.files)) {
+    const found = new Map<number, ProcessInfo>();
+    for (const info of candidates) {
+      const cwd = cwds.get(info.pid);
+      if (!cwd || !within(context.cwd, cwd)) continue;
+      // A subdirectory of this checkout, but not a nested worktree or repository inside it.
+      if (cwd !== context.cwd && (await this.checkoutOf(cwd)) !== context.cwd) continue;
+      found.set(info.pid, info);
+    }
+    for (const session of await this.sessions.read(context.repo.commonDir)) {
       if (!isLiveReviewSession(session, context.cwd) || session.ownerPid === undefined) continue;
       const entire = tree.findAncestor(session.ownerPid, (info) => isEntireReviewRun(info.args));
       if (entire && !owned.has(entire.pid)) found.set(entire.pid, entire);
@@ -763,7 +873,7 @@ export class ReviewEngine {
 
     const external = this.store.activeFor(context.workspaceId).filter((record) => record.state.origin === "external");
     for (const info of found.values()) {
-      if (external.some((record) => record.rootPid === info.pid)) continue;
+      if (external.some((record) => record.rootPid === info.pid && record.rootStartedAtMs === info.startedAtMs)) continue;
       const waiting = external.find((record) => record.rootPid === undefined);
       if (waiting) {
         this.attachExternalProcess(waiting, info);
@@ -789,7 +899,7 @@ export class ReviewEngine {
 
   private createExternalRecord(context: WorkspaceContext, id: string, startedAtMs: number): RunRecord {
     const now = this.deps.now().toISOString();
-    return this.newRecord(context, {
+    const record = this.newRecord(context, {
       id,
       workspaceId: context.workspaceId,
       repoKey: context.repo.key,
@@ -805,29 +915,50 @@ export class ReviewEngine {
       stderrNotes: [],
       problems: [],
     });
+    record.launchedAtMs = startedAtMs;
+    return record;
   }
 
   private attachExternalProcess(record: RunRecord, info: ProcessInfo): void {
     record.rootPid = info.pid;
+    record.rootStartedAtMs = info.startedAtMs;
+    record.launchedAtMs = info.startedAtMs;
     record.sawEntire = true;
-    record.treePids.add(info.pid);
+    record.identities.set(info.pid, info.startedAtMs);
     record.state.pid = info.pid;
     record.state.command = commandWords(info.args);
     record.state.startedAt = new Date(info.startedAtMs).toISOString();
   }
 
+  /** Ends an outside run: done only with a result Entire recorded for it, failed otherwise. */
   private async completeExternalRun(record: RunRecord): Promise<void> {
     if (record.finalizing) return;
     record.finalizing = true;
+    record.exitedAtMs = this.deps.now().getTime();
     const { state } = record;
     markReviewersFinished(state, this.deps.now().toISOString());
     state.phase = "finishing";
     state.subStep = "Checking Entire's records";
     this.touch(record);
-    const manifestFound = record.sawEntire ? await this.applyRunManifest(record).catch(() => false) : false;
+    const manifestFound = await this.applyRunManifest(record).catch(() => false);
     await this.refreshGate(record).catch(() => false);
-    state.problems.push(...postRunProblems({ state, manifestExpected: record.sawEntire, manifestFound, checkoutChange: null }));
     state.exitCode = null;
+    if (!manifestFound) {
+      state.failure = record.sawEntire
+        ? "The review ended outside Paseo, and Entire recorded no result for it."
+        : "The gate's round ended, and no Entire review result was found for it.";
+      this.finish(record, "failed");
+      return;
+    }
+    state.problems.push(
+      ...postRunProblems({
+        state,
+        manifestExpected: true,
+        manifestFound,
+        checkoutChange: null,
+        codexTrustPath: record.codexTrustPath,
+      }),
+    );
     this.finish(record, "done");
   }
 }
@@ -835,3 +966,5 @@ export class ReviewEngine {
 export function defaultRunId(): string {
   return `run-${randomUUID()}`;
 }
+
+export type { ProcessIdentity };

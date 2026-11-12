@@ -4,49 +4,53 @@ import {
   classifyReviewChild,
   inspectReviewTree,
   isEntireReviewRun,
-  parseElapsedSeconds,
   parseProcessList,
+  parseStartTime,
   programOf,
 } from "../../server/engine/processes";
 
-const NOW = Date.UTC(2026, 0, 2, 3, 10, 0);
+/** `ps` lstart for a local time. */
+function lstart(seconds: number): string {
+  const date = new Date(2026, 0, 2, 3, 9, seconds);
+  const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getDay()];
+  const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map((part) => String(part).padStart(2, "0")).join(":");
+  return `${day} Jan ${String(date.getDate()).padStart(2)} ${time} 2026`;
+}
+const AT = (seconds: number) => new Date(2026, 0, 2, 3, 9, seconds).getTime();
 
-/** A synthetic `ps -A -ww -o pid=,ppid=,etime=,args=` listing of a gate running a review. */
+/** A synthetic `ps -A -ww -o pid=,ppid=,lstart=,args=` listing of a gate running a review. */
 const PS_OUTPUT = [
-  "    1     0 27-19:30:29 /sbin/launchd",
-  " 4000     1    01:05:00 /bin/zsh -l",
-  " 4001  4000       00:45 bun scripts/review-gate.ts run",
-  " 4002  4001       00:44 entire review --profile quick --base 0123abc --prompt Review the parser change",
-  " 4003  4002       00:43 /tmp/example-home/.local/bin/claude -p --output-format stream-json --verbose --append-system-prompt guard text --model model-a",
-  " 4004  4003       00:42 entire hooks claude-code user-prompt-submit",
-  " 4005  4002       00:43 node /tmp/example-home/.npm/bin/codex exec --skip-git-repo-check --json -c developer_instructions=guard --model model-b.1 -",
-  " 4006  4005       00:43 /tmp/example-home/.npm/codex-darwin-arm64/bin/codex exec --skip-git-repo-check --json --model model-b.1 -",
-  " 4007  4006       00:10 /tmp/example-home/.npm/codex-darwin-arm64/bin/codex-code-mode-host",
-  " 4008  4002       00:01 git diff --stat 0123abc",
-  " 5000  4000       00:05 entire review --list",
+  `    1     0 ${lstart(0)}     /sbin/launchd`,
+  ` 4000     1 ${lstart(1)}     /bin/zsh -l`,
+  ` 4001  4000 ${lstart(15)}     bun scripts/review-gate.ts run`,
+  ` 4002  4001 ${lstart(16)}     entire review --profile quick --base 0123abc --prompt Review the parser change`,
+  ` 4003  4002 ${lstart(17)}     /tmp/example-home/.local/bin/claude -p --output-format stream-json --verbose --append-system-prompt guard text --model model-a`,
+  ` 4004  4003 ${lstart(18)}     entire hooks claude-code user-prompt-submit`,
+  ` 4005  4002 ${lstart(17)}     node /tmp/example-home/.npm/bin/codex exec --skip-git-repo-check --json -c developer_instructions=guard --model model-b.1 -`,
+  ` 4006  4005 ${lstart(17)}     /tmp/example-home/.npm/codex-darwin-arm64/bin/codex exec --skip-git-repo-check --json --model model-b.1 -`,
+  ` 4007  4006 ${lstart(50)}     /tmp/example-home/.npm/codex-darwin-arm64/bin/codex-code-mode-host`,
+  ` 4008  4002 ${lstart(59)}     git diff --stat 0123abc`,
+  ` 5000  4000 ${lstart(55)}     entire review --list`,
   "garbage line",
 ].join("\n");
 
-describe("parseElapsedSeconds", () => {
-  it.each([
-    ["00:45", 45],
-    ["01:05:00", 3900],
-    ["27-19:30:29", 27 * 86_400 + 19 * 3600 + 30 * 60 + 29],
-    ["  3:07 ", 187],
-    ["soon", null],
-  ])("parses %j", (value, seconds) => {
-    expect(parseElapsedSeconds(value)).toBe(seconds);
+describe("parseStartTime", () => {
+  it("reads ps lstart in local time", () => {
+    expect(parseStartTime("Fri Jan  2 03:09:16 2026")).toBe(new Date(2026, 0, 2, 3, 9, 16).getTime());
+    expect(parseStartTime("Thu Nov 12 18:37:00 2026")).toBe(new Date(2026, 10, 12, 18, 37, 0).getTime());
+    expect(parseStartTime("yesterday")).toBeNull();
+    expect(parseStartTime("Thu Foo 12 18:37:00 2026")).toBeNull();
   });
 });
 
 describe("parseProcessList", () => {
   it("reads pids, parents, start times and command lines", () => {
-    const processes = parseProcessList(PS_OUTPUT, NOW);
+    const processes = parseProcessList(PS_OUTPUT);
     expect(processes).toHaveLength(11);
     expect(processes[3]).toEqual({
       pid: 4002,
       ppid: 4001,
-      startedAtMs: NOW - 44_000,
+      startedAtMs: AT(16),
       args: "entire review --profile quick --base 0123abc --prompt Review the parser change",
     });
   });
@@ -60,6 +64,20 @@ describe("process classification", () => {
     expect(isEntireReviewRun("entire review --findings 20260102T030405")).toBe(false);
     expect(isEntireReviewRun("entire hooks claude-code stop")).toBe(false);
     expect(isEntireReviewRun("vim entire review")).toBe(false);
+  });
+
+  it("treats option values and prompt text as data", () => {
+    expect(isEntireReviewRun("entire review --profile quick --prompt Review --help handling")).toBe(true);
+    expect(isEntireReviewRun("entire review --prompt --list the parser changes")).toBe(true);
+    expect(isEntireReviewRun("entire review --base --list")).toBe(true);
+    expect(isEntireReviewRun("entire review --profile quick --list")).toBe(false);
+    expect(isEntireReviewRun("entire review --findings=20260102T030405")).toBe(false);
+  });
+
+  it("takes the last model, after any prompt text that mentions one", () => {
+    expect(
+      classifyReviewChild("claude -p --append-system-prompt use --model other with care --model model-a"),
+    ).toMatchObject({ model: "model-a" });
   });
 
   it("looks through script interpreters", () => {
@@ -94,16 +112,16 @@ describe("process classification", () => {
 });
 
 describe("inspectReviewTree", () => {
-  const tree = new ProcessTree(parseProcessList(PS_OUTPUT, NOW));
+  const tree = new ProcessTree(parseProcessList(PS_OUTPUT));
 
   it("finds entire review below a gate and its reviewers", () => {
     const observation = inspectReviewTree(tree, 4001);
     expect(observation.entire?.pid).toBe(4002);
     expect(observation.reviewers).toEqual([
-      { pid: 4003, startedAtMs: NOW - 43_000, agent: "claude-code", model: "model-a", descendantPids: [4003, 4004] },
+      { pid: 4003, startedAtMs: AT(17), agent: "claude-code", model: "model-a", descendantPids: [4003, 4004] },
       {
         pid: 4005,
-        startedAtMs: NOW - 43_000,
+        startedAtMs: AT(17),
         agent: "codex",
         model: "model-b.1",
         descendantPids: [4005, 4006, 4007],
@@ -111,16 +129,18 @@ describe("inspectReviewTree", () => {
     ]);
     expect(observation.judge).toBeUndefined();
     expect(observation.pids.sort()).toEqual([4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008]);
+    expect(observation.identities).toContainEqual({ pid: 4007, startedAtMs: AT(50) });
+    expect(tree.isRunning({ pid: 4007, startedAtMs: AT(50) })).toBe(true);
+    expect(tree.isRunning({ pid: 4007, startedAtMs: AT(49) })).toBe(false);
   });
 
   it("sees the judge once it runs", () => {
     const judging = new ProcessTree(
       parseProcessList(
         [
-          " 4002     1   00:50 entire review --profile quick",
-          " 4100  4002   00:02 claude --print --output-format json --model model-c --setting-sources  --tools  --strict-mcp-config",
+          ` 4002     1 ${lstart(10)} entire review --profile quick`,
+          ` 4100  4002 ${lstart(58)} claude --print --output-format json --model model-c --setting-sources  --tools  --strict-mcp-config`,
         ].join("\n"),
-        NOW,
       ),
     );
     const observation = inspectReviewTree(judging, 4002);
@@ -129,10 +149,26 @@ describe("inspectReviewTree", () => {
   });
 
   it("reports nothing for a root that is gone or has not started entire yet", () => {
-    expect(inspectReviewTree(tree, 9999)).toEqual({ reviewers: [], pids: [] });
+    expect(inspectReviewTree(tree, 9999)).toEqual({ reviewers: [], pids: [], identities: [] });
     expect(inspectReviewTree(tree, 4000).entire?.pid).toBe(4002);
-    const early = new ProcessTree(parseProcessList(" 4001     1   00:01 bun scripts/review-gate.ts run", NOW));
-    expect(inspectReviewTree(early, 4001)).toEqual({ reviewers: [], pids: [4001] });
+    const early = new ProcessTree(parseProcessList(` 4001     1 ${lstart(59)} bun scripts/review-gate.ts run`));
+    expect(inspectReviewTree(early, 4001)).toEqual({
+      reviewers: [],
+      pids: [4001],
+      identities: [{ pid: 4001, startedAtMs: AT(59) }],
+    });
+  });
+
+  it("trusts a root the caller launched as entire review, whatever its prompt says", () => {
+    const launched = new ProcessTree(
+      parseProcessList(
+        [
+          ` 7000     1 ${lstart(10)} entire review --profile quick --prompt Review --list output`,
+          ` 7001  7000 ${lstart(11)} claude -p --model model-a`,
+        ].join("\n"),
+      ),
+    );
+    expect(inspectReviewTree(launched, 7000, { rootIsEntire: true }).reviewers).toHaveLength(1);
   });
 
   it("finds ancestors", () => {

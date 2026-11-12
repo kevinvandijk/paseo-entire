@@ -2,34 +2,51 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { RepoResolveError, gitEnvironment, repoKeyFromCommonDir, resolveRepo } from "../server/git";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { RepoResolveError, gitEnvironment, repoKeyFrom, resolveRepo } from "../server/git";
 
-describe("repoKeyFromCommonDir", () => {
-  it("uses the main checkout for a .git common directory", () => {
-    expect(repoKeyFromCommonDir("/tmp/example-repo/.git")).toBe("/tmp/example-repo");
+describe("repoKeyFrom", () => {
+  it("uses the checkout that contains a .git common directory", () => {
+    expect(repoKeyFrom({ commonDir: "/tmp/example-repo/.git" })).toBe("/tmp/example-repo");
   });
 
-  it("uses the common directory itself for bare and separate git directories", () => {
-    expect(repoKeyFromCommonDir("/tmp/example-repo.git")).toBe("/tmp/example-repo.git");
-    expect(repoKeyFromCommonDir("/tmp/super/.git/modules/example")).toBe(
-      "/tmp/super/.git/modules/example",
+  it("uses core.worktree when the common directory records it", () => {
+    expect(
+      repoKeyFrom({ commonDir: "/tmp/super/.git/modules/example", coreWorktree: "../../../example" }),
+    ).toBe("/tmp/super/example");
+    expect(repoKeyFrom({ commonDir: "/tmp/store.git", coreWorktree: "/tmp/checkout" })).toBe(
+      "/tmp/checkout",
     );
+  });
+
+  it("falls back to the common directory when no checkout is recorded", () => {
+    expect(repoKeyFrom({ commonDir: "/tmp/example-repo.git" })).toBe("/tmp/example-repo.git");
   });
 });
 
 describe("gitEnvironment", () => {
-  it("drops variables that point git at another repository", () => {
+  it("drops inherited git variables except the user's config file choices", () => {
     const env = gitEnvironment({
       PATH: "/usr/bin",
+      HOME: "/tmp/example-home",
       GIT_DIR: "/tmp/other/.git",
       GIT_WORK_TREE: "/tmp/other",
       GIT_INDEX_FILE: "/tmp/other/.git/index",
-      GIT_AUTHOR_NAME: "Example",
+      GIT_CEILING_DIRECTORIES: "/tmp/example-repo",
+      GIT_CONFIG_PARAMETERS: "'core.worktree'='/tmp/other'",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.worktree",
+      GIT_CONFIG_VALUE_0: "/tmp/other",
+      GIT_CONFIG_GLOBAL: "/tmp/example-home/.gitconfig-work",
+      GIT_CONFIG_SYSTEM: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
     });
     expect(env).toEqual({
       PATH: "/usr/bin",
-      GIT_AUTHOR_NAME: "Example",
+      HOME: "/tmp/example-home",
+      GIT_CONFIG_GLOBAL: "/tmp/example-home/.gitconfig-work",
+      GIT_CONFIG_SYSTEM: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
       GIT_OPTIONAL_LOCKS: "0",
     });
   });
@@ -39,33 +56,49 @@ describe("resolveRepo", () => {
   let root: string;
   let main: string;
   let worktree: string;
+  const savedEnv = { ...process.env };
 
   function git(cwd: string, ...args: string[]) {
-    execFileSync("git", args, { cwd, env: gitEnvironment(), stdio: "pipe" });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Example",
+        "-c",
+        "user.email=example@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "init.defaultBranch=main",
+        "-c",
+        "protocol.file.allow=always",
+        ...args,
+      ],
+      { cwd, env: gitEnvironment(), stdio: "pipe" },
+    );
+  }
+
+  function makeRepo(directory: string, ...initArgs: string[]) {
+    mkdirSync(path.join(directory, "src"), { recursive: true });
+    git(directory, "init", "--quiet", ...initArgs);
+    writeFileSync(path.join(directory, "src", "index.ts"), "export {};\n");
+    git(directory, "add", ".");
+    git(directory, "commit", "--quiet", "-m", "Initial commit");
   }
 
   beforeAll(() => {
     root = realpathSync(mkdtempSync(path.join(tmpdir(), "paseo-entire-test-")));
     main = path.join(root, "example-repo");
     worktree = path.join(root, "example-repo-feature");
-    mkdirSync(path.join(main, "src"), { recursive: true });
-    git(main, "init", "--quiet", "--initial-branch=main");
-    writeFileSync(path.join(main, "src", "index.ts"), "export {};\n");
-    git(main, "add", ".");
-    git(
-      main,
-      "-c",
-      "user.name=Example",
-      "-c",
-      "user.email=example@example.com",
-      "-c",
-      "commit.gpgsign=false",
-      "commit",
-      "--quiet",
-      "-m",
-      "Initial commit",
-    );
+    makeRepo(main);
     git(main, "worktree", "add", "--quiet", "-b", "feature", worktree);
+  });
+
+  afterEach(() => {
+    for (const name of Object.keys(process.env)) {
+      if (!(name in savedEnv)) delete process.env[name];
+    }
+    Object.assign(process.env, savedEnv);
   });
 
   afterAll(() => {
@@ -98,33 +131,89 @@ describe("resolveRepo", () => {
     expect(repo.toplevel).toBe(worktree);
   });
 
-  it("ignores GIT_DIR inherited from the environment", async () => {
-    const previous = process.env.GIT_DIR;
+  it("resolves a submodule and its worktrees to the submodule checkout", async () => {
+    const library = path.join(root, "library");
+    const superproject = path.join(root, "superproject");
+    const submoduleWorktree = path.join(root, "library-feature");
+    makeRepo(library);
+    makeRepo(superproject);
+    git(superproject, "submodule", "add", "--quiet", library, "vendor/library");
+    git(superproject, "commit", "--quiet", "-m", "Add submodule");
+    const submodule = path.join(superproject, "vendor", "library");
+    git(submodule, "worktree", "add", "--quiet", "-b", "feature", submoduleWorktree);
+
+    const fromCheckout = await resolveRepo(path.join(submodule, "src"));
+    expect(fromCheckout).toMatchObject({
+      key: submodule,
+      toplevel: submodule,
+      commonDir: path.join(superproject, ".git", "modules", "vendor", "library"),
+      isWorktree: false,
+    });
+    const fromWorktree = await resolveRepo(submoduleWorktree);
+    expect(fromWorktree).toMatchObject({ key: submodule, toplevel: submoduleWorktree, isWorktree: true });
+    // The superproject is a repository of its own.
+    expect((await resolveRepo(superproject)).key).toBe(superproject);
+  });
+
+  it("gives a --separate-git-dir repository one key for all its worktrees", async () => {
+    const checkout = path.join(root, "separate-checkout");
+    const store = path.join(root, "separate-store.git");
+    const linked = path.join(root, "separate-feature");
+    makeRepo(checkout, `--separate-git-dir=${store}`);
+    git(checkout, "worktree", "add", "--quiet", "-b", "feature", linked);
+
+    const fromCheckout = await resolveRepo(checkout);
+    const fromWorktree = await resolveRepo(linked);
+    // Git records no path back to the checkout, so the shared git directory is the key.
+    expect(fromCheckout.key).toBe(store);
+    expect(fromWorktree.key).toBe(store);
+    expect(fromCheckout.toplevel).toBe(checkout);
+  });
+
+  it("keys worktrees of a bare repository by the bare repository and rejects the bare repository", async () => {
+    const bare = path.join(root, "bare.git");
+    const linked = path.join(root, "bare-feature");
+    git(root, "clone", "--quiet", "--bare", main, bare);
+    git(bare, "worktree", "add", "--quiet", "-b", "bare-feature", linked);
+
+    expect(await resolveRepo(linked)).toMatchObject({ key: bare, toplevel: linked, isWorktree: true });
+    await expect(resolveRepo(bare)).rejects.toMatchObject({ code: "not_a_git_repo" });
+  });
+
+  it("ignores inherited variables that point git elsewhere or stop discovery", async () => {
     process.env.GIT_DIR = path.join(root, "nowhere", ".git");
-    try {
-      expect((await resolveRepo(worktree)).key).toBe(main);
-    } finally {
-      if (previous === undefined) delete process.env.GIT_DIR;
-      else process.env.GIT_DIR = previous;
-    }
+    process.env.GIT_WORK_TREE = path.join(root, "nowhere");
+    process.env.GIT_CEILING_DIRECTORIES = worktree;
+    const repo = await resolveRepo(path.join(worktree, "src"));
+    expect(repo.key).toBe(main);
+    expect(repo.toplevel).toBe(worktree);
+  });
+
+  it("ignores inherited and malformed config injection", async () => {
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.worktree";
+    process.env.GIT_CONFIG_VALUE_0 = path.join(root, "nowhere");
+    expect((await resolveRepo(worktree)).key).toBe(main);
+
+    process.env.GIT_CONFIG_COUNT = "2";
+    delete process.env.GIT_CONFIG_KEY_0;
+    process.env.GIT_CONFIG_PARAMETERS = "not valid";
+    expect((await resolveRepo(worktree)).key).toBe(main);
   });
 
   it("rejects a directory outside any checkout", async () => {
     const outside = path.join(root, "not-a-repo");
     mkdirSync(outside, { recursive: true });
-    // Keep git from finding a repository above the temporary directory.
-    const previous = process.env.GIT_CEILING_DIRECTORIES;
-    process.env.GIT_CEILING_DIRECTORIES = root;
-    try {
-      await expect(resolveRepo(outside)).rejects.toMatchObject({ code: "not_a_git_repo" });
-    } finally {
-      if (previous === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
-      else process.env.GIT_CEILING_DIRECTORIES = previous;
-    }
+    await expect(resolveRepo(outside)).rejects.toMatchObject({ code: "not_a_git_repo" });
   });
 
   it("rejects missing and relative directories", async () => {
     await expect(resolveRepo(path.join(root, "missing"))).rejects.toBeInstanceOf(RepoResolveError);
     await expect(resolveRepo("example-repo")).rejects.toMatchObject({ code: "not_a_git_repo" });
+  });
+
+  it("reports a missing git binary", async () => {
+    process.env.PATH = path.join(root, "no-tools");
+    await expect(resolveRepo(main)).rejects.toMatchObject({ code: "git_unavailable" });
   });
 });

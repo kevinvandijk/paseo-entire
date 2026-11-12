@@ -18,34 +18,47 @@ export class RepoResolveError extends Error {
   }
 }
 
-/** Variables that would make git look at another repository than the one in `cwd`. */
-const REPOSITORY_DISCOVERY_VARIABLES = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_NAMESPACE",
-  "GIT_PREFIX",
-];
+/**
+ * Inherited `GIT_*` variables can point git at another repository (`GIT_DIR`, `GIT_WORK_TREE`),
+ * stop discovery (`GIT_CEILING_DIRECTORIES`) or inject configuration (`GIT_CONFIG_PARAMETERS`,
+ * `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`). The daemon can inherit them,
+ * for example when it was started from a git hook, so every one is dropped except the variables
+ * that choose the user's own global and system config files.
+ */
+const KEPT_GIT_VARIABLES = new Set(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]);
 
 export function gitEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = { ...env };
-  for (const name of REPOSITORY_DISCOVERY_VARIABLES) delete clean[name];
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (name.startsWith("GIT_") && !KEPT_GIT_VARIABLES.has(name)) continue;
+    clean[name] = value;
+  }
   clean.GIT_OPTIONAL_LOCKS = "0";
   return clean;
 }
 
-/**
- * The settings key for a repository, from its (real, absolute) git common directory.
- *
- * Every worktree shares the main checkout's common directory, so they all get the same key: the
- * main checkout path when the common directory is its `.git`, otherwise the common directory
- * itself (bare repositories, `--separate-git-dir`, submodules).
- */
-export function repoKeyFromCommonDir(commonDir: string): string {
-  return path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir;
+const GIT_TIMEOUT_MS = 10_000;
+
+async function git(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, {
+    cwd,
+    env: gitEnvironment(),
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer: 64 * 1024,
+    encoding: "utf8",
+  });
+  return stdout;
+}
+
+/** An `execFile` failure: `code` is an errno string when git did not start, else its exit code. */
+type GitFailure = Error & { code?: string | number; stderr?: unknown };
+
+function isMissingGit(error: unknown): boolean {
+  return (error as GitFailure).code === "ENOENT";
+}
+
+function firstLine(text: unknown): string {
+  return typeof text === "string" ? (text.trim().split("\n")[0] ?? "") : "";
 }
 
 async function isDirectory(directory: string): Promise<boolean> {
@@ -56,39 +69,82 @@ async function isDirectory(directory: string): Promise<boolean> {
   }
 }
 
-function firstLine(text: unknown): string {
-  return typeof text === "string" ? (text.trim().split("\n")[0] ?? "") : "";
+async function realpathOrResolved(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return path.resolve(target);
+  }
 }
 
-/** Resolve a checkout directory (main checkout, worktree, or a directory inside one). */
+/** What the shared git directory records about the repository's main checkout. */
+export interface CommonDirFacts {
+  /** The real, absolute common git directory. */
+  commonDir: string;
+  /** `core.worktree` from the common directory's config, as written there. */
+  coreWorktree?: string;
+}
+
+/**
+ * The settings key for a repository. It depends only on the shared git directory, so the main
+ * checkout and every linked worktree get the same key:
+ *
+ * - `core.worktree` recorded in the common directory (submodules): that checkout.
+ * - A common directory named `.git`: the checkout that contains it.
+ * - Otherwise (bare repositories, `--separate-git-dir`): the common directory itself. Git does not
+ *   record where such a repository's main checkout is (`git worktree list` reports the git
+ *   directory as the main worktree too), so a linked worktree cannot find it.
+ */
+export function repoKeyFrom({ commonDir, coreWorktree }: CommonDirFacts): string {
+  if (coreWorktree) return path.resolve(commonDir, coreWorktree);
+  return path.basename(commonDir) === ".git" ? path.dirname(commonDir) : commonDir;
+}
+
+async function readCoreWorktree(cwd: string, commonDir: string): Promise<string | undefined> {
+  try {
+    const value = await git(cwd, [
+      "config",
+      "--file",
+      path.join(commonDir, "config"),
+      "--get",
+      "core.worktree",
+    ]);
+    return value.trim() || undefined;
+  } catch (error) {
+    // `git config --get` exits with 1 when the key is not set.
+    if ((error as GitFailure).code === 1) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Resolve a checkout directory (a main checkout, a linked worktree, or a directory inside one).
+ * A bare repository itself is rejected: it has no checkout to review.
+ */
 export async function resolveRepo(cwd: string): Promise<RepoLocation> {
   if (!path.isAbsolute(cwd) || !(await isDirectory(cwd))) {
     throw new RepoResolveError("not_a_git_repo", `${cwd} is not a directory.`);
   }
 
-  let stdout: string;
+  let toplevel: string | undefined;
+  let gitDir: string | undefined;
+  let commonDir: string | undefined;
   try {
-    ({ stdout } = await execFileAsync(
-      "git",
-      [
-        "rev-parse",
-        "--path-format=absolute",
-        "--show-toplevel",
-        "--absolute-git-dir",
-        "--git-common-dir",
-      ],
-      { cwd, env: gitEnvironment(), timeout: 10_000, maxBuffer: 64 * 1024, encoding: "utf8" },
-    ));
+    const stdout = await git(cwd, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--show-toplevel",
+      "--absolute-git-dir",
+      "--git-common-dir",
+    ]);
+    [toplevel, gitDir, commonDir] = stdout.replace(/\n$/, "").split("\n");
   } catch (error) {
-    const failure = error as NodeJS.ErrnoException & { stderr?: unknown };
-    if (failure.code === "ENOENT") {
+    if (isMissingGit(error)) {
       throw new RepoResolveError("git_unavailable", "git was not found on the daemon's PATH.");
     }
-    const reason = firstLine(failure.stderr) || failure.message;
+    const reason = firstLine((error as GitFailure).stderr) || (error as Error).message;
     throw new RepoResolveError("not_a_git_repo", `${cwd} is not inside a git checkout (${reason}).`);
   }
-
-  const [toplevel, gitDir, commonDir] = stdout.replace(/\n$/, "").split("\n");
   if (!toplevel || !gitDir || !commonDir) {
     throw new RepoResolveError("not_a_git_repo", `git did not report a checkout for ${cwd}.`);
   }
@@ -99,8 +155,19 @@ export async function resolveRepo(cwd: string): Promise<RepoLocation> {
     realpath(path.resolve(cwd, commonDir)),
   ]);
 
+  let coreWorktree: string | undefined;
+  try {
+    coreWorktree = await readCoreWorktree(cwd, realCommonDir);
+  } catch (error) {
+    if (isMissingGit(error)) {
+      throw new RepoResolveError("git_unavailable", "git was not found on the daemon's PATH.");
+    }
+    const reason = firstLine((error as GitFailure).stderr) || (error as Error).message;
+    throw new RepoResolveError("not_a_git_repo", `Could not read the git config of ${cwd} (${reason}).`);
+  }
+
   return {
-    key: repoKeyFromCommonDir(realCommonDir),
+    key: await realpathOrResolved(repoKeyFrom({ commonDir: realCommonDir, coreWorktree })),
     toplevel: realToplevel,
     gitDir: realGitDir,
     commonDir: realCommonDir,

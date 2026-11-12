@@ -48,7 +48,11 @@ function isDraftField(value: unknown): value is RepoDraftField {
   return typeof value === "string" && (DRAFT_FIELDS as readonly string[]).includes(value);
 }
 
-/** Validates a draft into stored settings, or returns one message per field. */
+/**
+ * Validates a draft into stored settings, or returns one message per field. Only the selected
+ * mode's field (profile or command) is validated and saved; the other one is hidden in the editor,
+ * so it can neither block a save nor linger in the settings.
+ */
 export function repoFromDraft(draft: RepoDraft): RepoDraftResult {
   const errors: Partial<Record<RepoDraftField, string>> = {};
 
@@ -65,8 +69,8 @@ export function repoFromDraft(draft: RepoDraft): RepoDraftResult {
 
   const candidate = {
     mode: draft.mode,
-    profile: draft.profile.trim() || undefined,
-    command: commandFrom("command"),
+    profile: draft.mode === "profile" ? draft.profile.trim() || undefined : undefined,
+    command: draft.mode === "command" ? commandFrom("command") : undefined,
     statusCommand: commandFrom("statusCommand"),
     markerFile: draft.markerFile.trim() || undefined,
     extraPath: draft.extraPath

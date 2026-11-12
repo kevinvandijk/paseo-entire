@@ -114,7 +114,9 @@ function RepoEditor({
           onValueChange={(mode) => setDraft((current) => ({ ...current, mode }))}
         />
         {draft.mode === "profile" ? (
+          // Keyed per field: an input only reads initialValue when it mounts.
           <SettingsInput
+            key="profile"
             label="Profile"
             hint="Runs entire review with this profile. Leave empty for Entire's default reviewers."
             initialValue={draft.profile}
@@ -125,6 +127,7 @@ function RepoEditor({
           />
         ) : (
           <SettingsInput
+            key="command"
             label="Command"
             hint="Runs in the workspace directory without a shell. Quote arguments that contain spaces."
             initialValue={draft.command}

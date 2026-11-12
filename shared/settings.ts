@@ -4,7 +4,8 @@ import { z } from "zod";
 /**
  * Host-scoped plugin settings: one entry per repository, keyed by the repository's main
  * checkout path. Every worktree of a repository resolves to the same key (through git's common
- * directory), so all its workspaces share one configuration.
+ * directory), so all its workspaces share one configuration. When git does not record a main
+ * checkout (bare repositories, `--separate-git-dir`), the key is the shared git directory.
  *
  * Commands are argv arrays. They are started directly, never through a shell, and only ever come
  * from these settings: nothing from a workspace is interpolated into them.

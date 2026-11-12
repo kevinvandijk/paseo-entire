@@ -51,7 +51,11 @@ const runIdSchema = z.string().min(1);
 const agentIdSchema = z.string().min(1);
 
 export const repoLocationSchema = z.object({
-  /** The settings key: the repository's main checkout path (or its git directory for bare repos). */
+  /**
+   * The settings key, shared by the main checkout and all its worktrees: the main checkout path.
+   * When git does not record a main checkout (worktrees of a bare repository, or a repository
+   * made with `--separate-git-dir`), it is the shared git directory instead.
+   */
   key: z.string().min(1),
   /** The checkout the request resolved from. */
   toplevel: z.string().min(1),
@@ -62,7 +66,11 @@ export const repoLocationSchema = z.object({
 });
 export type RepoLocation = z.infer<typeof repoLocationSchema>;
 
-/** Resolve a workspace, or a path typed in the settings screen, to its repository key. */
+/**
+ * Resolve a workspace, or a path typed in the settings screen, to its repository key. The path
+ * must be a checkout, a worktree or a directory inside one; a bare repository itself is rejected
+ * with `not_a_git_repo` because it has no checkout to review.
+ */
 export const resolveRepoRpc = defineRpc({
   name: "repo.resolve",
   input: z.union([

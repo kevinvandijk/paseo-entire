@@ -16,9 +16,16 @@ export const runPhaseSchema = z.enum([
   "reviewing",
   /** All reviewers finished; the judge is consolidating a verdict. */
   "judging",
-  /** The command is writing its results (manifest, gate state, checks after the run). */
+  /**
+   * Entire produced its result; the configured command is still exiting, or the plugin reads
+   * Entire's records and runs the status command.
+   */
   "finishing",
+  /** The user asked to stop; the processes are being ended. */
+  "stopping",
+  /** Entire produced a result (summary printed or manifest written), whatever the exit code. */
   "done",
+  /** No review result: the command did not start, or ended before Entire produced one. */
   "failed",
   "stopped",
 ]);
@@ -37,12 +44,21 @@ export type RunOrigin = z.infer<typeof runOriginSchema>;
 export const reviewerStatusSchema = z.enum([
   "pending",
   "running",
+  /** The reviewer's process ended; Entire has not reported its result yet. */
+  "finished",
   "succeeded",
   "failed",
   "cancelled",
   "unknown",
 ]);
 export type ReviewerStatus = z.infer<typeof reviewerStatusSchema>;
+
+/** Findings counted from review output lines such as `- [low] src/a.ts:12: …`. */
+export const findingCountsSchema = z.object({
+  total: z.number().int().nonnegative(),
+  bySeverity: z.record(z.string(), z.number().int().nonnegative()),
+});
+export type FindingCounts = z.infer<typeof findingCountsSchema>;
 
 export const reviewerActivitySchema = z.object({
   /** One line describing what the reviewer is doing now, such as its latest tool call. */
@@ -74,6 +90,7 @@ export const reviewerSchema = z.object({
   activity: reviewerActivitySchema.optional(),
   /** Whether Entire recorded this reviewer in its run manifest. Unknown until the run ends. */
   inManifest: z.boolean().optional(),
+  findings: findingCountsSchema.optional(),
 });
 export type Reviewer = z.infer<typeof reviewerSchema>;
 
@@ -85,39 +102,63 @@ export const reviewerCountsSchema = z.object({
 });
 export type ReviewerCounts = z.infer<typeof reviewerCountsSchema>;
 
-export const checkStatusSchema = z.enum(["pass", "warn", "fail", "skip"]);
-export type CheckStatus = z.infer<typeof checkStatusSchema>;
+/** `blocker` prevents a start; `warning` and `info` are shown but do not. */
+export const checkLevelSchema = z.enum(["ok", "info", "warning", "blocker"]);
+export type CheckLevel = z.infer<typeof checkLevelSchema>;
 
 export const checkResultSchema = z.object({
-  /** Stable identifier, for example `entire-installed`. */
+  /** Stable identifier, such as `entire-missing` or `codex-trust-missing`. */
   id: z.string().min(1),
+  level: checkLevelSchema,
   title: z.string(),
-  status: checkStatusSchema,
   detail: z.string().optional(),
-  /** What the user can do about a warning or failure. */
-  fix: z.string().optional(),
+  /** A command the user can copy, for example `cd '/path' && codex`. */
+  command: z.string().optional(),
+  action: z.enum(["open-settings", "install-entire"]).optional(),
 });
 export type CheckResult = z.infer<typeof checkResultSchema>;
 
 export const runProblemSchema = z.object({
-  severity: z.enum(["error", "warning", "info"]),
-  /** Stable identifier, for example `reviewer-missing-from-manifest`. */
+  /** Stable identifier, such as `reviewer-unrecorded` or `checkout-changed`. */
   code: z.string().min(1),
-  message: z.string(),
+  severity: z.enum(["error", "warning", "info"]),
+  title: z.string(),
+  detail: z.string().optional(),
+  /** A command the user can copy. */
+  command: z.string().optional(),
+  /** Affected paths, at most 50. */
+  paths: z.array(z.string()).max(50).optional(),
   /** The reviewer the problem concerns, if any. */
   reviewerKey: z.string().optional(),
 });
 export type RunProblem = z.infer<typeof runProblemSchema>;
 
 export const gateStateSchema = z.object({
+  /**
+   * The status command's last result: `ok` printed JSON (its exit code may still be non-zero),
+   * `not-json` exited 0 without JSON, `failed` did not start or failed without JSON.
+   */
+  state: z.enum(["ok", "failed", "not-json", "timeout"]).optional(),
+  checkedAt: timestampSchema.optional(),
   /** The status command's JSON output, shown as is. */
-  status: z.json().optional(),
-  statusCheckedAt: timestampSchema.optional(),
-  statusError: z.string().optional(),
+  json: z.json().optional(),
+  exitCode: z.number().int().nullable().optional(),
+  /** Output or error text when there is no JSON, capped. */
+  output: z.string().optional(),
   /** Whether the configured "round running" marker file exists. */
   roundRunning: z.boolean().optional(),
 });
 export type GateState = z.infer<typeof gateStateSchema>;
+
+/** From Entire's header: `Reviewing <branch> vs <base>: 3 commits, 7 files changed, 2 uncommitted`. */
+export const reviewScopeSchema = z.object({
+  branch: z.string(),
+  base: z.string(),
+  commits: z.number().int().nonnegative().optional(),
+  filesChanged: z.number().int().nonnegative().optional(),
+  uncommitted: z.number().int().nonnegative().optional(),
+});
+export type ReviewScope = z.infer<typeof reviewScopeSchema>;
 
 export const runStateSchema = z.object({
   id: z.string().min(1),
@@ -138,15 +179,29 @@ export const runStateSchema = z.object({
   startingAgentId: z.string().optional(),
   extraPrompt: z.string().optional(),
   pid: z.number().int().positive().optional(),
+  /** What the run is doing within its phase, such as `Running scripts/review-gate status`. */
+  subStep: z.string().optional(),
+  /** Set once the user asked to stop. */
+  stopRequested: z.boolean().optional(),
+  scope: reviewScopeSchema.optional(),
   checks: z.array(checkResultSchema).default([]),
   reviewers: z.array(reviewerSchema).default([]),
   reviewerCounts: reviewerCountsSchema.optional(),
-  judge: z.object({ agent: z.string().optional(), model: z.string().optional() }).optional(),
+  judge: z
+    .object({
+      agent: z.string().optional(),
+      model: z.string().optional(),
+      startedAt: timestampSchema.optional(),
+      endedAt: timestampSchema.optional(),
+    })
+    .optional(),
   /** The judge's verdict line, such as `approve`, when it can be read. */
   verdict: z.string().optional(),
   judgeSummary: z.string().optional(),
   /** Handle for `entire review --findings '<handle>'`. */
   findingsHandle: z.string().optional(),
+  /** Findings of all reviewers together. */
+  findings: findingCountsSchema.optional(),
   /** Notes Entire printed on stderr, such as profile fields it did not apply. */
   stderrNotes: z.array(z.string()).default([]),
   /** The last part of the command's output. */
@@ -156,6 +211,8 @@ export const runStateSchema = z.object({
   /** Null when the process ended by a signal or its exit code is not observable. */
   exitCode: z.number().int().nullable().optional(),
   signal: z.string().optional(),
+  /** Why a failed run produced no result. */
+  failure: z.string().optional(),
 });
 export type RunState = z.output<typeof runStateSchema>;
 export type RunStateInput = z.input<typeof runStateSchema>;

@@ -1,0 +1,344 @@
+import type {
+  Reviewer,
+  ReviewerCounts,
+  ReviewerStatus,
+  RunPhase,
+  RunProblem,
+  RunState,
+} from "../../shared/run-state";
+import { isTerminalPhase } from "../../shared/run-state";
+import type { CheckoutChange } from "./checkout";
+import { codexTrustCommand } from "./checks";
+import type { ManifestFile } from "./entire-files";
+import { agentIdFromType, parseSourceLabel } from "./entire-files";
+import { type ReviewOutputParser, countFindings, parseVerdict, sumFindings } from "./output";
+import type { ObservedAgentProcess } from "./processes";
+
+/**
+ * Pure updates of a run's state from what the engine observes: reviewer processes, Entire's
+ * output and its manifest. Reviewers are matched across the three by slot label, or agent and
+ * model. Problem ids and copy follow the v0.1 UI spec.
+ */
+
+const PHASE_ORDER: Record<RunPhase, number> = {
+  checking: 0,
+  starting: 1,
+  reviewing: 2,
+  judging: 3,
+  finishing: 4,
+  stopping: 5,
+  done: 6,
+  failed: 6,
+  stopped: 6,
+};
+
+export interface PhaseSignals {
+  launched: boolean;
+  reviewersSeen: boolean;
+  /** The judge process was seen, or Entire printed its summary or "Generating final report". */
+  judging: boolean;
+  /** Entire's review is over (its process ended, or the command exited). */
+  entireDone: boolean;
+}
+
+/** The phase a run is in. Phases only move forward; stopping and final phases are kept. */
+export function nextPhase(current: RunPhase, signals: PhaseSignals): RunPhase {
+  if (isTerminalPhase(current) || current === "stopping") return current;
+  let observed: RunPhase = current;
+  if (signals.entireDone) observed = "finishing";
+  else if (signals.judging) observed = "judging";
+  else if (signals.reviewersSeen) observed = "reviewing";
+  else if (signals.launched) observed = "starting";
+  return PHASE_ORDER[observed] > PHASE_ORDER[current] ? observed : current;
+}
+
+const AGENT_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
+
+/** `Codex · gpt-6.1-sol`, for titles. */
+export function reviewerName(reviewer: Pick<Reviewer, "agent" | "model">): string {
+  const agent = AGENT_NAMES[reviewer.agent] ?? reviewer.agent;
+  return reviewer.model ? `${agent} · ${reviewer.model}` : agent;
+}
+
+function sameAgent(reviewer: Reviewer, agent: string | undefined, model: string | undefined): boolean {
+  if (!agent || reviewer.agent !== agent) return false;
+  return model === undefined || reviewer.model === undefined || reviewer.model === model;
+}
+
+/** A key unique within the run: `<agent>:<model>`, with `#2`, `#3` for repeated slots. */
+export function reviewerKey(agent: string, model: string | undefined, taken: ReadonlySet<string>): string {
+  const base = `${agent}:${model ?? "default"}`;
+  if (!taken.has(base)) return base;
+  for (let index = 2; ; index += 1) {
+    const key = `${base}#${index}`;
+    if (!taken.has(key)) return key;
+  }
+}
+
+function addReviewer(state: RunState, reviewer: Omit<Reviewer, "key">): Reviewer {
+  const key = reviewerKey(reviewer.agent, reviewer.model, new Set(state.reviewers.map((entry) => entry.key)));
+  const created = { key, ...reviewer };
+  state.reviewers.push(created);
+  return created;
+}
+
+const UNSETTLED: ReadonlySet<ReviewerStatus> = new Set(["pending", "running", "finished", "unknown"]);
+
+/** Applies the reviewer and judge processes seen in one `ps` snapshot. */
+export function applyObservedProcesses(
+  state: RunState,
+  observed: { reviewers: readonly ObservedAgentProcess[]; judge?: ObservedAgentProcess },
+  now: string,
+): void {
+  const alive = new Set<number>();
+  for (const process of observed.reviewers) {
+    alive.add(process.pid);
+    const startedAt = new Date(process.startedAtMs).toISOString();
+    const existing =
+      state.reviewers.find((reviewer) => reviewer.pid === process.pid) ??
+      state.reviewers.find(
+        (reviewer) => reviewer.pid === undefined && sameAgent(reviewer, process.agent, process.model),
+      );
+    if (existing) {
+      existing.pid = process.pid;
+      existing.model ??= process.model;
+      existing.startedAt ??= startedAt;
+      if (existing.status === "pending" || existing.status === "unknown") existing.status = "running";
+    } else {
+      addReviewer(state, { agent: process.agent, model: process.model, status: "running", pid: process.pid, startedAt });
+    }
+  }
+  for (const reviewer of state.reviewers) {
+    if (reviewer.status === "running" && reviewer.pid !== undefined && !alive.has(reviewer.pid)) {
+      reviewer.status = "finished";
+      reviewer.endedAt ??= now;
+    }
+  }
+  if (observed.judge) {
+    state.judge = {
+      ...state.judge,
+      agent: observed.judge.agent,
+      model: observed.judge.model ?? state.judge?.model,
+      startedAt: state.judge?.startedAt ?? new Date(observed.judge.startedAtMs).toISOString(),
+    };
+  } else if (state.judge?.startedAt && !state.judge.endedAt) {
+    state.judge.endedAt = now;
+  }
+}
+
+/** Reviewers (and the judge) still marked running when the review ended have finished. */
+export function markReviewersFinished(state: RunState, now: string): void {
+  for (const reviewer of state.reviewers) {
+    if (reviewer.status === "running" || reviewer.status === "pending") {
+      reviewer.status = "finished";
+      reviewer.endedAt ??= now;
+    }
+  }
+  if (state.judge?.startedAt && !state.judge.endedAt) state.judge.endedAt = now;
+}
+
+function settleFromCounts(state: RunState, counts: ReviewerCounts): void {
+  // Entire reports outcomes only as totals; they settle every reviewer when nothing failed.
+  if (counts.failed === 0 && counts.cancelled === 0 && counts.succeeded === counts.done) {
+    for (const reviewer of state.reviewers) {
+      if (UNSETTLED.has(reviewer.status)) reviewer.status = "succeeded";
+    }
+  }
+}
+
+function updateRunFindings(state: RunState): void {
+  const counted = state.reviewers.flatMap((reviewer) => (reviewer.findings ? [reviewer.findings] : []));
+  if (counted.length > 0) state.findings = sumFindings(counted);
+}
+
+/**
+ * Applies what the output parser has read so far. Returns each reviewer's output by key, for the
+ * run detail.
+ */
+export function applyOutput(state: RunState, parser: ReviewOutputParser): Map<string, string> {
+  const outputs = new Map<string, string>();
+  const matched = new Set<Reviewer>();
+  for (const section of parser.sections) {
+    let reviewer =
+      state.reviewers.find((entry) => !matched.has(entry) && entry.label === section.label) ??
+      state.reviewers.find((entry) => !matched.has(entry) && sameAgent(entry, section.agent, section.model));
+    reviewer ??= addReviewer(state, {
+      agent: section.agent,
+      model: section.model,
+      status: parser.counts ? "unknown" : "finished",
+    });
+    matched.add(reviewer);
+    reviewer.label = section.label;
+    reviewer.model ??= section.model;
+    if (section.verdict) reviewer.verdict = section.verdict;
+    reviewer.findings = countFindings(section.text);
+    outputs.set(reviewer.key, section.text.trim());
+  }
+  if (parser.sections.length > 0) updateRunFindings(state);
+  if (parser.scope) state.scope = parser.scope;
+  if (parser.counts) {
+    state.reviewerCounts = parser.counts;
+    settleFromCounts(state, parser.counts);
+  }
+  if (parser.judge) {
+    state.judge = {
+      ...state.judge,
+      agent: state.judge?.agent ?? agentIdFromType(parser.judge.agent),
+      model: state.judge?.model ?? parser.judge.model,
+    };
+  }
+  const verdict = parser.verdict;
+  if (verdict) state.verdict = verdict;
+  if (parser.judgeSummary) state.judgeSummary = parser.judgeSummary;
+  if (parser.findingsHandle) state.findingsHandle = parser.findingsHandle;
+  state.stderrNotes = [...parser.notes];
+  if (parser.tail) state.outputTail = parser.tail;
+  return outputs;
+}
+
+function manifestStatus(status: string | undefined): ReviewerStatus {
+  switch (status?.toLowerCase()) {
+    case "succeeded":
+    case "success":
+      return "succeeded";
+    case "failed":
+    case "error":
+      return "failed";
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * Applies Entire's run manifest: statuses, session ids and which reviewers it recorded. Returns
+ * the outputs it holds by reviewer key.
+ */
+export function applyManifest(state: RunState, entry: ManifestFile): Map<string, string> {
+  const outputs = new Map<string, string>();
+  const { manifest } = entry;
+  const matched = new Set<Reviewer>();
+  for (const source of manifest.sources) {
+    const label = source.label ? parseSourceLabel(source.label) : undefined;
+    const agent = label?.agent ?? source.agent;
+    const model = label?.model;
+    let reviewer =
+      state.reviewers.find((candidate) => !matched.has(candidate) && label && candidate.label === label.slot) ??
+      state.reviewers.find((candidate) => !matched.has(candidate) && sameAgent(candidate, agent, model));
+    reviewer ??= addReviewer(state, { agent: agent ?? "unknown", model, status: "unknown" });
+    matched.add(reviewer);
+    reviewer.inManifest = true;
+    if (label) reviewer.label = label.slot;
+    reviewer.model ??= model;
+    if (source.session_id) reviewer.sessionId = source.session_id;
+    const status = manifestStatus(source.status);
+    if (status !== "unknown") reviewer.status = status;
+    if (source.output) {
+      reviewer.verdict ??= parseVerdict(source.output);
+      reviewer.findings ??= countFindings(source.output);
+      outputs.set(reviewer.key, source.output.trim());
+    }
+  }
+  for (const reviewer of state.reviewers) {
+    if (!matched.has(reviewer)) reviewer.inManifest = false;
+  }
+  updateRunFindings(state);
+  state.findingsHandle ??= entry.stamp;
+  if (!state.judgeSummary && manifest.aggregate_output?.trim()) {
+    state.judgeSummary = manifest.aggregate_output.trim().slice(0, 16 * 1024);
+  }
+  if (!state.verdict && manifest.aggregate_output) state.verdict = parseVerdict(manifest.aggregate_output);
+  return outputs;
+}
+
+const MAX_PROBLEM_PATHS = 50;
+
+export function postRunProblems(input: {
+  state: RunState;
+  /** Whether a manifest was expected: Entire's review ran. */
+  manifestExpected: boolean;
+  manifestFound: boolean;
+  checkoutChange: CheckoutChange | null;
+}): RunProblem[] {
+  const problems: RunProblem[] = [];
+  const { state } = input;
+  if (input.manifestExpected && !input.manifestFound) {
+    problems.push({
+      code: "manifest-missing",
+      severity: "warning",
+      title: "Entire wrote no run manifest",
+      detail: "It is unknown which reviewers Entire recorded for this review.",
+    });
+  }
+  for (const reviewer of state.reviewers) {
+    const name = reviewerName(reviewer);
+    if (input.manifestFound && reviewer.inManifest === false) {
+      const codex = reviewer.agent === "codex";
+      problems.push({
+        code: "reviewer-unrecorded",
+        severity: "warning",
+        title: `${name} ran, but Entire did not record it`,
+        detail: codex
+          ? "Codex skips a repository's hooks until their trust is saved, so Entire has no record of this reviewer. Run codex once in this repo and accept the prompts, then start a new review."
+          : "Entire has no record of this reviewer. Its output is shown if Entire printed it.",
+        ...(codex ? { command: codexTrustCommand(state.repoKey) } : {}),
+        reviewerKey: reviewer.key,
+      });
+    }
+    if (reviewer.status === "failed" || reviewer.status === "cancelled") {
+      const failed = reviewer.status === "failed";
+      problems.push({
+        code: failed ? "reviewer-failed" : "reviewer-cancelled",
+        severity: "warning",
+        title: failed ? `${name} failed` : `${name} was cancelled`,
+        detail: failed ? "Entire reported this reviewer as failed." : "Entire reported this reviewer as cancelled.",
+        reviewerKey: reviewer.key,
+      });
+    }
+  }
+  const counts = state.reviewerCounts;
+  if (counts) {
+    // Entire counts reviewers it did not record too; report what the per-reviewer rows miss.
+    const knownFailed = state.reviewers.filter((reviewer) => reviewer.status === "failed").length;
+    const knownCancelled = state.reviewers.filter((reviewer) => reviewer.status === "cancelled").length;
+    if (counts.failed > knownFailed) {
+      problems.push({
+        code: "reviewer-failed",
+        severity: "warning",
+        title: `${counts.failed - knownFailed} reviewer(s) failed`,
+        detail: "Entire reported failed reviewers it did not record.",
+      });
+    }
+    if (counts.cancelled > knownCancelled) {
+      problems.push({
+        code: "reviewer-cancelled",
+        severity: "warning",
+        title: `${counts.cancelled - knownCancelled} reviewer(s) were cancelled`,
+        detail: "Entire reported cancelled reviewers it did not record.",
+      });
+    }
+  }
+  const change = input.checkoutChange;
+  if (change) {
+    const count = change.changedPaths.length;
+    const parts = [
+      count > 0
+        ? `${count} ${count === 1 ? "file" : "files"} changed while the reviewers ran.`
+        : "Files changed while the reviewers ran.",
+      "Codex reviewers can write in a trusted project. Check these changes before you continue.",
+    ];
+    if (change.headBefore && change.headAfter) {
+      parts.push(`HEAD moved from ${change.headBefore.slice(0, 7)} to ${change.headAfter.slice(0, 7)}.`);
+    }
+    problems.push({
+      code: "checkout-changed",
+      severity: "warning",
+      title: "The checkout changed during the review",
+      detail: parts.join(" "),
+      ...(count > 0 ? { paths: change.changedPaths.slice(0, MAX_PROBLEM_PATHS) } : {}),
+    });
+  }
+  return problems;
+}

@@ -118,9 +118,9 @@ function RepoEditor({
           <SettingsInput
             key="profile"
             label="Profile"
-            hint="Runs entire review with this profile. Leave empty for Entire's default reviewers."
+            hint="Required. Runs entire review with this profile (see entire review --list)."
             initialValue={draft.profile}
-            placeholder="default"
+            placeholder="review"
             disabled={settings.saving}
             error={errors.profile}
             onChangeText={change("profile")}

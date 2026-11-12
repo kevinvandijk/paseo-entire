@@ -1,0 +1,491 @@
+import { describe, expect, it } from "vitest";
+import type { RunState } from "../../shared/run-state";
+import { runStateSchema } from "../../shared/run-state";
+import { entireSettingsSchema } from "../../shared/settings";
+import type { ReviewEngine } from "../../server/engine/engine";
+import {
+  CHECKOUT,
+  COMMON_DIR,
+  MANIFEST_NAME,
+  REVIEW_STDERR,
+  REVIEW_STDOUT,
+  manifestJson,
+  sessionStateJson,
+} from "../fixtures/entire";
+import { FakeSystem, settle } from "./fake-system";
+
+const MANIFESTS = `${COMMON_DIR}/entire-review/manifests`;
+const CLAUDE = "/tmp/example-home/.local/bin/claude -p --output-format stream-json --model model-a";
+const CODEX = "node /tmp/example-home/.npm/bin/codex exec --json --model model-b.1 -";
+const JUDGE = "claude --print --output-format json --model model-c --setting-sources  --tools  --strict-mcp-config";
+
+async function run(engine: ReviewEngine, id: string): Promise<RunState> {
+  const result = engine.getRun(id);
+  if (!result.ok) throw new Error(result.error.message);
+  // Everything the engine hands out must satisfy the contract.
+  return runStateSchema.parse(result.run);
+}
+
+async function started(system: FakeSystem, engine: ReviewEngine, extraPrompt?: string): Promise<string> {
+  const result = await engine.start({ workspaceId: "ws-example", startingAgentId: "agent-implementer", extraPrompt });
+  if (!result.ok) throw new Error(result.error.message);
+  expect(result.run.phase).toBe("checking");
+  await settle(() => system.launches.length > 0);
+  return result.run.id;
+}
+
+function commandMode(system: FakeSystem, extra: Record<string, unknown> = {}) {
+  system.settings = entireSettingsSchema.parse({
+    repos: {
+      [CHECKOUT]: {
+        mode: "command",
+        command: ["scripts/review-gate", "run"],
+        statusCommand: ["scripts/review-gate", "status"],
+        ...extra,
+      },
+    },
+  });
+  system.executables.add("scripts/review-gate");
+}
+
+describe("a profile run from start to done", () => {
+  it("launches, follows processes and output, and reads the manifest", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine, "Focus on the parser");
+    const launch = system.lastLaunch;
+    const pid = launch.pid as number;
+
+    expect(launch.spec.argv).toEqual(["entire", "review", "--profile", "quick", "--prompt", "Focus on the parser"]);
+    expect(launch.spec.cwd).toBe(CHECKOUT);
+    expect(launch.spec.env.CLAUDECODE).toBeUndefined();
+    expect(launch.spec.env.CLAUDE_CODE_SESSION_ID).toBeUndefined();
+    let state = await run(engine, id);
+    expect(state).toMatchObject({ phase: "starting", origin: "plugin", pid, startingAgentId: "agent-implementer" });
+    expect(state.subStep).toBe("Waiting for Entire to start the reviewers");
+    // The profile has a Codex reviewer and nothing in this fake system trusts its hooks.
+    expect(state.checks.map((check) => [check.id, check.level])).toEqual([
+      ["entire", "ok"],
+      ["profile", "ok"],
+      ["entire-status", "ok"],
+      ["codex-trust-missing", "warning"],
+    ]);
+
+    // Reviewers start in parallel.
+    system.process(pid, 1, "entire review --profile quick --prompt Focus on the parser");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    system.process(pid + 2, pid, CODEX, 4);
+    system.process(pid + 3, pid + 2, "/tmp/example-home/.npm/codex-darwin-arm64/bin/codex exec --model model-b.1", 4);
+    system.activity.set("codex:model-b.1", {
+      linkedBy: "heuristic",
+      sessionId: "00000000-0000-4000-8000-0000000000c1",
+      activity: { summary: "Reading src/parser.ts", updatedAt: new Date(system.nowMs).toISOString(), turns: 2 },
+    });
+    await engine.tick();
+    state = await run(engine, id);
+    expect(state.phase).toBe("reviewing");
+    expect(state.subStep).toBeUndefined();
+    expect(state.reviewers.map((reviewer) => [reviewer.key, reviewer.status, reviewer.pid])).toEqual([
+      ["claude-code:model-a", "running", pid + 1],
+      ["codex:model-b.1", "running", pid + 2],
+    ]);
+    expect(state.reviewers[1]?.activity?.summary).toBe("Reading src/parser.ts");
+    expect(state.reviewers[1]?.sessionId).toBe("00000000-0000-4000-8000-0000000000c1");
+    expect(system.trackers).toHaveLength(1);
+    const tracker = system.trackers[0];
+    expect(tracker).toMatchObject({ checkout: CHECKOUT, gitCommonDir: COMMON_DIR, headCommit: "0123456789abcdef" });
+    const reviewers = typeof tracker?.reviewers === "function" ? tracker.reviewers() : tracker?.reviewers;
+    expect(reviewers?.find((reviewer) => reviewer.agent === "codex")?.descendantPids).toEqual([pid + 2, pid + 3]);
+
+    // The Claude reviewer finishes first, then the judge runs.
+    system.kill(pid + 1);
+    await engine.tick();
+    expect((await run(engine, id)).reviewers[0]?.status).toBe("finished");
+    system.kill(pid + 2);
+    system.kill(pid + 3);
+    system.process(pid + 4, pid, JUDGE, 1);
+    await engine.tick();
+    state = await run(engine, id);
+    expect(state.phase).toBe("judging");
+    expect(state.judge).toMatchObject({ agent: "claude-code", model: "model-c" });
+    expect(system.trackers).toHaveLength(1);
+
+    // Entire prints everything at the end, writes the manifest and exits 0.
+    launch.print(REVIEW_STDOUT, REVIEW_STDERR);
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.kill(pid + 4);
+    system.kill(pid);
+    launch.exit({ exitCode: 0 });
+    await settle(() => engine.getRun(id).ok && (engine.getRun(id) as { run: RunState }).run.phase === "done");
+
+    state = await run(engine, id);
+    expect(state).toMatchObject({
+      phase: "done",
+      exitCode: 0,
+      verdict: "approve",
+      findingsHandle: "20260102T030405",
+      reviewerCounts: { done: 2, succeeded: 2, failed: 0, cancelled: 0 },
+      scope: { branch: "feature/parser", commits: 1, filesChanged: 2, uncommitted: 0 },
+      findings: { total: 1, bySeverity: { low: 1 } },
+      stderrNotes: REVIEW_STDERR,
+    });
+    expect(state.judge?.endedAt).toBeDefined();
+    expect(state.reviewers.map((reviewer) => [reviewer.label, reviewer.status, reviewer.inManifest, reviewer.verdict])).toEqual([
+      ["claude-code:model-a", "succeeded", true, "approve-with-nits"],
+      ["codex:model-b-1", "succeeded", false, "approve"],
+    ]);
+    expect(state.reviewers[0]?.sessionId).toBe("00000000-0000-4000-8000-0000000000a1");
+    expect(state.problems.map((problem) => problem.code)).toEqual(["reviewer-unrecorded"]);
+    expect(state.problems[0]).toMatchObject({
+      title: "Codex · model-b.1 ran, but Entire did not record it",
+      command: `cd '${CHECKOUT}' && codex`,
+      reviewerKey: "codex:model-b.1",
+    });
+    expect(state.subStep).toBeUndefined();
+    expect(launch.disposed).toBe(true);
+    expect(system.trackerClosed).toBe(1);
+
+    const detail = engine.getRunDetail(id);
+    expect(detail.ok && Object.keys(detail.detail.reviewerOutputs)).toEqual(["claude-code:model-a", "codex:model-b.1"]);
+    expect(detail.ok && detail.detail.judgeText).toMatch(/^approve — Both reviewers approve/);
+  });
+
+  it("reports a checkout that changed during the review", async () => {
+    const system = new FakeSystem();
+    system.checkouts = [
+      { head: "aaaaaaaaaaaaaaaa", entries: new Map([["src/a.ts", " M 1"]]) },
+      { head: "bbbbbbbbbbbbbbbb", entries: new Map([["src/a.ts", " M 2"], ["src/new.ts", "?? 3"]]) },
+    ];
+    const engine = system.engine();
+    const id = await started(system, engine);
+    system.lastLaunch.print(REVIEW_STDOUT);
+    system.lastLaunch.exit({ exitCode: 0 });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "done");
+    const state = await run(engine, id);
+    const problem = state.problems.find((entry) => entry.code === "checkout-changed");
+    expect(problem).toMatchObject({
+      title: "The checkout changed during the review",
+      paths: ["src/a.ts", "src/new.ts"],
+    });
+    expect(problem?.detail).toMatch(/^2 files changed while the reviewers ran\..*HEAD moved from aaaaaaa to bbbbbbb\.$/);
+    const detail = engine.getRunDetail(id);
+    expect(detail.ok && detail.detail.changedPaths).toEqual(["src/a.ts", "src/new.ts"]);
+  });
+});
+
+describe("starting a run", () => {
+  it("rejects an extra prompt in command mode", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    const result = await system.engine().start({ workspaceId: "ws-example", extraPrompt: "Focus" });
+    expect(result).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+    expect(system.launches).toEqual([]);
+  });
+
+  it("needs repository settings and a known workspace", async () => {
+    const system = new FakeSystem();
+    system.settings = entireSettingsSchema.parse({});
+    const engine = system.engine();
+    expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "repo_not_configured" } });
+    expect(await engine.start({ workspaceId: "ws-missing" })).toMatchObject({ ok: false, error: { code: "workspace_not_found" } });
+    expect(await engine.runChecks("ws-example")).toMatchObject({ ok: false, error: { code: "repo_not_configured" } });
+  });
+
+  it("reports invalid settings", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine({ readSettings: async () => ({ ok: false, error: "repos: bad" }) });
+    expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "invalid_settings" } });
+  });
+
+  it("does not start when a check blocks", async () => {
+    const system = new FakeSystem();
+    system.executables.delete("entire");
+    const engine = system.engine();
+    const result = await engine.start({ workspaceId: "ws-example" });
+    if (!result.ok) throw new Error(result.error.message);
+    await settle(() => (engine.getRun(result.run.id) as { run: RunState }).run.phase === "failed");
+    const state = await run(engine, result.run.id);
+    expect(state.failure).toBe("The review did not start: Entire not found.");
+    expect(state.checks[0]).toMatchObject({ id: "entire-missing", level: "blocker", action: "install-entire" });
+    expect(system.launches).toEqual([]);
+  });
+
+  it("fails when the program does not start", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    system.lastLaunch.exit({ exitCode: null, startError: "spawn entire ENOENT" });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "failed");
+    expect((await run(engine, id)).failure).toBe("Could not start entire: spawn entire ENOENT");
+  });
+
+  it("refuses a second run while one is active", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    await started(system, engine);
+    expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "run_active" } });
+  });
+});
+
+describe("command mode", () => {
+  it("is done with a command-exit problem when Entire produced a result", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    system.on(
+      (argv) => argv[1] === "status" && argv[0] === "scripts/review-gate",
+      () => ({ exitCode: 1, stdout: '{"complete":false,"round":1}' }),
+    );
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    expect(system.lastLaunch.spec.argv).toEqual(["scripts/review-gate", "run"]);
+    expect((await run(engine, id)).subStep).toBe("Running scripts/review-gate run");
+
+    system.process(pid, 1, "bun scripts/review-gate.ts run");
+    system.process(pid + 1, pid, "entire review --profile quick --base 0123abc");
+    system.process(pid + 2, pid + 1, CLAUDE);
+    await engine.tick();
+    expect((await run(engine, id)).phase).toBe("reviewing");
+
+    // Entire is done but the gate still runs: finishing.
+    system.kill(pid + 2);
+    system.kill(pid + 1);
+    await engine.tick();
+    let state = await run(engine, id);
+    expect(state.phase).toBe("finishing");
+    expect(state.subStep).toBe("Waiting for scripts/review-gate run to finish");
+
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson({ sources: [] });
+    system.nowMs = Date.UTC(2026, 0, 2, 3, 4, 0);
+    system.kill(pid);
+    system.lastLaunch.exit({ exitCode: 1 });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "done");
+    state = await run(engine, id);
+    expect(state.problems.map((problem) => problem.code)).toEqual(["reviewer-unrecorded", "command-exit"]);
+    expect(state.problems[1]?.title).toBe("scripts/review-gate run exited with code 1");
+    expect(state.gate).toMatchObject({ state: "ok", json: { complete: false, round: 1 }, exitCode: 1 });
+    expect(state.verdict).toBe("approve");
+  });
+
+  it("fails when the command ends before Entire produced a result", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    system.on((argv) => argv[0] === "scripts/review-gate", () => ({ exitCode: 0, stdout: "{}" }));
+    const engine = system.engine();
+    const id = await started(system, engine);
+    system.lastLaunch.print(["preflight failed: dirty tree"]);
+    system.lastLaunch.exit({ exitCode: 2 });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "failed");
+    const state = await run(engine, id);
+    expect(state.failure).toBe("scripts/review-gate run exited with code 2 before Entire produced a result.");
+    expect(state.outputTail).toContain("preflight failed");
+    expect(state.problems).toEqual([]);
+  });
+});
+
+describe("stopping", () => {
+  it("stops a reviewing run and ends its process tree", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE);
+    await engine.tick();
+
+    const stopped = await engine.stop(id);
+    expect(stopped).toMatchObject({ ok: true, run: { phase: "stopping", stopRequested: true, subStep: "Ending the reviewers and the judge" } });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "stopped");
+    expect(system.signals).toContainEqual([-pid, "SIGTERM"]);
+    expect(system.signals).toContainEqual([pid + 1, "SIGTERM"]);
+    const state = await run(engine, id);
+    expect(state.problems).toEqual([]);
+    expect(await engine.stop(id)).toMatchObject({ ok: true, run: { phase: "stopped" } });
+  });
+
+  it("ends a command still finishing after Entire's result and keeps the result", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "bun scripts/review-gate.ts run");
+    system.process(pid + 1, pid, "entire review --profile quick");
+    await engine.tick();
+    system.kill(pid + 1);
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    await engine.tick();
+    expect((await run(engine, id)).phase).toBe("finishing");
+
+    expect(await engine.stop(id)).toMatchObject({ ok: true, run: { phase: "stopping", subStep: "Ending scripts/review-gate run" } });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "done");
+    const state = await run(engine, id);
+    expect(state.problems.map((problem) => problem.code)).toEqual(["stopped-while-finishing"]);
+    expect(state.problems[0]?.detail).toMatch(/^scripts\/review-gate run was stopped before it finished\./);
+    // The status command does not run after a stop.
+    expect(system.commands.some(({ argv }) => argv.join(" ") === "scripts/review-gate status")).toBe(false);
+  });
+
+  it("ends a slow status command and keeps Entire's result", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    let statusStarted = false;
+    system.on(
+      (argv) => argv.join(" ") === "scripts/review-gate status",
+      (_argv, options) =>
+        new Promise((resolve) => {
+          statusStarted = true;
+          options.signal?.addEventListener("abort", () => resolve({ exitCode: null, aborted: true }));
+        }),
+    );
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "bun scripts/review-gate.ts run");
+    system.process(pid + 1, pid, "entire review --profile quick");
+    await engine.tick();
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.kill(pid + 1);
+    system.kill(pid);
+    system.lastLaunch.exit({ exitCode: 0 });
+    await settle(() => statusStarted);
+    expect(await run(engine, id)).toMatchObject({ phase: "finishing", subStep: "Running scripts/review-gate status" });
+
+    expect(await engine.stop(id)).toMatchObject({ ok: true, run: { phase: "stopping", subStep: "Ending the status command" } });
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "done");
+    const state = await run(engine, id);
+    expect(state.problems.map((problem) => problem.code)).toEqual(["stopped-while-finishing"]);
+    expect(state.problems[0]?.detail).toMatch(/^The status command was stopped/);
+    expect(state.gate?.state).toBeUndefined();
+  });
+
+  it("does not stop runs started outside Paseo, and reports unknown runs", async () => {
+    const system = new FakeSystem();
+    system.process(5000, 1, "entire review --profile quick");
+    system.cwds.set(5000, CHECKOUT);
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    const external = listed.ok ? listed.runs[0] : undefined;
+    expect(await engine.stop(external?.id as string)).toMatchObject({ ok: false, error: { code: "not_supported" } });
+    expect(await engine.stop("run-unknown")).toMatchObject({ ok: false, error: { code: "run_not_found" } });
+  });
+});
+
+describe("reviews started outside Paseo", () => {
+  it("are found by working directory, followed, and finished from the manifest", async () => {
+    const system = new FakeSystem();
+    system.process(5000, 4000, "entire review --profile quick", 3);
+    system.process(5001, 5000, CLAUDE, 2);
+    system.process(6000, 1, "entire review --profile quick", 3);
+    system.cwds.set(5000, `${CHECKOUT}/src`);
+    system.cwds.set(6000, "/tmp/example-repo-other");
+    const engine = system.engine();
+
+    const listed = await engine.listRuns("ws-example");
+    expect(listed.ok && listed.runs.map((entry) => [entry.origin, entry.pid, entry.phase])).toEqual([["external", 5000, "starting"]]);
+    const id = (listed.ok && listed.runs[0]?.id) as string;
+    expect(id).toMatch(/^outside-5000-/);
+    expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "run_active" } });
+
+    await engine.tick();
+    expect(await run(engine, id)).toMatchObject({ phase: "reviewing", command: ["entire", "review", "--profile", "quick"] });
+
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.nowMs = Date.UTC(2026, 0, 2, 3, 4, 0);
+    system.kill(5001);
+    system.kill(5000);
+    await engine.tick();
+    const state = await run(engine, id);
+    expect(state).toMatchObject({ phase: "done", origin: "external", exitCode: null, verdict: "approve" });
+    expect(state.reviewers[0]).toMatchObject({ status: "succeeded", inManifest: true });
+
+    // Listing again does not detect the finished run twice.
+    const again = await engine.listRuns("ws-example");
+    expect(again.ok && again.runs).toHaveLength(1);
+  });
+
+  it("are found through Entire's live reviewer sessions when the working directory is unreadable", async () => {
+    const system = new FakeSystem();
+    system.process(5000, 1, "entire review --profile quick");
+    system.process(4103, 5000, CLAUDE);
+    system.files[`${COMMON_DIR}/entire-sessions/00000000-0000-4000-8000-0000000000b1.json`] = sessionStateJson();
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    expect(listed.ok && listed.runs.map((entry) => entry.pid)).toEqual([5000]);
+  });
+
+  it("are shown while the gate's marker file exists", async () => {
+    const system = new FakeSystem();
+    commandMode(system, { markerFile: "review-gate/round.lock" });
+    system.markers.add(`${COMMON_DIR}/review-gate/round.lock`);
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    const id = (listed.ok && listed.runs[0]?.id) as string;
+    expect(await run(engine, id)).toMatchObject({ origin: "external", phase: "starting", gate: { roundRunning: true } });
+
+    await engine.tick();
+    expect((await run(engine, id)).phase).toBe("starting");
+    system.markers.clear();
+    await engine.tick();
+    expect((await run(engine, id)).phase).toBe("done");
+  });
+
+  it("do not include the plugin's own runs", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.cwds.set(pid, CHECKOUT);
+    await engine.tick();
+    const listed = await engine.listRuns("ws-example");
+    expect(listed.ok && listed.runs.map((entry) => entry.id)).toEqual([id]);
+  });
+});
+
+describe("checks and gate status", () => {
+  it("caches checks for a minute unless refreshed", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const first = await engine.runChecks("ws-example");
+    expect(first).toMatchObject({ ok: true, entireVersion: "0.13.2" });
+    const count = system.commands.length;
+    await engine.runChecks("ws-example");
+    expect(system.commands.length).toBe(count);
+    await engine.runChecks("ws-example", true);
+    expect(system.commands.length).toBeGreaterThan(count);
+    system.advance(61_000);
+    const commands = system.commands.length;
+    await engine.runChecks("ws-example");
+    expect(system.commands.length).toBeGreaterThan(commands);
+  });
+
+  it("runs the status command with caching and reports the marker", async () => {
+    const system = new FakeSystem();
+    commandMode(system, { markerFile: "review-gate/round.lock" });
+    let calls = 0;
+    system.on(
+      (argv) => argv.join(" ") === "scripts/review-gate status",
+      (_argv, options) => {
+        calls += 1;
+        expect(options.timeoutMs).toBe(30_000);
+        expect(options.env.CLAUDECODE).toBeUndefined();
+        return { exitCode: 0, stdout: '{"outcome":"pass"}' };
+      },
+    );
+    const engine = system.engine();
+    expect(await engine.gateStatus("ws-example", false)).toMatchObject({
+      ok: true,
+      gate: { state: "ok", json: { outcome: "pass" }, roundRunning: false },
+    });
+    await engine.gateStatus("ws-example", false);
+    expect(calls).toBe(1);
+    await engine.gateStatus("ws-example", true);
+    expect(calls).toBe(2);
+  });
+
+  it("has no gate status without a status command", async () => {
+    const system = new FakeSystem();
+    expect(await system.engine().gateStatus("ws-example", false)).toEqual({ ok: true, gate: null });
+  });
+});

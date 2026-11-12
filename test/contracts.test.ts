@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  gateStatusRpc,
+  getRunDetailRpc,
   getRunRpc,
   listRunsRpc,
   resolveRepoRpc,
@@ -39,14 +41,19 @@ const fullRun: RunStateInput = {
   startingAgentId: "agent-implementer",
   extraPrompt: "Focus on the parser.",
   pid: 4242,
+  subStep: "Running scripts/review-gate status",
+  stopRequested: false,
+  scope: { branch: "feature/parser", base: "0123abc", commits: 1, filesChanged: 2, uncommitted: 0 },
   checks: [
-    { id: "entire-installed", title: "Entire is installed", status: "pass", detail: "entire 9.9.9" },
+    { id: "entire", level: "ok", title: "Entire 9.9.9", detail: "/opt/tools/bin/entire" },
     {
-      id: "codex-hook-trust",
-      title: "Codex trusts this repository's hooks",
-      status: "warn",
-      fix: "Run codex once in the repository and accept the prompts.",
+      id: "codex-trust-missing",
+      level: "warning",
+      title: "Codex hook trust is not saved",
+      detail: "Run codex once in this repo and accept the prompts.",
+      command: "cd '/tmp/example-repo' && codex",
     },
+    { id: "entire-missing", level: "blocker", title: "Entire not found", action: "install-entire" },
   ],
   reviewers: [
     {
@@ -69,30 +76,47 @@ const fullRun: RunStateInput = {
         outputTokens: 200,
       },
       inManifest: true,
+      findings: { total: 1, bySeverity: { low: 1 } },
     },
-    { key: "codex:model-b", agent: "codex", model: "model-b", status: "succeeded", inManifest: false },
+    { key: "codex:model-b", agent: "codex", model: "model-b", status: "finished", inManifest: false },
   ],
   reviewerCounts: { done: 2, succeeded: 2, failed: 0, cancelled: 0 },
-  judge: { agent: "claude-code", model: "model-c" },
+  judge: {
+    agent: "claude-code",
+    model: "model-c",
+    startedAt: "2026-01-02T03:05:20.000Z",
+    endedAt: "2026-01-02T03:05:29.000Z",
+  },
   verdict: "approve",
   judgeSummary: "Both reviewers approve. One low finding.",
   findingsHandle: "20260102T030406",
+  findings: { total: 1, bySeverity: { low: 1 } },
   stderrNotes: ["Note: a profile field is configured but not applied."],
   outputTail: "Review complete.\n",
   gate: {
-    status: { round: 1, complete: false, problems: [], reviewers: [{ slot: "a", status: "missing" }] },
-    statusCheckedAt: "2026-01-02T03:05:31.000Z",
+    state: "ok",
+    json: { round: 1, complete: false, problems: [], reviewers: [{ slot: "a", status: "missing" }] },
+    checkedAt: "2026-01-02T03:05:31.000Z",
+    exitCode: 1,
     roundRunning: false,
   },
   problems: [
     {
+      code: "reviewer-unrecorded",
       severity: "warning",
-      code: "reviewer-missing-from-manifest",
-      message: "The Codex reviewer ran but Entire did not record it.",
+      title: "Codex · model-b ran, but Entire did not record it",
+      detail: "Run codex once in this repo and accept the prompts, then start a new review.",
+      command: "cd '/tmp/example-repo' && codex",
       reviewerKey: "codex:model-b",
     },
+    {
+      code: "checkout-changed",
+      severity: "warning",
+      title: "The checkout changed during the review",
+      paths: ["src/parser.ts"],
+    },
   ],
-  exitCode: 0,
+  exitCode: 1,
 };
 
 describe("run state", () => {
@@ -117,6 +141,7 @@ describe("run state", () => {
       expect(runStateSchema.safeParse({ ...minimalRun, phase }).success).toBe(true);
     }
     expect(runPhaseSchema.options.filter(isTerminalPhase)).toEqual(["done", "failed", "stopped"]);
+    expect(runPhaseSchema.options).toContain("stopping");
   });
 
   it("rejects invalid values", () => {
@@ -130,6 +155,16 @@ describe("run state", () => {
       }).success,
     ).toBe(false);
     expect(runStateSchema.safeParse({ ...minimalRun, exitCode: 1.5 }).success).toBe(false);
+    expect(
+      runStateSchema.safeParse({ ...minimalRun, checks: [{ id: "x", level: "fatal", title: "x" }] }).success,
+    ).toBe(false);
+    expect(
+      runStateSchema.safeParse({
+        ...minimalRun,
+        problems: [{ code: "x", severity: "warning", title: "x", paths: Array(51).fill("a") }],
+      }).success,
+    ).toBe(false);
+    expect(runStateSchema.safeParse({ ...minimalRun, gate: { state: "weird" } }).success).toBe(false);
   });
 
   it("allows an unknown exit code", () => {
@@ -141,6 +176,8 @@ describe("RPC contracts", () => {
   it("have distinct, valid names", () => {
     const names = [
       resolveRepoRpc,
+      gateStatusRpc,
+      getRunDetailRpc,
       runChecksRpc,
       startReviewRpc,
       stopReviewRpc,
@@ -157,6 +194,9 @@ describe("RPC contracts", () => {
       [resolveRepoRpc, { workspaceId: "ws-example" }],
       [resolveRepoRpc, { path: "/tmp/example-repo" }],
       [runChecksRpc, { workspaceId: "ws-example" }],
+      [runChecksRpc, { workspaceId: "ws-example", refresh: true }],
+      [gateStatusRpc, { workspaceId: "ws-example", refresh: false }],
+      [getRunDetailRpc, { runId: "run-0001" }],
       [startReviewRpc, { workspaceId: "ws-example" }],
       [
         startReviewRpc,
@@ -197,7 +237,29 @@ describe("RPC contracts", () => {
           },
         },
       ],
-      [runChecksRpc, { ok: true, checks: runStateSchema.parse(fullRun).checks }],
+      [
+        runChecksRpc,
+        {
+          ok: true,
+          checks: runStateSchema.parse(fullRun).checks,
+          entireVersion: "9.9.9",
+          checkedAt: "2026-01-02T03:04:05.000Z",
+        },
+      ],
+      [runChecksRpc, { ok: true, checks: [], checkedAt: "2026-01-02T03:04:05.000Z" }],
+      [
+        getRunDetailRpc,
+        {
+          ok: true,
+          detail: {
+            reviewerOutputs: { "claude-code:model-a": "**Verdict:** approve" },
+            judgeText: "approve",
+            changedPaths: ["src/parser.ts"],
+          },
+        },
+      ],
+      [gateStatusRpc, { ok: true, gate: null }],
+      [gateStatusRpc, { ok: true, gate: runStateSchema.parse(fullRun).gate }],
       [startReviewRpc, { ok: true, run: runStateSchema.parse(minimalRun) }],
       [stopReviewRpc, { ok: true, run: runStateSchema.parse({ ...minimalRun, phase: "stopped" }) }],
       [listRunsRpc, { ok: true, runs: [runStateSchema.parse(fullRun), runStateSchema.parse(minimalRun)] }],
@@ -217,6 +279,8 @@ describe("RPC contracts", () => {
     });
     for (const contract of [
       resolveRepoRpc,
+      gateStatusRpc,
+      getRunDetailRpc,
       runChecksRpc,
       startReviewRpc,
       stopReviewRpc,

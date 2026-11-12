@@ -1,19 +1,23 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { describe, expect, it } from "vitest";
 import { RepoResolveError } from "../server/git";
-import { type HandlerDependencies, createHandlers } from "../server/handlers";
+import { type HandlerDependencies, type ReviewEnginePort, createHandlers } from "../server/handlers";
 import {
   type RepoLocation,
+  gateStatusRpc,
+  getRunDetailRpc,
   getRunRpc,
   listRunsRpc,
   resolveRepoRpc,
+  rpcFailure,
   runChecksRpc,
   sendFindingsRpc,
   startReviewRpc,
   stopReviewRpc,
 } from "../shared/rpc";
 
-const context = { paseo: {} } as unknown as PluginHandlerContext;
+const paseo = { marker: "paseo-api" };
+const context = { paseo } as unknown as PluginHandlerContext;
 
 const location: RepoLocation = {
   key: "/tmp/example-repo",
@@ -23,8 +27,28 @@ const location: RepoLocation = {
   isWorktree: true,
 };
 
+function fakeEngine(calls: unknown[][]): ReviewEnginePort {
+  const record =
+    (name: string, value: unknown) =>
+    (...args: unknown[]) => {
+      calls.push([name, ...args]);
+      return value as never;
+    };
+  return {
+    start: record("start", Promise.resolve(rpcFailure("run_active", "busy"))),
+    stop: record("stop", Promise.resolve(rpcFailure("not_supported", "outside"))),
+    listRuns: record("listRuns", Promise.resolve({ ok: true, runs: [] })),
+    getRun: record("getRun", rpcFailure("run_not_found", "gone")),
+    getRunDetail: record("getRunDetail", { ok: true, detail: { reviewerOutputs: {}, changedPaths: [] } }),
+    runChecks: record("runChecks", Promise.resolve({ ok: true, checks: [], checkedAt: "2026-01-02T03:04:05.000Z" })),
+    gateStatus: record("gateStatus", Promise.resolve({ ok: true, gate: null })),
+  };
+}
+
 function handlersWith(overrides: Partial<HandlerDependencies> = {}) {
   const resolved: string[] = [];
+  const calls: unknown[][] = [];
+  const seen: unknown[] = [];
   const handlers = createHandlers({
     workspaceDirectory: async (_paseo, workspaceId) =>
       workspaceId === "ws-example" ? "/tmp/example-repo-feature" : null,
@@ -32,17 +56,20 @@ function handlersWith(overrides: Partial<HandlerDependencies> = {}) {
       resolved.push(cwd);
       return location;
     },
+    engine: fakeEngine(calls),
+    usePaseo: (api) => seen.push(api),
     ...overrides,
   });
-  return { handlers, resolved };
+  return { handlers, resolved, calls, seen };
 }
 
 describe("repo.resolve handler", () => {
   it("resolves a workspace through its directory", async () => {
-    const { handlers, resolved } = handlersWith();
+    const { handlers, resolved, seen } = handlersWith();
     const output = await handlers.resolveRepo({ workspaceId: "ws-example" }, context);
     expect(resolveRepoRpc.output.parse(output)).toEqual({ ok: true, repo: location });
     expect(resolved).toEqual(["/tmp/example-repo-feature"]);
+    expect(seen).toEqual([paseo]);
   });
 
   it("resolves a path typed in the settings screen", async () => {
@@ -51,21 +78,19 @@ describe("repo.resolve handler", () => {
     expect(resolved).toEqual(["/tmp/example-repo-feature/src"]);
   });
 
-  it("reports an unknown workspace", async () => {
+  it("reports an unknown workspace or a failing lookup", async () => {
     const { handlers, resolved } = handlersWith();
-    const output = await handlers.resolveRepo({ workspaceId: "ws-missing" }, context);
-    expect(output).toMatchObject({ ok: false, error: { code: "workspace_not_found" } });
+    expect(await handlers.resolveRepo({ workspaceId: "ws-missing" }, context)).toMatchObject({
+      ok: false,
+      error: { code: "workspace_not_found" },
+    });
     expect(resolved).toEqual([]);
-  });
-
-  it("reports a failing workspace lookup", async () => {
-    const { handlers } = handlersWith({
+    const failing = handlersWith({
       workspaceDirectory: async () => {
         throw new Error("connection closed");
       },
     });
-    const output = await handlers.resolveRepo({ workspaceId: "ws-example" }, context);
-    expect(output).toEqual({
+    expect(await failing.handlers.resolveRepo({ workspaceId: "ws-example" }, context)).toEqual({
       ok: false,
       error: { code: "workspace_not_found", message: "Could not look up the workspace: connection closed" },
     });
@@ -77,28 +102,56 @@ describe("repo.resolve handler", () => {
         throw new RepoResolveError("not_a_git_repo", "/tmp/example-dir is not inside a git checkout.");
       },
     });
-    const output = await handlers.resolveRepo({ path: "/tmp/example-dir" }, context);
-    expect(resolveRepoRpc.output.parse(output)).toEqual({
+    expect(resolveRepoRpc.output.parse(await handlers.resolveRepo({ path: "/tmp/example-dir" }, context))).toEqual({
       ok: false,
       error: { code: "not_a_git_repo", message: "/tmp/example-dir is not inside a git checkout." },
     });
   });
 });
 
-describe("handlers that later tickets implement", () => {
-  it("return typed not-implemented failures", async () => {
-    const { handlers } = handlersWith();
-    const cases = [
-      [runChecksRpc, handlers.runChecks],
-      [startReviewRpc, handlers.startReview],
-      [stopReviewRpc, handlers.stopReview],
-      [listRunsRpc, handlers.listRuns],
-      [getRunRpc, handlers.getRun],
-      [sendFindingsRpc, handlers.sendFindings],
+describe("run handlers", () => {
+  it("forward to the engine and hand it the Paseo API", async () => {
+    const { handlers, calls, seen } = handlersWith();
+    const outputs = [
+      [runChecksRpc, await handlers.runChecks({ workspaceId: "ws-example", refresh: true }, context)],
+      [startReviewRpc, await handlers.startReview({ workspaceId: "ws-example", extraPrompt: "Focus" }, context)],
+      [stopReviewRpc, await handlers.stopReview({ runId: "run-1" }, context)],
+      [listRunsRpc, await handlers.listRuns({ workspaceId: "ws-example" }, context)],
+      [getRunRpc, await handlers.getRun({ runId: "run-1" }, context)],
+      [getRunDetailRpc, await handlers.getRunDetail({ runId: "run-1" }, context)],
+      [gateStatusRpc, await handlers.gateStatus({ workspaceId: "ws-example" }, context)],
     ] as const;
-    for (const [contract, handler] of cases) {
-      const output = contract.output.parse(await handler());
-      expect(output).toMatchObject({ ok: false, error: { code: "not_implemented" } });
-    }
+    for (const [contract, output] of outputs) expect(() => contract.output.parse(output)).not.toThrow();
+    expect(calls).toEqual([
+      ["runChecks", "ws-example", true],
+      ["start", { workspaceId: "ws-example", extraPrompt: "Focus" }],
+      ["stop", "run-1"],
+      ["listRuns", "ws-example"],
+      ["getRun", "run-1"],
+      ["getRunDetail", "run-1"],
+      ["gateStatus", "ws-example", false],
+    ]);
+    expect(seen).toHaveLength(7);
+  });
+
+  it("turn unexpected engine errors into internal failures", async () => {
+    const calls: unknown[][] = [];
+    const engine = fakeEngine(calls);
+    engine.listRuns = async () => {
+      throw new Error("ps exploded");
+    };
+    const { handlers } = handlersWith({ engine });
+    expect(await handlers.listRuns({ workspaceId: "ws-example" }, context)).toEqual({
+      ok: false,
+      error: { code: "internal", message: "ps exploded" },
+    });
+  });
+
+  it("keep sending findings for the panel ticket", () => {
+    const { handlers } = handlersWith();
+    expect(sendFindingsRpc.output.parse(handlers.sendFindings())).toMatchObject({
+      ok: false,
+      error: { code: "not_implemented" },
+    });
   });
 });

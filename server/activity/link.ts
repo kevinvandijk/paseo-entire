@@ -46,41 +46,67 @@ export function compareModels(reviewer: string | undefined, candidate: string | 
   return a === b || a.includes(b) || b.includes(a) ? 1 : -1;
 }
 
+/** Start times closer than this cannot tell two candidates (or two reviewers) apart. */
+export const AMBIGUITY_MARGIN_MS = 500;
+
+interface Pair {
+  reviewer: string;
+  candidate: string;
+  model: number;
+  distance: number;
+}
+
+function rank(a: Pair, b: Pair): number {
+  return b.model - a.model || a.distance - b.distance;
+}
+
+/** Whether `best` wins over `next` by model or by a clear start-time difference. */
+function clearlyBetter(best: Pair, next: Pair | undefined): boolean {
+  return !next || best.model > next.model || next.distance - best.distance >= AMBIGUITY_MARGIN_MS;
+}
+
 /**
  * Pairs reviewers with candidates of the same agent that started within `window` of them. A
- * different model rules a pair out; a matching model wins over a closer start time. Each reviewer
- * and candidate is used at most once. Returns reviewer key → candidate id.
+ * different model rules a pair out, and `compatible` can rule out more. A pair is made only when
+ * the candidate is clearly the reviewer's best and the reviewer clearly the candidate's best (by
+ * model, else by start time); ambiguous ones stay unpaired until later evidence separates them.
+ * Returns reviewer key → candidate id.
  */
-export function assignByStartTime(
-  reviewers: readonly MatchReviewer[],
-  candidates: readonly MatchCandidate[],
+export function assignByStartTime<R extends MatchReviewer, C extends MatchCandidate>(
+  reviewers: readonly R[],
+  candidates: readonly C[],
   window: MatchWindow,
+  compatible: (reviewer: R, candidate: C) => boolean = () => true,
 ): Map<string, string> {
-  const pairs: { reviewer: string; candidate: string; model: number; distance: number }[] = [];
+  const pairs: Pair[] = [];
   for (const reviewer of reviewers) {
     for (const candidate of candidates) {
       if (candidate.startedAtMs === undefined) continue;
       if (!agentsCompatible(reviewer.agent, candidate.agent)) continue;
       const delta = candidate.startedAtMs - reviewer.startedAtMs;
-      if (delta < -window.beforeMs || delta > window.afterMs) continue;
+      if (!(delta >= -window.beforeMs && delta <= window.afterMs)) continue;
       const model = compareModels(reviewer.model, candidate.model);
-      if (model < 0) continue;
+      if (model < 0 || !compatible(reviewer, candidate)) continue;
       pairs.push({ reviewer: reviewer.key, candidate: candidate.id, model, distance: Math.abs(delta) });
     }
   }
-  pairs.sort(
-    (a, b) =>
-      b.model - a.model ||
-      a.distance - b.distance ||
-      a.reviewer.localeCompare(b.reviewer) ||
-      a.candidate.localeCompare(b.candidate),
-  );
+
   const assigned = new Map<string, string>();
   const used = new Set<string>();
-  for (const pair of pairs) {
-    if (assigned.has(pair.reviewer) || used.has(pair.candidate)) continue;
-    assigned.set(pair.reviewer, pair.candidate);
-    used.add(pair.candidate);
+  const open = (pair: Pair) => !assigned.has(pair.reviewer) && !used.has(pair.candidate);
+  for (let progress = true; progress; ) {
+    progress = false;
+    for (const reviewer of reviewers) {
+      if (assigned.has(reviewer.key)) continue;
+      const mine = pairs.filter((pair) => pair.reviewer === reviewer.key && open(pair)).sort(rank);
+      const best = mine[0];
+      if (!best || !clearlyBetter(best, mine[1])) continue;
+      const rivals = pairs.filter((pair) => pair.candidate === best.candidate && open(pair)).sort(rank);
+      if (rivals[0]?.reviewer !== reviewer.key || !clearlyBetter(rivals[0], rivals[1])) continue;
+      assigned.set(reviewer.key, best.candidate);
+      used.add(best.candidate);
+      progress = true;
+    }
   }
   return assigned;
 }

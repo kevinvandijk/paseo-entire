@@ -227,6 +227,8 @@ export function writeEntireState(
     worktreePath: string;
     transcriptPath?: string;
     ownerPid?: number;
+    /** When the owner process started; defaults to the session start. */
+    ownerStartOffsetMs?: number;
     offsetMs: number;
     kind?: string;
     phase?: string;
@@ -249,7 +251,12 @@ export function writeEntireState(
     transcript_path: options.transcriptPath,
     review_prompt: "PROMPT TEXT THAT MUST NOT SHOW",
     owner: options.ownerPid
-      ? { pid: options.ownerPid, start: String((RUN_START + options.offsetMs) / 1000), host: "example-host", name: "agent" }
+      ? {
+          pid: options.ownerPid,
+          start: String((RUN_START + (options.ownerStartOffsetMs ?? options.offsetMs)) / 1000),
+          host: "example-host",
+          name: "agent",
+        }
       : undefined,
   };
   if (options.kind !== "") state.kind = options.kind ?? "agent_review";

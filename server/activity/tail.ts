@@ -1,6 +1,8 @@
 import type { ActivityFs } from "./fs";
 
 const CHUNK_BYTES = 256 * 1024;
+/** Bytes before the saved offset that must still be there for reading to continue from it. */
+const BOUNDARY_BYTES = 64;
 /** Lines longer than this (a huge tool result, say) are skipped rather than buffered. */
 export const DEFAULT_MAX_LINE_BYTES = 8 * 1024 * 1024;
 /** How much one `read()` takes in, so a large file is caught up over several polls. */
@@ -19,7 +21,7 @@ export interface JsonlTailOptions {
 export interface JsonlTailHandler {
   /** One parsed JSON value per complete line. Lines that are not JSON are skipped. */
   record(value: unknown): void;
-  /** The file shrank or was replaced; the next records start from its beginning. */
+  /** The file shrank, was rewritten or replaced; the next records start from its beginning. */
   reset(): void;
 }
 
@@ -39,6 +41,8 @@ export interface JsonlTailResult {
 export class JsonlTail {
   private offset = 0;
   private ino: number | undefined;
+  /** The last bytes read, ending at `offset`. */
+  private boundary: Buffer = Buffer.alloc(0);
   private started = false;
   private pending: Buffer[] = [];
   private pendingBytes = 0;
@@ -66,9 +70,10 @@ export class JsonlTail {
       this.started = true;
       this.ino = info.ino;
       await this.seekInitial(info.size);
-    } else if (info.size < this.offset || (info.ino !== 0 && info.ino !== this.ino)) {
+    } else if (await this.replaced(info)) {
       this.ino = info.ino;
       this.offset = 0;
+      this.boundary = Buffer.alloc(0);
       this.clearPending();
       this.discarding = false;
       handler.reset();
@@ -81,6 +86,7 @@ export class JsonlTail {
       if (chunk.length === 0) break;
       this.offset += chunk.length;
       bytesRead += chunk.length;
+      this.remember(chunk);
       this.consume(chunk, handler);
     }
     return { exists: true, bytesRead, behind: this.offset < info.size };
@@ -90,9 +96,34 @@ export class JsonlTail {
     const start = Math.max(0, Math.min(size, Math.floor(this.options.initialOffset?.(size) ?? 0)));
     this.offset = start;
     if (start === 0) return;
+    const before = Math.min(start, BOUNDARY_BYTES);
+    this.boundary = await this.fs.read(this.filePath, start - before, before).catch(() => Buffer.alloc(0));
     // Starting mid-file: skip the cut line unless the offset falls just after a newline.
-    const previous = await this.fs.read(this.filePath, start - 1, 1).catch(() => Buffer.alloc(0));
-    this.discarding = previous[0] !== 0x0a;
+    this.discarding = this.boundary[this.boundary.length - 1] !== 0x0a;
+  }
+
+  /**
+   * Whether the file is no longer the one read so far: another file at the path, shorter than the
+   * saved offset, or different bytes just before it (rewritten in place, even if longer now).
+   */
+  private async replaced(info: { size: number; ino: number }): Promise<boolean> {
+    // Not birthtime: where a file system lacks it, Node reports ctime, which every append changes.
+    if (info.ino !== 0 && this.ino !== undefined && this.ino !== 0 && info.ino !== this.ino) return true;
+    if (info.size < this.offset) return true;
+    if (this.boundary.length === 0) return false;
+    const current = await this.fs
+      .read(this.filePath, this.offset - this.boundary.length, this.boundary.length)
+      .catch(() => Buffer.alloc(0));
+    return !current.equals(this.boundary);
+  }
+
+  private remember(chunk: Buffer): void {
+    if (chunk.length >= BOUNDARY_BYTES) {
+      this.boundary = Buffer.from(chunk.subarray(chunk.length - BOUNDARY_BYTES));
+      return;
+    }
+    const joined = Buffer.concat([this.boundary, chunk]);
+    this.boundary = Buffer.from(joined.subarray(Math.max(0, joined.length - BOUNDARY_BYTES)));
   }
 
   private consume(chunk: Buffer, handler: JsonlTailHandler): void {

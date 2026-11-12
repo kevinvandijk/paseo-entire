@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { nodeActivityFs } from "../../server/activity/fs";
@@ -117,6 +117,42 @@ describe("JsonlTail", () => {
     await tail.read(sink.handler);
     expect(sink.resets).toBe(1);
     expect(sink.records).toEqual([{ n: 9 }]);
+  });
+
+  it("starts over when the file is rewritten in place and is longer than before", async () => {
+    writeFileSync(file, jsonl([{ n: 1 }]));
+    const tail = new JsonlTail(file, nodeActivityFs);
+    const sink = collector();
+    await tail.read(sink.handler);
+    // Same inode, truncated and rewritten between two reads.
+    writeFileSync(file, jsonl([{ n: 222 }, { n: 333 }]));
+    await tail.read(sink.handler);
+    expect(sink.resets).toBe(1);
+    expect(sink.records).toEqual([{ n: 222 }, { n: 333 }]);
+  });
+
+  it("starts over when another file takes the path (rotation)", async () => {
+    writeFileSync(file, jsonl([{ n: 1 }, { n: 2 }]));
+    const tail = new JsonlTail(file, nodeActivityFs);
+    const sink = collector();
+    await tail.read(sink.handler);
+    renameSync(file, `${file}.1`);
+    writeFileSync(file, jsonl([{ n: 1 }, { n: 2 }, { n: 3 }]));
+    await tail.read(sink.handler);
+    expect(sink.resets).toBe(1);
+    expect(sink.records).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+  });
+
+  it("keeps reading when the bytes before its offset are unchanged", async () => {
+    writeFileSync(file, jsonl([{ n: 1 }]));
+    const tail = new JsonlTail(file, nodeActivityFs);
+    const sink = collector();
+    await tail.read(sink.handler);
+    appendText(file, jsonl([{ n: 2 }]));
+    await tail.read(sink.handler);
+    await tail.read(sink.handler);
+    expect(sink.resets).toBe(0);
+    expect(sink.records).toEqual([{ n: 1 }, { n: 2 }]);
   });
 
   it("skips the line cut by an initial offset", async () => {

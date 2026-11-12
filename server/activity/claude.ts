@@ -60,7 +60,7 @@ export interface ClaudeTranscriptHead {
   model?: string;
 }
 
-const HEAD_BYTES = 512 * 1024;
+export const CLAUDE_HEAD_BYTES = 512 * 1024;
 /** The first model response usually comes after a few dozen bookkeeping records. */
 const HEAD_RECORDS = 80;
 
@@ -72,7 +72,7 @@ export async function readClaudeTranscriptHead(
   fs: ActivityFs,
   filePath: string,
 ): Promise<{ head?: ClaudeTranscriptHead; final: boolean }> {
-  const read = await readJsonlHead(fs, filePath, HEAD_BYTES);
+  const read = await readJsonlHead(fs, filePath, CLAUDE_HEAD_BYTES);
   if (!read) return { final: false };
   const head: ClaudeTranscriptHead = {};
   const records = read.records.slice(0, HEAD_RECORDS);

@@ -3,6 +3,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createActivityTracker } from "../../server/activity";
 import type { ActivityTrackerOptions, ReviewerProcessInfo } from "../../server/activity";
+import { nodeActivityFs } from "../../server/activity/fs";
 import { reviewerActivitySchema } from "../../shared/run-state";
 import {
   COMMIT,
@@ -114,7 +115,9 @@ describe("createActivityTracker: Entire session links", () => {
       worktreePath: sandbox.checkout,
       transcriptPath: transcript,
       ownerPid: 5003,
-      // Too late to match by start time: only the pid links it.
+      // The native child started just after the launcher; the session registered much later,
+      // too late to match by start time: only the pid links it.
+      ownerStartOffsetMs: 600,
       offsetMs: 30_000,
       phase: "ended",
       endedOffsetMs: 39_000,
@@ -141,6 +144,47 @@ describe("createActivityTracker: Entire session links", () => {
     writeEntireState(sandbox.commonDir, { sessionId: "owned", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 5001, offsetMs: 3_000 });
     const result = (await tracker([claudeReviewer]).poll()).get(claudeReviewer.key);
     expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "owned" });
+  });
+
+  it("does not link by start time to a session another known process owns", async () => {
+    writeEntireState(sandbox.commonDir, { sessionId: "not-mine", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 9999, offsetMs: 300 });
+    const activity = tracker([claudeReviewer]);
+    expect((await activity.poll()).get(claudeReviewer.key)).toEqual({ linkedBy: "none" });
+
+    writeEntireState(sandbox.commonDir, { sessionId: "mine", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 5001, offsetMs: 400 });
+    expect((await activity.poll()).get(claudeReviewer.key)).toMatchObject({ linkedBy: "entire-session", sessionId: "mine" });
+  });
+
+  it("replaces a start-time link when the session owned by the reviewer's process appears", async () => {
+    // No owner recorded: only agent and start time tie it to the reviewer.
+    writeEntireState(sandbox.commonDir, { sessionId: "by-time", agentType: "Claude Code", worktreePath: sandbox.checkout, offsetMs: 300 });
+    const activity = tracker([claudeReviewer]);
+    expect((await activity.poll()).get(claudeReviewer.key)).toMatchObject({ sessionId: "by-time" });
+
+    writeEntireState(sandbox.commonDir, { sessionId: "by-owner", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 5001, offsetMs: 2_000, ownerStartOffsetMs: 100 });
+    expect((await activity.poll()).get(claudeReviewer.key)).toMatchObject({ linkedBy: "entire-session", sessionId: "by-owner" });
+  });
+
+  it("hands a session to the reviewer whose process owns it", async () => {
+    const reviewers: ReviewerProcessInfo[] = [{ key: "first", agent: "claude-code", startedAt: at(100) }];
+    writeEntireState(sandbox.commonDir, { sessionId: "shared", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 6001, offsetMs: 300 });
+    const activity = tracker(() => reviewers);
+    expect((await activity.poll()).get("first")).toMatchObject({ sessionId: "shared" });
+
+    reviewers.push({ key: "second", agent: "claude-code", pid: 6001, startedAt: at(250) });
+    const results = await activity.poll();
+    expect(results.get("second")).toMatchObject({ linkedBy: "entire-session", sessionId: "shared" });
+    expect(results.get("first")).toEqual({ linkedBy: "none" });
+  });
+
+  it("does not link a reused pid to an older session", async () => {
+    // Same pid, but an earlier process: before the run, or long before this reviewer started.
+    const old = writeEntireState(sandbox.commonDir, { sessionId: "before-run", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 5001, offsetMs: -3_600_000, phase: "ended", endedOffsetMs: -3_500_000 });
+    setMtime(old, RUN_START + 1_000);
+    const late: ReviewerProcessInfo = { ...claudeReviewer, startedAt: at(60_000) };
+    writeEntireState(sandbox.commonDir, { sessionId: "earlier-in-run", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 5001, offsetMs: 400, phase: "ended", endedOffsetMs: 9_000 });
+    clock = RUN_START + 61_000;
+    expect((await tracker([late]).poll()).get(late.key)).toEqual({ linkedBy: "none" });
   });
 
   it("ignores Entire sessions of other worktrees, even with a matching pid", async () => {
@@ -199,10 +243,10 @@ describe("createActivityTracker: session file heuristics", () => {
   it("upgrades a heuristic link once Entire records the session, keeping what was read", async () => {
     const match = writeRollout("codex-thread-2", 1_100);
     appendJsonl(match, [codexItem(1_500, { type: "function_call", name: "shell", arguments: '{"command":["bash","-lc","git status"]}' })]);
-    const activity = tracker([{ ...codexReviewer, descendantPids: undefined }]);
+    const activity = tracker([codexReviewer]);
     expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic" });
 
-    writeEntireState(sandbox.commonDir, { sessionId: "codex-thread-2", agentType: "Codex", worktreePath: sandbox.checkout, transcriptPath: match, ownerPid: 5003, offsetMs: 2_300 });
+    writeEntireState(sandbox.commonDir, { sessionId: "codex-thread-2", agentType: "Codex", worktreePath: sandbox.checkout, transcriptPath: match, ownerPid: 5003, ownerStartOffsetMs: 600, offsetMs: 2_300 });
     appendJsonl(match, [codexItem(3_000, { type: "reasoning", summary: [] })]);
     const result = (await activity.poll()).get(codexReviewer.key);
     expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-thread-2" });
@@ -218,6 +262,42 @@ describe("createActivityTracker: session file heuristics", () => {
     writeEntireState(sandbox.commonDir, { sessionId: "codex-thread-3", agentType: "Codex", worktreePath: sandbox.checkout, offsetMs: 30_000, phase: "ended", endedOffsetMs: 31_000 });
     const result = (await activity.poll()).get(codexReviewer.key);
     expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-thread-3", transcriptPath: match, ended: true });
+  });
+
+  it("leaves two indistinguishable Codex sessions unlinked until Entire tells them apart", async () => {
+    const second: ReviewerProcessInfo = { key: "codex:second", agent: "codex", pid: 6002, startedAt: at(100), model: "codex-model-a" };
+    const fileA = writeRollout("codex-same-a", 1_100);
+    const fileB = writeRollout("codex-same-b", 1_200);
+    const activity = tracker([codexReviewer, second]);
+    let results = await activity.poll();
+    expect(results.get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    expect(results.get(second.key)).toEqual({ linkedBy: "none" });
+
+    writeEntireState(sandbox.commonDir, { sessionId: "codex-same-b", agentType: "Codex", worktreePath: sandbox.checkout, transcriptPath: fileB, ownerPid: 5003, ownerStartOffsetMs: 500, offsetMs: 2_300 });
+    writeEntireState(sandbox.commonDir, { sessionId: "codex-same-a", agentType: "Codex", worktreePath: sandbox.checkout, transcriptPath: fileA, ownerPid: 6002, ownerStartOffsetMs: 150, offsetMs: 2_400 });
+    results = await activity.poll();
+    expect(results.get(codexReviewer.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: fileB });
+    expect(results.get(second.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: fileA });
+  });
+
+  it("reads Codex session files no more than its budget allows, and unchanged ones only once", async () => {
+    // Files whose head never gets final (no model yet), all candidates by name and age.
+    for (let n = 0; n < 60; n += 1) {
+      const filePath = rolloutPath(sandbox.codexHome, RUN_START + 1_100, `codex-partial-${n}`);
+      writeJsonl(filePath, codexStart({ threadId: `codex-partial-${n}`, cwd: sandbox.checkout, offsetMs: 1_100 }).slice(0, 2));
+    }
+    let headReads = 0;
+    const counting = { ...nodeActivityFs, read: (file: string, position: number, length: number) => {
+      if (position === 0 && file.includes("codex-partial")) headReads += 1;
+      return nodeActivityFs.read(file, position, length);
+    } };
+    const activity = tracker([codexReviewer], { fs: counting });
+    await activity.poll();
+    expect(headReads).toBe(32);
+    await activity.poll();
+    expect(headReads).toBe(60);
+    await activity.poll();
+    expect(headReads).toBe(60);
   });
 
   it("tells two Codex reviewers apart by model", async () => {
@@ -322,5 +402,41 @@ describe("createActivityTracker: robustness", () => {
       throw new Error("engine failure");
     });
     await expect(activity.poll()).resolves.toEqual(new Map());
+  });
+});
+
+describe("createActivityTracker: Codex file names in other time zones", () => {
+  const savedTz = process.env.TZ;
+  afterEach(() => {
+    if (savedTz === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTz;
+  });
+
+  function writeNamedRollout(relative: string, threadId: string, startIso: string): string {
+    const filePath = path.join(sandbox.codexHome, "sessions", relative.replace("ID", threadId));
+    const start = Date.parse(startIso);
+    writeJsonl(filePath, codexStart({ threadId, cwd: sandbox.checkout, offsetMs: start - RUN_START }));
+    setMtime(filePath, start + 1_000);
+    return filePath;
+  }
+
+  it("links a rollout started in the repeated daylight saving hour", async () => {
+    process.env.TZ = "Europe/Amsterdam";
+    // 02:30 local happens twice on 2026-10-25; this is the second one (CET, 01:30 UTC).
+    const filePath = writeNamedRollout("2026/10/25/rollout-2026-10-25T02-30-00-ID.jsonl", "codex-dst", "2026-10-25T01:30:00.300Z");
+    const reviewer: ReviewerProcessInfo = { ...codexReviewer, startedAt: "2026-10-25T01:29:59.800Z" };
+    const activity = tracker([reviewer], { runStartedAt: "2026-10-25T01:29:59.500Z" });
+    clock = Date.parse("2026-10-25T01:30:05Z");
+    expect((await activity.poll()).get(reviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: filePath });
+  });
+
+  it("links a rollout whose name and folder use another time zone than the daemon's", async () => {
+    process.env.TZ = "UTC";
+    // Written by a Codex process on Tokyo time: already the next day there.
+    const filePath = writeNamedRollout("2026/03/05/rollout-2026-03-05T05-00-01-ID.jsonl", "codex-tokyo", "2026-03-04T20:00:01.000Z");
+    const reviewer: ReviewerProcessInfo = { ...codexReviewer, startedAt: "2026-03-04T20:00:00.200Z" };
+    const activity = tracker([reviewer], { runStartedAt: "2026-03-04T20:00:00.000Z" });
+    clock = Date.parse("2026-03-04T20:00:10Z");
+    expect((await activity.poll()).get(reviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: filePath });
   });
 });

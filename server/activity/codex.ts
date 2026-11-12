@@ -23,8 +23,12 @@ import type { TranscriptParser, TranscriptSnapshot } from "./types";
 const ROLLOUT_NAME = /^rollout-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(.+)\.jsonl$/;
 
 export interface RolloutName {
-  /** The local start time in the file name, to the second. */
-  startedAtMs: number;
+  /**
+   * The local start time in the file name, read as if it were UTC. The writer's time zone (and,
+   * in a repeated daylight saving hour, its offset) is unknown, so this is only good for a wide
+   * prefilter; the session metadata has the exact start.
+   */
+  wallClockMs: number;
   threadId: string;
 }
 
@@ -32,22 +36,25 @@ export function parseRolloutName(name: string): RolloutName | undefined {
   const match = ROLLOUT_NAME.exec(name);
   if (!match) return undefined;
   const [, year, month, day, hours, minutes, seconds, threadId] = match;
-  const startedAtMs = new Date(
+  const wallClockMs = Date.UTC(
     Number(year),
     Number(month) - 1,
     Number(day),
     Number(hours),
     Number(minutes),
     Number(seconds),
-  ).getTime();
-  return Number.isFinite(startedAtMs) && threadId ? { startedAtMs, threadId } : undefined;
+  );
+  return Number.isFinite(wallClockMs) && threadId ? { wallClockMs, threadId } : undefined;
 }
+
+/** Local time anywhere is within this of UTC (UTC-12 to UTC+14), with room for daylight saving. */
+export const WALL_CLOCK_SLACK_MS = 15 * 60 * 60 * 1000;
 
 function pad(value: number): string {
   return String(value).padStart(2, "0");
 }
 
-/** The directory Codex writes a rollout started at `timeMs` (local date) to. */
+/** The directory a Codex process in this process's time zone writes a rollout started at `timeMs` to. */
 export function codexDayDirectory(codexHome: string, timeMs: number): string {
   const date = new Date(timeMs);
   return path.join(
@@ -59,12 +66,27 @@ export function codexDayDirectory(codexHome: string, timeMs: number): string {
   );
 }
 
-/** The day directories that can hold rollouts started within a minute of any of `timesMs`. */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The day directories that can hold rollouts started at any of `timesMs`, whatever time zone the
+ * Codex process ran in: its local date is the UTC date, the day before or the day after.
+ */
 export function codexDayDirectories(codexHome: string, timesMs: readonly number[]): string[] {
   const directories = new Set<string>();
   for (const time of timesMs) {
-    directories.add(codexDayDirectory(codexHome, time - 60_000));
-    directories.add(codexDayDirectory(codexHome, time + 60_000));
+    for (const shift of [-DAY_MS, 0, DAY_MS]) {
+      const date = new Date(time + shift);
+      directories.add(
+        path.join(
+          codexHome,
+          "sessions",
+          String(date.getUTCFullYear()),
+          pad(date.getUTCMonth() + 1),
+          pad(date.getUTCDate()),
+        ),
+      );
+    }
   }
   return [...directories];
 }
@@ -79,14 +101,14 @@ export interface CodexRolloutHead {
   model?: string;
 }
 
-const HEAD_BYTES = 1024 * 1024;
+export const CODEX_HEAD_BYTES = 1024 * 1024;
 
 /** The rollout's `session_meta` (and first `turn_context` model when it is within the head). */
 export async function readCodexRolloutHead(
   fs: ActivityFs,
   filePath: string,
 ): Promise<{ head?: CodexRolloutHead; final: boolean }> {
-  const read = await readJsonlHead(fs, filePath, HEAD_BYTES);
+  const read = await readJsonlHead(fs, filePath, CODEX_HEAD_BYTES);
   if (!read) return { final: false };
   let head: CodexRolloutHead | undefined;
   for (const value of read.records) {

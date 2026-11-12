@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ClaudeTranscriptParser, encodeClaudeProjectName } from "../../server/activity/claude";
-import { CodexRolloutParser, codexDayDirectory, parseRolloutName } from "../../server/activity/codex";
+import {
+  CodexRolloutParser,
+  codexDayDirectories,
+  codexDayDirectory,
+  parseRolloutName,
+} from "../../server/activity/codex";
 import {
   SUMMARY_MAX_LENGTH,
   oneLine,
@@ -8,6 +13,7 @@ import {
   summarizeClaudeTool,
   summarizeCodexCall,
   summarizeCodexCommand,
+  summarizeShell,
 } from "../../server/activity/summary";
 import {
   RUN_START,
@@ -52,10 +58,12 @@ describe("summaries", () => {
     ).toBe("Write a.ts");
     expect(
       summarizeClaudeTool("Bash", { command: "cat > notes.txt <<'EOF'\nSECRET CONTENT\nEOF" }, CHECKOUT),
-    ).toBe("Bash: cat > notes.txt <<'EOF'");
-    expect(summarizeClaudeTool("Grep", { pattern: "TODO", path: "/tmp/example-repo/src" }, CHECKOUT)).toBe(
-      'Grep "TODO" in src',
+    ).toBe("Bash: cat");
+    expect(summarizeClaudeTool("Grep", { pattern: "SECRET PATTERN", path: "/tmp/example-repo/src" }, CHECKOUT)).toBe(
+      "Grep in src",
     );
+    expect(summarizeClaudeTool("WebSearch", { query: "SECRET QUERY" }, CHECKOUT)).toBe("WebSearch");
+    expect(summarizeClaudeTool("Agent", { description: "SECRET TASK", prompt: "SECRET" }, CHECKOUT)).toBe("Agent");
     expect(summarizeClaudeTool("WebFetch", { url: "https://example.com/a?b=c", prompt: "SECRET" }, CHECKOUT)).toBe(
       "WebFetch example.com",
     );
@@ -68,10 +76,49 @@ describe("summaries", () => {
     expect(summarizeCodexCommand(read, CHECKOUT)).toBe("Read src/index.ts");
     const several = { parsed_cmd: [{ type: "read", path: "a.ts" }, { type: "read", path: "b.ts" }] };
     expect(summarizeCodexCommand(several, CHECKOUT)).toBe("Read a.ts (+1)");
-    const search = { parsed_cmd: [{ type: "search", query: "TODO", path: "src" }] };
-    expect(summarizeCodexCommand(search, CHECKOUT)).toBe('Search "TODO" in src');
+    const search = { parsed_cmd: [{ type: "search", query: "SECRET QUERY", path: "src" }] };
+    expect(summarizeCodexCommand(search, CHECKOUT)).toBe("Search in src");
     const unknown = { command: ["/bin/zsh", "-lc", "npm test\necho SECRET"], parsed_cmd: [{ type: "unknown", cmd: "npm test" }] };
     expect(summarizeCodexCommand(unknown, CHECKOUT)).toBe("Shell: npm test");
+  });
+
+  it("never shows shell arguments, which can hold file contents or prompt text", () => {
+    const leaks = [
+      ["printf PRIVATE_FILE_CONTENT > src/config.txt", "Shell: printf"],
+      ["claude -p PRIVATE_PROMPT_TEXT", "Shell: claude"],
+      ["echo 'PRIVATE_FILE_CONTENT' | tee out.txt", "Shell: echo"],
+      ["FOO=PRIVATE_VALUE env -u HOME BAR=PRIVATE sudo -u someone npm test", "Shell: npm test"],
+      ["timeout 30 python3 -c 'print(\"PRIVATE_CODE\")'", "Shell: python3"],
+      ["cd /tmp/example-repo && git -C sub --no-pager diff PRIVATE_REF -- src", "Shell: git diff"],
+      ["git commit -m 'PRIVATE_MESSAGE; more'", "Shell: git commit"],
+      ["git PRIVATE_SUBCOMMAND", "Shell: git"],
+      ["npm run typecheck -- --PRIVATE", "Shell: npm run typecheck"],
+      ["npm run 'PRIVATE SCRIPT'", "Shell: npm run"],
+      ["pnpm test PRIVATE_FILTER", "Shell: pnpm test"],
+      ["make build PRIVATE=1", "Shell: make build"],
+      ["cargo test PRIVATE_NAME", "Shell: cargo test"],
+      ["go test ./PRIVATE/...", "Shell: go test"],
+      ["/usr/local/bin/pytest -k PRIVATE", "Shell: pytest"],
+      ["'PRIVATE PROGRAM' --flag", "Running a shell command"],
+      ["$(PRIVATE_COMMAND)", "Running a shell command"],
+      ["export A=\"PRIVATE\nPRIVATE_SECOND_LINE\"", "Running a shell command"],
+      ["source /dev/stdin <<EOF\nPRIVATE_LINE\nEOF", "Running a shell command"],
+      ["cd /tmp/example-repo", "Running a shell command"],
+      ["", "Running a shell command"],
+    ] as const;
+    for (const [command, expected] of leaks) {
+      const summary = summarizeShell(command);
+      expect(summary, command).toBe(expected);
+      expect(summary).not.toMatch(/PRIVATE/);
+    }
+    expect(summarizeShell(["/bin/zsh", "-lc", "claude -p PRIVATE_PROMPT_TEXT"])).toBe("Shell: claude");
+    expect(summarizeShell(["rg", "PRIVATE_PATTERN", "src"])).toBe("Shell: rg");
+    expect(summarizeClaudeTool("Bash", { command: "printf PRIVATE_FILE_CONTENT > src/config.txt" }, CHECKOUT)).toBe(
+      "Bash: printf",
+    );
+    expect(summarizeCodexCommand({ command: ["/bin/zsh", "-lc", "claude -p PRIVATE_PROMPT_TEXT"], parsed_cmd: [{ type: "unknown", cmd: "claude -p PRIVATE_PROMPT_TEXT" }] }, CHECKOUT)).toBe(
+      "Shell: claude",
+    );
   });
 
   it("names Codex tool calls", () => {
@@ -82,7 +129,9 @@ describe("summaries", () => {
     expect(summarizeCodexCall({ type: "custom_tool_call", name: "exec", input: "SECRET CODE" })).toBe("Running commands");
     expect(summarizeCodexCall({ type: "custom_tool_call", name: "apply_patch", input: "SECRET PATCH" })).toBe("Editing files");
     expect(summarizeCodexCall({ type: "function_call", name: "lookup", arguments: "{}" })).toBe("Tool: lookup");
-    expect(summarizeCodexCall({ type: "function_call", name: "shell", arguments: "not json" })).toBe("Shell");
+    expect(summarizeCodexCall({ type: "function_call", name: "shell", arguments: "not json" })).toBe(
+      "Running a shell command",
+    );
   });
 });
 
@@ -227,11 +276,19 @@ describe("CodexRolloutParser", () => {
     expect(parser.snapshot()).toMatchObject({ summary: "Stopped", ended: true });
   });
 
-  it("reads rollout file names and day directories in local time", () => {
-    const local = new Date(2026, 2, 4, 9, 5, 7);
+  it("reads rollout file names as wall-clock time and covers every time zone's date", () => {
     const parsed = parseRolloutName("rollout-2026-03-04T09-05-07-0000aaaa-1111-2222-3333-444455556666.jsonl");
-    expect(parsed).toEqual({ startedAtMs: local.getTime(), threadId: "0000aaaa-1111-2222-3333-444455556666" });
+    expect(parsed).toEqual({
+      wallClockMs: Date.UTC(2026, 2, 4, 9, 5, 7),
+      threadId: "0000aaaa-1111-2222-3333-444455556666",
+    });
     expect(parseRolloutName("notes.jsonl")).toBeUndefined();
+    const local = new Date(2026, 2, 4, 9, 5, 7);
     expect(codexDayDirectory("/tmp/example-home/.codex", local.getTime())).toBe("/tmp/example-home/.codex/sessions/2026/03/04");
+    expect(codexDayDirectories("/tmp/example-home/.codex", [Date.UTC(2026, 2, 4, 12)])).toEqual([
+      "/tmp/example-home/.codex/sessions/2026/03/03",
+      "/tmp/example-home/.codex/sessions/2026/03/04",
+      "/tmp/example-home/.codex/sessions/2026/03/05",
+    ]);
   });
 });

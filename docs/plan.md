@@ -1,6 +1,6 @@
 # paseo-entire: plan
 
-Status: decisions settled, nothing built yet. Next step: a trial run with the Entire CLI.
+Status: decisions settled, first trial run done (findings below), nothing built yet.
 
 ## What it is
 
@@ -47,32 +47,71 @@ Approaches weighed:
 
 - Default: `entire review --profile <profile>`.
 - Repos that wrap their own gate around Entire set a custom command in the plugin's settings on
-  the user's machine, for example a gate script with its own steps (preflight, run, finalize,
-  check) and working files (state, per-round output, a receipt). The plugin runs it and still
-  monitors the Entire reviewers underneath. No repo changes needed.
+  the user's machine, for example a gate script with its own steps (preflight, freeze, test, run,
+  finalize, check) and working files (state, per-round output, a receipt). The plugin runs it and
+  still monitors the Entire reviewers underneath. No repo changes needed.
+- Steps that need an agent's judgement (choosing the intent, paths and checks for a review scope)
+  stay with the agent. The plugin runs and watches review rounds and shows the gate's state; for a
+  gate it can take an optional status command (JSON output) and an optional "round running" marker
+  file, both configured per repo.
 - A command only runs when the user configured it explicitly (plugins are trusted code; keep it
   safe for others).
+- Reviews started outside the plugin (for example by an agent running a gate itself) should still
+  show up: detect them through the process list and Entire's session state for the workspace.
 
 ### Monitoring processes that run outside Paseo
 
 The plugin's daemon side is a normal process, so it can observe what those processes leave behind.
-From most to least reliable:
+Updated with the trial run (Entire CLI 0.13.2, Claude Code, codex-cli 0.162.1):
 
-1. **The review command (reliable):** output, start, end, exit code, and any working files the
-   user points the plugin at.
-2. **Reviewer processes (reliable):** `entire review` starts the `claude` and `codex` CLIs as child
-   processes; the process list shows which runs, for how long, and when it stops or crashes. A stop
-   button can end the run.
-3. **What reviewers are doing (works, may break on updates):** Claude Code writes
-   `~/.claude/projects/…/<session>.jsonl`, Codex writes `~/.codex/sessions/…/rollout-*.jsonl`,
-   both live. Following them shows files read, tool calls and interim text. Internal formats, not
-   public interfaces: feature-detect and drop this layer quietly if a format changes. Match
-   sessions to the run by directory, start time and `entire session list --json`.
-4. **Entire's own progress (unknown until tried):** what `entire review` prints while running is
-   not documented.
+1. **The review command (reliable):** start, end, exit code and output. `entire review` exits 0
+   even when a reviewer failed, so its exit code is not a result. A gate's own files are the
+   authoritative result when there is a gate (state file, status command, a marker file that exists
+   only while a round runs).
+2. **Reviewer processes (reliable for liveness):** when the plugin starts the command it is the
+   parent of `entire review`, which starts the reviewers in parallel (`claude -p … --model <m>`,
+   `codex exec … --model <m>`, both with `ENTIRE_REVIEW_SESSION=1` and `ENTIRE_REVIEW_AGENT`), then
+   the judge (`claude --print … --model <judge>`) only after all reviewers finish. The judge
+   appearing means "all reviewers done, judging". Reviewer exit codes are not visible from outside;
+   Entire reports them as statuses. A stop button can end the run.
+3. **What reviewers are doing (the only live view):** Claude Code writes
+   `~/.claude/projects/<cwd-encoded>/<session-id>.jsonl` and Codex writes
+   `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, both live and per turn (tool calls, model,
+   token counts, completion). A Claude reviewer links to the run exactly: its session id is in
+   Entire's session state (`<git-common-dir>/entire-sessions/<id>.json` with `transcript_path`,
+   `owner.pid`, `kind: agent_review`) and in `entire session list --json`. A Codex reviewer is
+   linked by Entire only when Codex runs the repo's Entire hooks; otherwise match it by `cwd`, git
+   commit, `originator: codex_exec` and a start time within about a second of the launch.
+   Internal formats: feature-detect and drop this layer quietly if a format changes.
+4. **Entire's own output (final summary only):** non-TTY stdout is plain text with no JSON mode:
+   a header line, then nothing until every reviewer is done, then all reviewer sections at once,
+   "N agent(s) done — S succeeded, F failed, C cancelled", the judge's verdict and a findings
+   handle (`entire review --findings '<handle>'`). Live lifecycle events for hook-tracked
+   reviewers are in `.entire/logs/entire.log` (JSON lines). The per-run manifest
+   (`<git-common-dir>/entire-review/manifests/<run>-<session>.json`, `version: 1`) is written at
+   the end and lists only hook-tracked reviewers.
 
 Not possible: messaging or steering a reviewer mid-run (only stopping it); Paseo permission prompts
 or agent status for the reviewers.
+
+### Trial findings that shape the plugin
+
+- **Clean environment:** when a review is started from an agent, that agent's `CLAUDECODE` and
+  `CLAUDE_CODE_*` variables leak into every reviewer and the judge. Launch `entire review` with
+  them removed.
+- **Checks before a run:** `entire` on PATH and its version; `entire status` warnings (hooks out
+  of date); for Codex reviewers, whether Codex will run the repo's Entire hooks. Codex only runs
+  project hooks once their trust is saved; without it the Codex reviewer runs but Entire does not
+  record it, and `entire review --agents` still says "hooks installed".
+- **Side effects to explain in OVERVIEW.md:** a review installs Entire's git hooks into the checkout
+  (including a `pre-push` that pushes session data with the user's next push) and copies reviewer
+  transcripts into `.entire/metadata/`. That is Entire's behaviour, not the plugin's.
+- **Profile settings:** Entire 0.13.2 applies a profile's `task` and per-reviewer `prompt` only
+  from `.entire/settings.local.json` or clone-local preferences, and says so on stderr. Surface
+  such stderr notes in the panel.
+- **Login:** not needed for local reviews (`output: local`). Trail output and PR status need it.
+- The judge leaves an empty-ish Claude project folder per run in `~/.claude/projects`; ignore those
+  when matching sessions.
 
 ### Relevant platform facts (checked 2026-11-12, Paseo 0.15.0, Entire CLI 0.13.2)
 
@@ -142,18 +181,25 @@ releases and the Claude Code and Codex session formats.
 - Results: verdict, findings, status, and "Send findings to agent".
 - Monitoring layers 1 (command output and working files) and 2 (reviewer processes, with a stop
   button).
-- Decided after the trial: monitoring layers 3 and 4, and whether a gate's multi-step flow
-  (preflight, run, finalize, check) is supported in v0.1 or one configured command is enough.
+- Proposed after the trial:
+  - Layer 3 in v0.1, since it is the only live view: per reviewer, current activity (tool calls,
+    turns, tokens), feature-detected.
+  - Layer 4 only for the final summary, the findings handle and stderr notes, plus Entire's JSON
+    log for hook-tracked reviewers.
+  - Gates: one configured run command per repo, plus an optional status command and an optional
+    "round running" marker file. Agent-driven steps (freeze and the like) stay with the agent.
+  - Checks before a run (see trial findings) and a clean environment for the launch.
+  - Show reviews started outside the plugin in the same workspace.
 
 Later (v0.2): importing finished reviewer sessions into Paseo; PR status (trail findings and
 scores, needs Entire's API and auth). Then publish on npm and submit to the directory.
 
 ## Delivery plan
 
-1. **Trial run first:** run one Entire review round by hand on a small change and check what
-   `entire review` prints, where reviewer session files land, and whether they link to the run
-   reliably. That decides monitoring layers 3 and 4.
-2. Refine this plan with the findings.
+1. **Trial run first (done):** one Entire review round by hand on a small change, observing
+   output, processes, session files and Entire's local files. A second round follows once Codex
+   hook trust is sorted, to confirm Codex reviewers get recorded.
+2. Refine this plan with the findings (done, see above).
 3. Build: designer agent for the panel (real UI), implementer, independent reviewer; PRs in this
    repo, opened as drafts.
 4. First version for own use, then publish on npm and submit to the directory.

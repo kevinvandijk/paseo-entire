@@ -48,7 +48,7 @@ describe("stopProcessTree", () => {
     });
     expect(system.signals).toEqual([[-100, "SIGTERM"]]);
     expect(system.running.get(101)).toBe(9_000);
-    expect(result).toEqual({ survivors: [], unconfirmed: [] });
+    expect(result).toEqual({ survivors: [], unconfirmed: [], discoveryFailed: false });
   });
 
   it("never signals the group once the root is no longer the engine's child", async () => {
@@ -89,7 +89,7 @@ describe("stopProcessTree", () => {
       [300, "SIGTERM"],
       [300, "SIGKILL"],
     ]);
-    expect(result).toEqual({ survivors: [300], unconfirmed: [301] });
+    expect(result).toEqual({ survivors: [300], unconfirmed: [301], discoveryFailed: false });
   });
 
   it("picks up descendants that appeared while the root is owned", async () => {
@@ -105,7 +105,12 @@ describe("stopProcessTree", () => {
       rootPid: 400,
       ownsRoot: () => owned,
       known: () => [{ pid: 400, startedAtMs: 4_000 }],
-      descendants: async () => [{ pid: 401, startedAtMs: 4_100 }],
+      listProcesses: async () => [
+        { pid: 400, ppid: 1, startedAtMs: 4_000, args: "entire review" },
+        { pid: 401, ppid: 400, startedAtMs: 4_100, args: "claude -p" },
+        // Not below the root: never adopted.
+        { pid: 402, ppid: 1, startedAtMs: 4_200, args: "vim" },
+      ],
       processStart: async (pid) => {
         if (!system.running.has(400)) owned = false;
         return system.processStart(pid);
@@ -118,5 +123,74 @@ describe("stopProcessTree", () => {
       [-400, "SIGTERM"],
       [401, "SIGTERM"],
     ]);
+  });
+
+  it("discards a listing that finished after the root was reaped", async () => {
+    // The root (500) exits while the listing runs; pid 500 is reused and the listing shows the
+    // replacement with a child of its own.
+    let owned = true;
+    const system = table([[600, 6_000]], []);
+    const result = await stopProcessTree({
+      rootPid: 500,
+      ownsRoot: () => owned,
+      known: () => [],
+      listProcesses: async () => {
+        owned = false;
+        return [
+          { pid: 500, ppid: 1, startedAtMs: 5_500, args: "other" },
+          { pid: 600, ppid: 500, startedAtMs: 6_000, args: "child of the replacement" },
+        ];
+      },
+      processStart: system.processStart,
+      signal: system.signal,
+      graceMs: 0,
+      sleep: async () => {},
+    });
+    expect(system.signals.filter(([pid]) => pid > 0)).toEqual([]);
+    expect(system.running.has(600)).toBe(true);
+    expect(result.survivors).toEqual([]);
+  });
+
+  it("ignores a listing whose root has another start time", async () => {
+    const system = table([[701, 7_100]], []);
+    let owned = true;
+    const result = await stopProcessTree({
+      rootPid: 700,
+      rootStartedAtMs: 7_000,
+      ownsRoot: () => owned,
+      known: () => [],
+      listProcesses: async () => [
+        { pid: 700, ppid: 1, startedAtMs: 7_050, args: "someone else" },
+        { pid: 701, ppid: 700, startedAtMs: 7_100, args: "its child" },
+      ],
+      processStart: system.processStart,
+      signal: (pid, signal) => {
+        system.signal(pid, signal);
+        if (pid === -700) owned = false;
+      },
+      graceMs: 0,
+      sleep: async () => {},
+    });
+    expect(system.signals).toEqual([[-700, "SIGTERM"]]);
+    expect(result.discoveryFailed).toBe(true);
+  });
+
+  it("reports a failed listing instead of a clean stop", async () => {
+    let owned = true;
+    const result = await stopProcessTree({
+      rootPid: 800,
+      ownsRoot: () => owned,
+      known: () => [],
+      listProcesses: async () => {
+        throw new Error("ps failed");
+      },
+      processStart: async () => null,
+      signal: (pid) => {
+        if (pid === -800) owned = false;
+      },
+      graceMs: 0,
+      sleep: async () => {},
+    });
+    expect(result).toEqual({ survivors: [], unconfirmed: [], discoveryFailed: true });
   });
 });

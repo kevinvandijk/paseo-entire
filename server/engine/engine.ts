@@ -610,8 +610,13 @@ export class ReviewEngine {
   private async applyRunManifest(record: RunRecord): Promise<boolean> {
     const { state, context } = record;
     // No `entire review` process observed in this run: no manifest can be its result.
-    const entireStartedAtMs = record.entireStartedAtMs;
-    if (entireStartedAtMs === undefined) return false;
+    if (record.entireStartedAtMs === undefined) return false;
+    // `ps` start times are whole seconds; the plugin's own launch time is exact and earlier than
+    // anything Entire writes for this run.
+    const entireStartedAtMs =
+      state.origin === "plugin" && record.launchedAtMs !== undefined
+        ? Math.max(record.launchedAtMs, record.entireStartedAtMs)
+        : record.entireStartedAtMs;
     const manifests = await readManifests(context.repo.commonDir, { sinceMs: entireStartedAtMs - 2_000, files: this.deps.files });
     const manifest = findRunManifest(manifests, {
       worktreePath: context.cwd,
@@ -651,18 +656,21 @@ export class ReviewEngine {
       rootPid,
       ownsRoot: () => record.launched !== undefined && rootPid !== undefined && !record.launched.hasExited(),
       known: () => [...record.identities].map(([pid, startedAtMs]) => ({ pid, startedAtMs })),
-      descendants: async () =>
-        rootPid === undefined ? [] : inspectReviewTree(new ProcessTree(await this.deps.listProcesses()), rootPid).identities,
+      listProcesses: () => this.deps.listProcesses(),
+      rootStartedAtMs: record.rootStartedAtMs,
       processStart: this.deps.processStart,
       signal: this.deps.signal,
       graceMs: this.deps.stopGraceMs ?? 5_000,
       pollMs: this.deps.stopPollMs ?? 250,
       sleep: this.deps.sleep,
     })
-      .then(({ survivors, unconfirmed }) => {
+      .then(({ survivors, unconfirmed, discoveryFailed }) => {
         const parts: string[] = [];
         if (survivors.length > 0) parts.push(`Still running after SIGKILL: ${survivors.join(", ")}.`);
         if (unconfirmed.length > 0) parts.push(`Could not check whether these ended: ${unconfirmed.join(", ")}.`);
+        if (discoveryFailed) {
+          parts.push("Could not list the review's processes, so processes it started in their own group may still run.");
+        }
         if (parts.length > 0) record.shutdownProblem = parts.join(" ");
       })
       .catch((error) => {

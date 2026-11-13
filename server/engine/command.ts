@@ -12,6 +12,11 @@ export interface CommandResult {
   aborted: boolean;
   /** True when output beyond `maxOutputBytes` was dropped. */
   truncated: boolean;
+  /**
+   * Descendants outside the command's process group that cleanup could not confirm it ended
+   * (its time budget ran out, or they could not be checked).
+   */
+  unconfirmedDescendants?: number[];
   /** Set when the program could not be started (for example ENOENT). */
   startError?: string;
 }
@@ -87,6 +92,7 @@ export const runCommand: CommandRunner = (argv, options) =>
     child.stderr?.on("data", collect("stderr", stderr));
 
     let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    let unconfirmedDescendants: number[] | undefined;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const settleWithin = (ms: number) => {
       if (settleTimer || settled) return;
@@ -100,10 +106,18 @@ export const runCommand: CommandRunner = (argv, options) =>
       }, ms);
     };
     const kill = () => {
+      // The settlement timer starts first, so the bounded cleanup counts against the same budget.
+      settleWithin(SETTLE_AFTER_KILL_MS);
       // Only while the child is unreaped are its pid and group ours. Reaping happens on the event
       // loop, so it cannot happen during the synchronous cleanup.
-      if (!exitInfo && child.pid !== undefined) killCommandTree(child.pid);
-      settleWithin(SETTLE_AFTER_KILL_MS);
+      if (!exitInfo && child.pid !== undefined) {
+        const { unconfirmed, listed } = killCommandTree(child.pid);
+        if (unconfirmed.length > 0) {
+          unconfirmedDescendants = unconfirmed;
+          console.error(`Could not confirm that these processes ended: ${unconfirmed.join(", ")}`);
+        }
+        if (!listed) console.error(`Could not list the descendants of ${argv[0]}; detached ones may still run.`);
+      }
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -130,6 +144,7 @@ export const runCommand: CommandRunner = (argv, options) =>
         timedOut,
         aborted,
         truncated,
+        ...(unconfirmedDescendants ? { unconfirmedDescendants } : {}),
         ...result,
       });
     };
@@ -146,23 +161,30 @@ export const runCommand: CommandRunner = (argv, options) =>
 
 const PS_ENV = { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" };
 
-export type SyncPs = (args: string[]) => string | null;
+export type SyncPs = (args: string[], timeoutMs: number) => string | null;
 
 /** Synchronous `ps` call; null when it fails. */
-const psSync: SyncPs = (args) => {
+const psSync: SyncPs = (args, timeoutMs) => {
   try {
-    return execFileSync("ps", args, { env: PS_ENV, timeout: 1_000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    return execFileSync("ps", args, {
+      env: PS_ENV,
+      timeout: Math.max(1, Math.round(timeoutMs)),
+      maxBuffer: 8 * 1024 * 1024,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
   } catch (error) {
-    // ps exits 1 when a single -p pid does not exist; its output is still meaningful.
+    // ps exits 1 when some -p pids do not exist; its output for the others is still meaningful.
     const stdout = (error as { stdout?: unknown }).stdout;
     return typeof stdout === "string" ? stdout : null;
   }
 };
 
+/** Total time the synchronous cleanup may take. */
+export const CLEANUP_BUDGET_MS = 1_000;
+
 /** Descendants of `pid` outside its process group, with their lstart text, from one listing. */
-function descendantsOutsideGroup(pid: number, ps: SyncPs): { pid: number; lstart: string }[] {
-  const output = ps(["-A", "-o", "pid=,ppid=,pgid=,lstart="]);
-  if (output === null) return [];
+function descendantsOutsideGroup(output: string, pid: number): { pid: number; lstart: string }[] {
   const rows = new Map<number, { ppid: number; pgid: number; lstart: string }>();
   for (const line of output.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
@@ -184,16 +206,31 @@ function descendantsOutsideGroup(pid: number, ps: SyncPs): { pid: number; lstart
 }
 
 /**
- * Ends a command we started and is still unreaped: its whole process group first, then
- * descendants that left the group (detached ones), each only after a fresh check that the pid
- * still has the start time it had when listed. Never throws.
+ * Ends a command we started and is still unreaped, within one time budget and with at most two
+ * `ps` calls: one listing (before the group dies, so detached descendants can still be found
+ * through their parents), the process group kill, then one batched check of the detached
+ * descendants' start times right before signalling each. Descendants the budget or a failed `ps`
+ * leaves unchecked are returned, not signalled. Never throws.
  */
-export function killCommandTree(pid: number, ps: SyncPs = psSync): void {
+export function killCommandTree(
+  pid: number,
+  options: { ps?: SyncPs; budgetMs?: number; now?: () => number } = {},
+): { unconfirmed: number[]; listed: boolean } {
+  const ps = options.ps ?? psSync;
+  const now = options.now ?? Date.now;
+  const deadline = now() + (options.budgetMs ?? CLEANUP_BUDGET_MS);
+  const remaining = () => deadline - now();
+
   let detached: { pid: number; lstart: string }[] = [];
+  let listed = false;
   try {
-    detached = descendantsOutsideGroup(pid, ps);
+    const output = remaining() > 0 ? ps(["-A", "-o", "pid=,ppid=,pgid=,lstart="], remaining()) : null;
+    if (output !== null) {
+      detached = descendantsOutsideGroup(output, pid);
+      listed = true;
+    }
   } catch {
-    detached = [];
+    listed = false;
   }
   try {
     process.kill(-pid, "SIGKILL");
@@ -204,15 +241,33 @@ export function killCommandTree(pid: number, ps: SyncPs = psSync): void {
       // Already gone.
     }
   }
+  if (!listed) return { unconfirmed: [], listed: false };
+  if (detached.length === 0) return { unconfirmed: [], listed: true };
+
+  let current: Map<number, string> | null = null;
+  try {
+    const output = remaining() > 0 ? ps(["-o", "pid=,lstart=", "-p", detached.map((entry) => entry.pid).join(",")], remaining()) : null;
+    if (output !== null) {
+      current = new Map();
+      for (const line of output.split("\n")) {
+        const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+        if (match) current.set(Number(match[1]), match[2] as string);
+      }
+    }
+  } catch {
+    current = null;
+  }
+  if (current === null) return { unconfirmed: detached.map((entry) => entry.pid), listed: true };
   for (const descendant of detached) {
+    // Signalled only when the pid still has the start time it had in the listing.
+    if (current.get(descendant.pid) !== descendant.lstart.trim()) continue;
     try {
-      const current = ps(["-o", "lstart=", "-p", String(descendant.pid)]);
-      if (current === null || current.trim() !== descendant.lstart.trim()) continue;
       process.kill(descendant.pid, "SIGKILL");
     } catch {
       // Gone, or not ours.
     }
   }
+  return { unconfirmed: [], listed: true };
 }
 
 /** First non-empty line of a command's stderr, or its start error, for messages. */

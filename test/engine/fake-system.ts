@@ -74,6 +74,8 @@ export class FakeSystem {
   ignoresTerm = new Set<number>();
   /** How many more times `processStart` fails, per pid. */
   startFailures = new Map<number, number>();
+  /** When true, listing processes fails. */
+  psFails = false;
   markers = new Set<string>();
   executables = new Set(["entire"]);
   settings: EntireSettings = entireSettingsSchema.parse({
@@ -184,6 +186,7 @@ export class FakeSystem {
       },
       listProcesses: async () => {
         this.listings.ps += 1;
+        if (this.psFails) throw new Error("ps failed");
         return [...this.processes];
       },
       processStart: async (pid) => {

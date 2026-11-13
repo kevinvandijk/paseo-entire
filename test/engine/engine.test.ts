@@ -272,6 +272,29 @@ describe("command mode", () => {
     expect(state.verdict).toBe("approve");
   });
 
+  it("bounds manifests by the exact launch time, not Entire's whole-second start", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    system.on((argv) => argv[0] === "scripts/review-gate", () => ({ exitCode: 0, stdout: "{}" }));
+    system.nowMs = Date.UTC(2026, 0, 2, 3, 4, 5, 500);
+    // Written 50 ms before the gate was launched, in the same second Entire starts.
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson({ created_at: "2026-01-02T03:04:05.450Z" });
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "bun scripts/review-gate.ts run", 0);
+    system.process(pid + 1, pid, "entire review --profile quick", 0);
+    await engine.tick();
+    system.kill(pid + 1);
+    system.kill(pid);
+    system.advance(30_000);
+    system.lastLaunch.exit({ exitCode: 2 });
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    const state = await run(engine, id);
+    expect(state.phase).toBe("failed");
+    expect(state.verdict).toBeUndefined();
+  });
+
   it("never takes a manifest when no entire review process was seen in the run", async () => {
     const system = new FakeSystem();
     commandMode(system);
@@ -522,6 +545,28 @@ describe("stopping", () => {
     await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
     expect(system.signals).toEqual([]);
     expect(system.alive.has(pid)).toBe(true);
+  });
+
+  it("reports an unconfirmed shutdown when the processes could not be listed", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    // Stop before any observation; the reviewer runs in its own process group.
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    system.psFails = true;
+    await engine.stop(id);
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    const state = await run(engine, id);
+    expect(state.phase).toBe("stopped");
+    expect(system.alive.has(pid + 1)).toBe(true);
+    expect(state.problems).toEqual([
+      expect.objectContaining({
+        code: "incomplete-shutdown",
+        detail: "Could not list the review's processes, so processes it started in their own group may still run.",
+      }),
+    ]);
   });
 
   it("treats a printed result as finishing, so Stop keeps it", async () => {

@@ -1,5 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -121,10 +131,41 @@ describe("runCommand", () => {
     const launch = await launchReview({ argv: node("setInterval(() => {}, 1000)"), cwd: "/", env });
     const pid = launch.pid as number;
     expect(() =>
-      killCommandTree(pid, () => {
-        throw Object.assign(new Error("spawn ps EPERM"), { code: "EPERM" });
+      killCommandTree(pid, {
+        ps: () => {
+          throw Object.assign(new Error("spawn ps EPERM"), { code: "EPERM" });
+        },
       }),
     ).not.toThrow();
+    expect((await launch.exited).signal).toBe("SIGKILL");
+    await launch.dispose();
+  });
+
+  it("keeps cleanup within its time budget and reports what it could not check", async () => {
+    const launch = await launchReview({ argv: node("setInterval(() => {}, 1000)"), cwd: "/", env });
+    const pid = launch.pid as number;
+    let clock = 0;
+    const calls: string[][] = [];
+    // A slow ps: each call needs 600 ms; like execFileSync it gives up at its timeout.
+    const ps = (args: string[], timeoutMs: number) => {
+      calls.push(args);
+      if (timeoutMs < 600) {
+        clock += timeoutMs;
+        return null;
+      }
+      clock += 600;
+      if (args[0] === "-A") {
+        const rows = [1, 2, 3, 4].map((index) => `${50_000 + index} ${pid} ${50_000 + index} Thu Jan  1 00:00:0${index} 2026`);
+        return `${pid} 1 ${pid} Thu Jan  1 00:00:00 2026\n${rows.join("\n")}\n`;
+      }
+      return "";
+    };
+    const started = Date.now();
+    const result = killCommandTree(pid, { ps, budgetMs: 1_000, now: () => clock });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    // One listing, one batched check at most; here the budget ran out before the check.
+    expect(calls.length).toBeLessThanOrEqual(2);
+    expect(result).toEqual({ unconfirmed: [50_001, 50_002, 50_003, 50_004], listed: true });
     expect((await launch.exited).signal).toBe("SIGKILL");
     await launch.dispose();
   });
@@ -235,7 +276,7 @@ describe("launchReview and stopProcessTree", () => {
       graceMs: 2_000,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     });
-    expect(result).toEqual({ survivors: [], unconfirmed: [] });
+    expect(result).toEqual({ survivors: [], unconfirmed: [], discoveryFailed: false });
     expect((await launch.exited).signal).toBe("SIGTERM");
     expect(isProcessAlive(childPid)).toBe(false);
     await launch.dispose();
@@ -272,7 +313,7 @@ describe("launchReview and stopProcessTree", () => {
       pollMs: 100,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     });
-    expect(result).toEqual({ survivors: [], unconfirmed: [] });
+    expect(result).toEqual({ survivors: [], unconfirmed: [], discoveryFailed: false });
     expect((await launch.exited).signal).toBe("SIGKILL");
     expect(signals.some(([pid]) => pid === process.pid)).toBe(false);
     expect(signals.map(([, signal]) => signal)).toContain("SIGKILL");
@@ -354,12 +395,48 @@ describe("process working directories", () => {
 
 describe("checkout snapshots", () => {
   let repo: string;
+  // Fixture commands ignore the developer's global and system git config (hooks, signing); the
+  // snapshot under test still uses the production environment.
   const git = (...args: string[]) =>
-    execFileSync("git", ["-c", "user.name=Example", "-c", "user.email=example@example.com", "-c", "commit.gpgsign=false", ...args], {
-      cwd: repo,
-      env: gitEnvironment(),
-      stdio: "pipe",
-    });
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Example",
+        "-c",
+        "user.email=example@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        ...args,
+      ],
+      {
+        cwd: repo,
+        env: { ...gitEnvironment(), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+        stdio: "pipe",
+      },
+    );
+
+  it("builds fixtures despite a hostile global git config", () => {
+    const hooks = path.join(repo, "..", `${path.basename(repo)}-hooks`);
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\nexit 1\n");
+    chmodSync(path.join(hooks, "pre-commit"), 0o755);
+    const globalConfig = path.join(hooks, "gitconfig");
+    writeFileSync(globalConfig, `[core]\n\thooksPath = ${hooks}\n[commit]\n\tgpgsign = true\n`);
+    const previous = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    try {
+      writeFileSync(path.join(repo, "hostile.ts"), "x\n");
+      expect(() => git("add", "hostile.ts")).not.toThrow();
+      expect(() => git("commit", "--quiet", "-m", "Hostile config")).not.toThrow();
+    } finally {
+      if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = previous;
+      rmSync(hooks, { recursive: true, force: true });
+    }
+  });
 
   beforeAll(() => {
     repo = realpathSync(mkdtempSync(path.join(tmpdir(), "paseo-entire-checkout-")));

@@ -3,7 +3,7 @@ import { closeSync, openSync } from "node:fs";
 import { mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { ProcessIdentity } from "./processes";
+import { type ProcessIdentity, type ProcessInfo, ProcessTree } from "./processes";
 
 /**
  * Starts a review command directly (never through a shell) in its own process group, with stdin
@@ -227,8 +227,14 @@ export interface StopOptions {
   ownsRoot: () => boolean;
   /** Process identities to end: everything seen in the run's tree. */
   known: () => Iterable<ProcessIdentity>;
-  /** Identities currently below the root, to pick up late descendants while the root is owned. */
-  descendants?: () => Promise<ProcessIdentity[]>;
+  /**
+   * A fresh process listing, to pick up descendants of the owned root that were never observed.
+   * Only processes whose parent chain leads to the root are adopted, and only when the root was
+   * still owned after the listing finished.
+   */
+  listProcesses?: () => Promise<ProcessInfo[]>;
+  /** The root's start time, when known, to check it is the same process in the listing. */
+  rootStartedAtMs?: number;
   /** One process's start time right now (null when gone); used right before each signal. */
   processStart: (pid: number) => Promise<number | null>;
   signal: Signaller;
@@ -242,6 +248,11 @@ export interface StopResult {
   survivors: number[];
   /** Processes whose state could not be checked, so they may still run. */
   unconfirmed: number[];
+  /**
+   * True when the root's descendants could not be listed: processes the run never observed may
+   * still run, so an empty target set is not proof that everything ended.
+   */
+  discoveryFailed: boolean;
 }
 
 /**
@@ -259,16 +270,30 @@ export async function stopProcessTree(options: StopOptions): Promise<StopResult>
   const poll = options.pollMs ?? 250;
   const targets = new Map<number, number>();
   const unconfirmed = new Set<number>();
+  let discoveryFailed = false;
   for (const identity of options.known()) targets.set(identity.pid, identity.startedAtMs);
 
   const discover = async () => {
-    if (!options.descendants || !options.ownsRoot()) return;
+    const rootPid = options.rootPid;
+    if (!options.listProcesses || rootPid === undefined || !options.ownsRoot()) return;
+    let processes: ProcessInfo[];
     try {
-      for (const identity of await options.descendants()) {
-        if (!targets.has(identity.pid)) targets.set(identity.pid, identity.startedAtMs);
-      }
+      processes = await options.listProcesses();
     } catch {
-      // The known identities still get signalled.
+      discoveryFailed = true;
+      return;
+    }
+    // If the root was reaped while listing, its pid may already describe another process.
+    if (!options.ownsRoot()) return;
+    const tree = new ProcessTree(processes);
+    const root = tree.get(rootPid);
+    if (!root || (options.rootStartedAtMs !== undefined && root.startedAtMs !== options.rootStartedAtMs)) {
+      discoveryFailed = true;
+      return;
+    }
+    discoveryFailed = false;
+    for (const info of tree.descendants(rootPid)) {
+      if (!targets.has(info.pid)) targets.set(info.pid, info.startedAtMs);
     }
   };
 
@@ -308,14 +333,14 @@ export async function stopProcessTree(options: StopOptions): Promise<StopResult>
   };
 
   await signalAll("SIGTERM");
-  if (await waitForEnd(options.graceMs)) return { survivors: [], unconfirmed: [] };
+  if (await waitForEnd(options.graceMs)) return { survivors: [], unconfirmed: [], discoveryFailed };
   await signalAll("SIGKILL");
   await waitForEnd(Math.max(poll * 8, 2_000));
   const survivors = [...targets.keys()].filter((pid) => !unconfirmed.has(pid));
   if (options.rootPid !== undefined && options.ownsRoot() && !survivors.includes(options.rootPid)) {
     survivors.push(options.rootPid);
   }
-  return { survivors, unconfirmed: [...unconfirmed] };
+  return { survivors, unconfirmed: [...unconfirmed], discoveryFailed };
 }
 
 export function isProcessAlive(pid: number): boolean {

@@ -1,6 +1,7 @@
 import type { RepoInspection } from "../shared/rpc";
-import { type EntireSettings, type ReviewMode, repoSettingsFor } from "../shared/settings";
-import { FORM_ERRORS, type RepoDraft, type RepoDraftField, validateRepoDraft } from "./repo-draft";
+import { type EntireSettings, type ReviewMode, type SettingsIssue, checkSettingsWrite, repoSettingsFor } from "../shared/settings";
+import { copy } from "./copy";
+import { FORM_ERRORS, type RepoDraft, type RepoDraftField, isDraftField, validateRepoDraft } from "./repo-draft";
 
 /**
  * The settings form's save flow, kept free of React: validate the visible fields, inspect a new
@@ -33,7 +34,8 @@ export function visibleFields(mode: ReviewMode): readonly RepoDraftField[] {
 }
 
 export type SubmitOutcome =
-  | { kind: "invalid"; errors: FormErrors; inspection?: RepoInspection }
+  /** `message` names the field when the whole document failed Paseo's write checks. */
+  | { kind: "invalid"; errors: FormErrors; message?: string; inspection?: RepoInspection }
   | { kind: "saved"; key: string; inspection?: RepoInspection }
   | { kind: "failed"; inspection?: RepoInspection };
 
@@ -85,7 +87,58 @@ export async function submitRepoForm(input: {
     ...input.base.values,
     repos: { ...input.base.values.repos, [key]: { ...validated.repo, ...(label ? { label } : {}) } },
   };
-  return (await input.save(values, input.base.revision)) ? { kind: "saved", key, ...extra } : { kind: "failed", ...extra };
+  const saved = await saveSettingsDocument(values, input.base.revision, input.save, key);
+  if (saved.kind === "saved") return { kind: "saved", key, ...extra };
+  if (saved.kind === "failed") return { kind: "failed", ...extra };
+  // The problem shows under its field when the form shows that field, and always in the message.
+  const field = issueField(saved.issue, key);
+  const fieldErrors: FormErrors = field && visibleFields(input.draft.mode).includes(field) ? { [field]: saved.issue.message } : {};
+  return { kind: "invalid", errors: fieldErrors, message: saved.message, ...extra };
+}
+
+export type DocumentSaveOutcome =
+  | { kind: "saved" }
+  | { kind: "failed" }
+  | { kind: "invalid"; issue: SettingsIssue; message: string };
+
+/**
+ * Saves the whole settings document after the checks Paseo applies to a write, so a document it
+ * would reject is never sent and the message names the field instead of a bare "Invalid input".
+ * `currentKey` is the repository the form edits; issues in other repositories name their key.
+ */
+export async function saveSettingsDocument(
+  values: EntireSettings,
+  revision: string,
+  save: (values: EntireSettings, revision: string) => Promise<Saved>,
+  currentKey?: string,
+): Promise<DocumentSaveOutcome> {
+  const checked = checkSettingsWrite(values);
+  if (!checked.ok) return { kind: "invalid", issue: checked.issue, message: copy.settings.notSaved(describeSettingsIssue(checked.issue, currentKey)) };
+  return (await save(values, revision)) ? { kind: "saved" } : { kind: "failed" };
+}
+
+/** The form field an issue is about, when it is in the repository the form edits. */
+function issueField(issue: SettingsIssue, currentKey: string): RepoDraftField | undefined {
+  const [section, repoKey, field] = issue.path;
+  return section === "repos" && repoKey === currentKey && isDraftField(field) ? field : undefined;
+}
+
+/**
+ * The field a settings issue is about, in the form's own words: "Status command: Enter a command.",
+ * or "/tmp/other › Status command: Enter a command." for another repository's entry.
+ */
+export function describeSettingsIssue(issue: SettingsIssue, currentKey?: string): string {
+  const [section, repoKey, field, ...rest] = issue.path;
+  if (section !== "repos" || typeof repoKey !== "string") {
+    const where = issue.path.join(" › ");
+    return where ? `${where}: ${issue.message}` : issue.message;
+  }
+  const repository = repoKey === currentKey ? [] : [repoKey];
+  if (field === undefined) return `${[copy.settings.fieldNames.repository, ...repository].join(" ")}: ${issue.message}`;
+  const names: Record<string, string> = copy.settings.fieldNames;
+  const name = typeof field === "string" && Object.prototype.hasOwnProperty.call(names, field) ? names[field]! : String(field);
+  const entry = typeof rest[0] === "number" ? ` (${copy.settings.entry(rest[0] + 1)})` : "";
+  return `${[...repository, `${name}${entry}`].join(" › ")}: ${issue.message}`;
 }
 
 /** One read of the stored settings: values and revision together (Paseo's settings read RPC). */

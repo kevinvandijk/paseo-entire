@@ -44,7 +44,7 @@ const DRAFT_FIELDS: readonly RepoDraftField[] = [
   "extraPath",
 ];
 
-function isDraftField(value: unknown): value is RepoDraftField {
+export function isDraftField(value: unknown): value is RepoDraftField {
   return typeof value === "string" && (DRAFT_FIELDS as readonly string[]).includes(value);
 }
 
@@ -67,7 +67,9 @@ export function repoFromDraft(draft: RepoDraft): RepoDraftResult {
     return parsed.argv;
   }
 
-  const candidate = {
+  // Empty fields are left out, not set to undefined: Zod keeps an undefined key in its output, and
+  // Paseo rejects such settings with a bare "Invalid input" because JSON has no undefined.
+  const candidate = withoutUndefined({
     mode: draft.mode,
     profile: draft.mode === "profile" ? draft.profile.trim() || undefined : undefined,
     command: draft.mode === "command" ? commandFrom("command") : undefined,
@@ -77,7 +79,7 @@ export function repoFromDraft(draft: RepoDraft): RepoDraftResult {
       .split(PATH_LIST_SEPARATOR)
       .map((entry) => entry.trim())
       .filter((entry) => entry !== ""),
-  };
+  });
 
   const parsed = repoSettingsSchema.safeParse(candidate);
   if (!parsed.success) {
@@ -90,6 +92,11 @@ export function repoFromDraft(draft: RepoDraft): RepoDraftResult {
     return { ok: false, errors: Object.keys(errors).length > 0 ? errors : { mode: "Check the settings." } };
   }
   return { ok: true, repo: parsed.data };
+}
+
+/** The object without its undefined-valued keys. */
+function withoutUndefined<Value extends object>(value: Value): Value {
+  return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as Value;
 }
 
 /** One line describing what a review runs for this repository. */

@@ -30,7 +30,15 @@ import {
   unknownProfile,
 } from "./repo-draft";
 import { createSaveGuard } from "./save-guard";
-import { type FormBase, type FormErrors, type FormTarget, type InspectOutcome, reloadBase, submitRepoForm } from "./settings-form";
+import {
+  type FormBase,
+  type FormErrors,
+  type FormTarget,
+  type InspectOutcome,
+  reloadBase,
+  saveSettingsDocument,
+  submitRepoForm,
+} from "./settings-form";
 import { subscribeSetup, takeSetup } from "./store";
 import { Button, ErrorLine, TextButton, UiProvider, useText, useUi } from "./ui-kit";
 import { ENTIRE_DOCS_URL } from "./panel/setup";
@@ -200,7 +208,9 @@ function RepoForm({
   const [removing, setRemoving] = useState(false);
   // The error itself is read live from the settings state, which the save just updated.
   const [saveFailed, setSaveFailed] = useState(false);
-  const saveError = saveFailed ? (settings.saveError ?? copy.settings.saveFailed) : reloadError;
+  // A document the save checks rejected before sending it, with the field named.
+  const [notSaved, setNotSaved] = useState<MaybeError>(null);
+  const saveError = notSaved ?? (saveFailed ? (settings.saveError ?? copy.settings.saveFailed) : reloadError);
 
   const inspectPath = useCallback(
     async (value: string): Promise<InspectOutcome> => {
@@ -257,6 +267,7 @@ function RepoForm({
   const save = async () => {
     if (saveGuard.saving) return;
     setSaveFailed(false);
+    setNotSaved(null);
     setReloadError(null);
     const outcome = await saveGuard.run(() =>
       submitRepoForm({ target, draft, path, base, inspection, inspect: inspectPath, save: settings.save }),
@@ -264,6 +275,7 @@ function RepoForm({
     if (outcome.inspection) showInspection({ inspection: outcome.inspection });
     if (outcome.kind === "invalid") {
       setErrors(outcome.errors);
+      setNotSaved(outcome.message ?? null);
       return;
     }
     setErrors({});
@@ -277,6 +289,7 @@ function RepoForm({
 
   const reload = async () => {
     setSaveFailed(false);
+    setNotSaved(null);
     setReloadError(null);
     const reloaded = await reloadBase(() => readSettings({}), (values) => entireSettings.schema.parse(values));
     if ("error" in reloaded) setReloadError(reloaded.error);
@@ -289,9 +302,12 @@ function RepoForm({
     if (!editing || saveGuard.saving) return;
     const repos = { ...base.values.repos };
     delete repos[target.key];
-    const saved = await saveGuard.run(() => settings.save({ ...base.values, repos }, base.revision));
+    setSaveFailed(false);
+    setNotSaved(null);
+    const outcome = await saveGuard.run(() => saveSettingsDocument({ ...base.values, repos }, base.revision, settings.save));
     setRemoving(false);
-    if (saved) onClose();
+    if (outcome.kind === "saved") onClose();
+    else if (outcome.kind === "invalid") setNotSaved(outcome.message);
     else setSaveFailed(true);
   };
 

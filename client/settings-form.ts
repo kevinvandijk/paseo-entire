@@ -88,12 +88,30 @@ export async function submitRepoForm(input: {
   return (await input.save(values, input.base.revision)) ? { kind: "saved", key, ...extra } : { kind: "failed", ...extra };
 }
 
+/** One read of the stored settings: values and revision together (Paseo's settings read RPC). */
+export type SettingsRead =
+  | { status: "ready"; revision: string; values: unknown }
+  | { status: "invalid"; revision: string; error: string };
+
 /**
- * The values and revision a save goes against. Until a reload has finished, the ones the form
- * opened with (so a save never overwrites changes it has not seen). Once the person's reload
- * has resolved, the newest snapshot: read at save time, never at the first render after the
- * reload started (Paseo renders the old values once before refetching).
+ * What "Reload" makes the draft's new base: exactly the snapshot one atomic read returned.
+ * Nothing that arrives after that read is ever adopted, so a later change still makes the save
+ * fail with a conflict instead of being overwritten by the draft.
  */
-export function saveBase(formBase: FormBase, latest: FormBase, reloadFinished: boolean): FormBase {
-  return reloadFinished ? latest : formBase;
+export async function reloadBase(
+  read: () => Promise<SettingsRead>,
+  parse: (values: unknown) => EntireSettings,
+): Promise<{ base: FormBase } | { error: string }> {
+  let result: SettingsRead;
+  try {
+    result = await read();
+  } catch (failure) {
+    return { error: failure instanceof Error ? failure.message : String(failure) };
+  }
+  if (result.status !== "ready") return { error: result.error };
+  try {
+    return { base: { values: parse(result.values), revision: result.revision } };
+  } catch (failure) {
+    return { error: failure instanceof Error ? failure.message : String(failure) };
+  }
 }

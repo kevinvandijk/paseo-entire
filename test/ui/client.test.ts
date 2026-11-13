@@ -602,14 +602,61 @@ describe("review round 3 regressions", () => {
     expect(loaded.agents.map((agent) => agent.id)).toEqual(["starter"]);
   });
 
-  it("saves against the form's revision until a reload has finished, then against the newest snapshot", async () => {
-    const { saveBase } = await import("../../client/settings-form");
-    const opened = { values: { repos: {} }, revision: "r1" };
-    // Paseo renders the old values once while a reload starts: they must not count as reloaded.
-    const duringReload = { values: { repos: {} }, revision: "r1" };
-    expect(saveBase(opened, duringReload, false)).toBe(opened);
-    const refreshed = { values: { repos: { "/tmp/other": { mode: "profile" as const, extraPath: [] } } }, revision: "r2" };
-    expect(saveBase(opened, refreshed, false)).toBe(opened);
-    expect(saveBase(opened, refreshed, true)).toBe(refreshed);
+  it("bases the draft on the snapshot its Reload read, so a later change makes Save conflict without writing", async () => {
+    const { reloadBase, submitRepoForm } = await import("../../client/settings-form");
+    const { entireSettingsSchema } = await import("../../shared/settings");
+    // A settings store with the daemon's rule: a write must name the current revision.
+    let revision = 1;
+    let values: unknown = { repos: { "/tmp/example-repo": { mode: "profile", profile: "review", extraPath: [] } } };
+    const writes: unknown[] = [];
+    const store = {
+      read: async () => ({ status: "ready" as const, revision: `r${revision}`, values: structuredClone(values) }),
+      write: async (next: unknown, expected: string) => {
+        if (expected !== `r${revision}`) return false;
+        writes.push(next);
+        values = next;
+        revision += 1;
+        return true;
+      },
+      backgroundUpdate: (next: unknown) => {
+        values = next;
+        revision += 1;
+      },
+    };
+    const parse = (raw: unknown) => entireSettingsSchema.parse(raw);
+    const opened = await reloadBase(store.read, parse);
+    if (!("base" in opened)) throw new Error("expected a base");
+    expect(opened.base.revision).toBe("r1");
+
+    // Another client changes the settings; the person reloads and gets r2.
+    store.backgroundUpdate({ repos: { "/tmp/example-repo": { mode: "profile", profile: "review", extraPath: [] }, "/tmp/other": { mode: "profile", extraPath: [] } } });
+    const reloaded = await reloadBase(store.read, parse);
+    if (!("base" in reloaded)) throw new Error("expected a base");
+    expect(reloaded.base.revision).toBe("r2");
+
+    // After the reload, a background update adds a PATH entry: r3.
+    const r3 = { repos: { "/tmp/example-repo": { mode: "profile", profile: "review", extraPath: ["/opt/tools/bin"] }, "/tmp/other": { mode: "profile", extraPath: [] } } };
+    store.backgroundUpdate(r3);
+
+    const outcome = await submitRepoForm({
+      target: { kind: "edit", key: "/tmp/example-repo" },
+      draft: { mode: "profile", profile: "quick", command: "", statusCommand: "", markerFile: "", extraPath: "" },
+      path: "/tmp/example-repo",
+      base: reloaded.base,
+      inspect: async () => ({ error: "unused" }),
+      save: (next, expected) => store.write(next, expected),
+    });
+    expect(outcome).toEqual({ kind: "failed" });
+    expect(writes).toEqual([]);
+    expect(values).toEqual(r3);
+  });
+
+  it("reports a reload that could not read the settings", async () => {
+    const { reloadBase } = await import("../../client/settings-form");
+    const parse = (raw: unknown) => raw as never;
+    expect(await reloadBase(async () => ({ status: "invalid", revision: "r9", error: "Settings were saved by a newer plugin version" }), parse)).toEqual({
+      error: "Settings were saved by a newer plugin version",
+    });
+    expect(await reloadBase(async () => Promise.reject(new Error("offline")), parse)).toEqual({ error: "offline" });
   });
 });

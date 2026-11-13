@@ -1,3 +1,4 @@
+import { settingsRpc } from "@getpaseo/plugin";
 import { type PluginSurfaceProps, type SettingsState, useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
   ExternalLink,
@@ -29,7 +30,7 @@ import {
   unknownProfile,
 } from "./repo-draft";
 import { createSaveGuard } from "./save-guard";
-import { type FormBase, type FormErrors, type FormTarget, type InspectOutcome, saveBase, submitRepoForm } from "./settings-form";
+import { type FormBase, type FormErrors, type FormTarget, type InspectOutcome, reloadBase, submitRepoForm } from "./settings-form";
 import { subscribeSetup, takeSetup } from "./store";
 import { Button, ErrorLine, TextButton, UiProvider, useText, useUi } from "./ui-kit";
 import { ENTIRE_DOCS_URL } from "./panel/setup";
@@ -39,6 +40,10 @@ type ReadySettings = Extract<SettingsState<SettingsSchema>, { status: "ready" }>
 type MaybeTarget = FormTarget | null;
 type MaybeInspection = RepoInspection | null;
 type MaybeBase = FormBase | null;
+type MaybeError = string | null;
+
+/** Paseo's own RPCs for this settings document; `read` returns values and revision together. */
+const SETTINGS_RPC = settingsRpc(entireSettings.id);
 
 const MODE_OPTIONS: readonly { label: string; value: ReviewMode }[] = [
   { label: copy.settings.entireProfile, value: "profile" },
@@ -173,13 +178,11 @@ function RepoForm({
   const toast = useToast();
   const inspect = useRpc(inspectRepoRpc);
   const pathInput = useRef<SettingsInputHandle>(null);
-  // The values and revision the draft saves against: those the form opened with, until the
-  // person reloads, so a save never overwrites changes it has not seen.
+  // The values and revision the draft saves against: those the form opened with, then exactly
+  // the snapshot a Reload read. Later changes never become the base, so they cause a conflict.
   const [base, setBase] = useState<FormBase>(() => ready);
-  // The newest ready snapshot, read when saving after a reload has finished.
-  const latestReady = useRef(ready);
-  latestReady.current = ready;
-  const reloadFinished = useRef(false);
+  const readSettings = useRpc(SETTINGS_RPC.read);
+  const [reloadError, setReloadError] = useState<MaybeError>(null);
   const editing = target.kind === "edit";
   const [path, setPath] = useState(target.kind === "add" ? target.path : target.key);
   const [draft, setDraft] = useState<RepoDraft>(() => {
@@ -197,7 +200,7 @@ function RepoForm({
   const [removing, setRemoving] = useState(false);
   // The error itself is read live from the settings state, which the save just updated.
   const [saveFailed, setSaveFailed] = useState(false);
-  const saveError = saveFailed ? (settings.saveError ?? copy.settings.saveFailed) : null;
+  const saveError = saveFailed ? (settings.saveError ?? copy.settings.saveFailed) : reloadError;
 
   const inspectPath = useCallback(
     async (value: string): Promise<InspectOutcome> => {
@@ -254,11 +257,9 @@ function RepoForm({
   const save = async () => {
     if (saveGuard.saving) return;
     setSaveFailed(false);
-    const saveAgainst = saveBase(base, latestReady.current, reloadFinished.current);
-    if (saveAgainst !== base) setBase(saveAgainst);
-    reloadFinished.current = false;
+    setReloadError(null);
     const outcome = await saveGuard.run(() =>
-      submitRepoForm({ target, draft, path, base: saveAgainst, inspection, inspect: inspectPath, save: settings.save }),
+      submitRepoForm({ target, draft, path, base, inspection, inspect: inspectPath, save: settings.save }),
     );
     if (outcome.inspection) showInspection({ inspection: outcome.inspection });
     if (outcome.kind === "invalid") {
@@ -275,19 +276,20 @@ function RepoForm({
   };
 
   const reload = async () => {
-    reloadFinished.current = false;
     setSaveFailed(false);
-    await settings.reload();
-    // Only now is the refreshed snapshot (or the next one) the right base for a save.
-    reloadFinished.current = true;
+    setReloadError(null);
+    const reloaded = await reloadBase(() => readSettings({}), (values) => entireSettings.schema.parse(values));
+    if ("error" in reloaded) setReloadError(reloaded.error);
+    else setBase(reloaded.base);
+    // Refreshes what the rest of the screen shows; the draft's base is the snapshot above.
+    void settings.reload();
   };
 
   const remove = async () => {
     if (!editing || saveGuard.saving) return;
-    const removeBase = saveBase(base, latestReady.current, reloadFinished.current);
-    const repos = { ...removeBase.values.repos };
+    const repos = { ...base.values.repos };
     delete repos[target.key];
-    const saved = await saveGuard.run(() => settings.save({ ...removeBase.values, repos }, removeBase.revision));
+    const saved = await saveGuard.run(() => settings.save({ ...base.values, repos }, base.revision));
     setRemoving(false);
     if (saved) onClose();
     else setSaveFailed(true);

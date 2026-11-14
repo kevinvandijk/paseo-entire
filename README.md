@@ -1,35 +1,38 @@
 # Entire Reviews for Paseo
 
-A [Paseo](https://paseo.sh) plugin for starting [Entire](https://docs.entire.com) code reviews
-from Paseo and following them live.
+A [Paseo](https://paseo.sh) plugin that starts [Entire](https://docs.entire.com) code reviews from
+Paseo, follows the reviewers live, and brings the verdict and findings back into Paseo: start a
+review with `/entire-review` or the Command Center, watch it in a workspace panel and in the
+agent's chat, send the findings to an agent, and see reviews started outside Paseo.
+
+[OVERVIEW.md](OVERVIEW.md) is the user-facing description shown in Paseo: setup, what the plugin
+runs and reads, where data goes, and the side effects that come from Entire.
 
 This project is not affiliated with or endorsed by Entire.
 
-## Status
-
-Early development. This version stores per-repository review settings (an Entire review profile
-or a custom review command, an optional status command, an optional "round running" marker file
-and extra `PATH` entries) and has the daemon-side run engine: checks before a review, starting,
-following and stopping reviews, reading Entire's output and manifests, and detecting reviews
-started outside Paseo. The workspace panel that uses it comes next. See [docs/plan.md](docs/plan.md)
-for the plan.
-
 ## Requirements
 
-- Paseo 0.15.0 or later, with plugins enabled on the daemon.
-- The Entire CLI on the daemon machine.
+- Paseo 0.15.0 or later on macOS or Linux, with plugins enabled on the daemon.
+- The Entire CLI on the daemon machine (tested with 0.13).
+- Node.js and npm for development.
+
+## Package
+
+The npm package will be `@kevinvandijk/paseo-entire`. It is not published yet; install it from a
+working copy as below.
 
 ## Development
 
 ```bash
 npm install
-npm run typecheck
-npm test
-npm run check:client   # React Native primitives only in client code
+npm run typecheck      # server and client tsconfigs
+npm test               # vitest
+npm run test:watch
+npm run check:client   # app-side code uses React Native primitives only
 ```
 
 Install the working copy on your local daemon as a separate dev build, then reload it after
-changes:
+changes and read its logs:
 
 ```bash
 paseo plugin install "$PWD" --id paseo-entire-dev
@@ -37,15 +40,35 @@ paseo plugin reload paseo-entire-dev
 paseo plugin logs paseo-entire-dev
 ```
 
-The same commands are available as scripts in Paseo worktrees through `paseo.json`.
+In Paseo worktrees the same commands are scripts in `paseo.json` (`dev-install`, `dev-reload`,
+`dev-logs`, `typecheck`, `test`, `check-client`).
 
-Layout: `index.client.tsx` and `client/` run in the Paseo app, `index.server.ts` and `server/` run
-in a daemon subprocess, and `shared/` holds the settings schema, the RPC contracts and the
-run-state model used by both.
+## Layout
+
+- `index.client.tsx`, `client/`: app side. The workspace panel (`client/panel/`), the settings
+  screen, the agent timeline row, `/entire-review`, Command Center items and "Send findings to
+  agent".
+- `index.server.ts`, `server/`: daemon side. `server/engine/` checks the setup, starts, follows
+  and stops runs, and reads Entire's output and files; `server/activity/` reads the reviewers'
+  session files for live activity; `server/handlers.ts` holds the RPC handlers.
+- `shared/`: the settings schema, RPC contracts, run-state model and timeline row, used by both.
+- `test/`: vitest suites with synthetic fixtures.
+- `docs/plan.md`: the plan and the findings it is based on.
 
 Review commands are stored as argument lists and started without a shell. The settings screen
-accepts a command on one line and splits it like a POSIX shell would, but rejects anything a shell
-would expand or interpret (pipes, redirects, variables, globs, `~`).
+splits a one-line command like a POSIX shell would, but rejects anything a shell would expand or
+interpret (pipes, redirects, variables, globs, `~`).
+
+## Known limits
+
+- Live activity reads the internal session formats of Claude Code and Codex, which can change.
+- Reviews started outside Paseo cannot be stopped from Paseo.
+- On macOS a process id could be reused between the stop check and the signal (milliseconds).
+- If the review's root process exits while Stop lists its processes, a still-running reviewer can
+  go unreported.
+- During custom-command cleanup, a timed-out process check can count as empty, and cleanup can
+  exceed its 1 s budget.
+- Entire keeps the session state of reviewers ended by Stop marked as active.
 
 ## License
 

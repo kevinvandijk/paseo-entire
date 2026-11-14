@@ -1,8 +1,8 @@
 Entire Reviews starts [Entire](https://docs.entire.com) code reviews from Paseo and shows them
-while they run. In an Entire review, several AI reviewers, such as Claude Code and Codex, review a workspace's
-changes in parallel, then a judge combines their reviews into a verdict and findings. This plugin
-starts that review in a Paseo workspace, follows each reviewer live and brings the result back into
-Paseo. It is not affiliated with Entire.
+while they run. In an Entire review, several AI reviewers, such as Claude Code and Codex, review a
+workspace's changes in parallel, then a judge combines their reviews into a verdict and findings.
+This plugin starts that review in a Paseo workspace, follows each reviewer live and brings the
+result back into Paseo. It is not affiliated with Entire.
 
 ## What it does
 
@@ -40,9 +40,14 @@ files for the result.
      exists while a review round runs, so the panel can show rounds started outside Paseo.
    - **Extra PATH entries:** absolute directories searched before the daemon's `PATH`, for tools
      the daemon does not find.
-3. For Codex reviewers, run `codex` once in the repository and accept the prompts, so Codex trusts
-   the repository's Entire hooks. Without that trust, Codex reviewers still run but Entire does not
-   record them. The plugin checks this before a review and never grants trust itself.
+3. For Codex reviewers, Codex must trust the repository's Entire hooks. Without that trust, Codex
+   reviewers still run but Entire does not record them. The plugin checks this before a review and
+   never grants trust itself: its checks in the panel show the command to run, such as
+   `cd /Users/you/dev/acme/api && codex`, and you accept the prompts. Run it in the folder the
+   check names: a Codex entry for a worktree's own folder takes precedence over the main
+   checkout's. Codex trusts hooks by their content, so trust needs renewing when Entire's hooks
+   change. The plugin cannot verify the saved trust against the current hooks, so it reports saved
+   trust as possibly stale.
 
 Requires Paseo 0.15.0 or later on macOS or Linux. Tested with Entire CLI 0.13, Claude Code and
 Codex.
@@ -50,16 +55,22 @@ Codex.
 ## What it runs and reads
 
 - **Runs:** only the commands you configured, in the workspace's checkout. Besides those it runs
-  `entire --version`, `entire status` and `entire review --list` to check the setup,
-  `entire session list --json` to link reviewers to their sessions, read-only `git` commands
-  (`rev-parse`, `status`, `hash-object`, `config --get remote.origin.url`), and `ps` (plus `lsof`
-  on macOS) to find the review's processes and reviews started outside Paseo.
+  `entire version`, `entire status`, `entire status --json` and `entire review --list` to check
+  the setup, `entire session list --json` to link reviewers to their sessions, read-only `git`
+  commands (`rev-parse`, `status`, `hash-object`, `config --get remote.origin.url`, and
+  `config --file` for `core.worktree` and `core.bare` to find the main checkout), and `ps` (plus
+  `lsof` on macOS) to find the review's processes and reviews started outside Paseo.
 - **Reads:** Entire's files in the git directory (`entire-sessions/`, `entire-review/manifests/`)
   and in the checkout (`.entire/logs/entire.log`, `.entire/settings*.json`), the checkout's
   `.codex/hooks.json` and Codex's `config.toml` for hook trust, and the reviewers' session files:
   Claude Code's under `~/.claude` (or `$CLAUDE_CONFIG_DIR`) and Codex's under `~/.codex` (or
   `$CODEX_HOME`).
-- **Stores:** the repository settings on the Paseo host. Run history stays in the daemon's memory.
+- **Stores:** the repository settings on the Paseo host. The review command's output goes to a
+  temporary `paseo-entire-run-*` folder, removed when the run ends; folders left behind are removed
+  when the plugin starts, once unchanged for a day. The panel's run history is kept in memory, up
+  to 20 runs per workspace, and is gone when the plugin reloads or restarts. A review started from
+  an agent also gets a summary row in that agent's timeline in Paseo, which Paseo 0.15 keeps in
+  the daemon's memory.
 - **Sends:** the plugin itself sends nothing over the network. Entire and its reviewer agents send
   your code, prompts and tool results to their own services, under their own accounts and
   settings. Findings you send to an agent become part of that agent's conversation, so they go to

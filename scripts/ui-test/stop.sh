@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Stops everything the harness started, and waits for it: a running screenshot capture (and its
 # browser), the test daemon, and fake review processes. Only processes the harness recorded are
-# signalled, each verified by its pid and start time. Exits non-zero when something is left.
+# signalled, and each is checked again (pid and start time) right before its signal. Exits
+# non-zero when something is left or a record cannot be checked.
 #
 # Usage: scripts/ui-test/stop.sh
 source "$(dirname "$0")/common.sh"
@@ -9,39 +10,46 @@ source "$(dirname "$0")/common.sh"
 require_owned_home
 left=""
 
+# Signals the recorded process (checked right before), waits, then forces it once.
+stop_record() {
+  local record="$1" label="$2" seconds="$3" pid
+  pid="$(helper proc-signal "$record" TERM 2>/dev/null)" || {
+    case $? in
+      1) return 0 ;;
+      *) left="$left $label(unknown:$record)"; return 0 ;;
+    esac
+  }
+  pid="${pid#signalled }"
+  echo "Stopping $label (pid $pid)"
+  if [ -n "$(wait_gone "$pid" "$seconds")" ]; then
+    helper proc-signal "$record" KILL >/dev/null 2>&1 || true
+    [ -z "$(wait_gone "$pid" 5)" ] || left="$left $label:$pid"
+  fi
+}
+
 # The capture first, so it starts nothing new. Playwright closes its browser on SIGTERM.
-pid="$(capture_pid)"
-if [ -n "$pid" ]; then
-  echo "Stopping the screenshot capture (pid $pid)"
-  kill -TERM "$pid" 2>/dev/null || true
-  rest="$(wait_gone "$pid" 20)"
-  [ -z "$rest" ] && rm -f "$CAPTURE_FILE" || left="$left capture:$pid"
+if [ -e "$CAPTURE_FILE" ]; then
+  stop_record "$CAPTURE_FILE" "screenshot capture" 20
+  [ "$(capture_state)" != "gone" ] || helper remove-inside "$TEST_HOME" "$CAPTURE_FILE" || true
 fi
 
 pid="$(test_daemon_pid)"
 if [ -n "$pid" ]; then
   ptest daemon stop --timeout 30 || true
-  rest="$(wait_gone "$pid" 40)"
-  [ -z "$rest" ] || left="$left daemon:$pid"
+  [ -z "$(wait_gone "$pid" 40)" ] || left="$left daemon:$pid"
 else
   echo "The test daemon is not running."
 fi
 
-fakes="$(owned_fake_pids | tr '\n' ' ')"
-if [ -n "${fakes// /}" ]; then
-  echo "Stopping fake review processes: $fakes"
-  for pid in $fakes; do kill -TERM "$pid" 2>/dev/null || true; done
-  rest="$(wait_gone "$fakes" 10)"
-  for pid in $rest; do
-    # Still the same process? Then force it.
-    if [ -n "$(owned_fake_pids | grep -x "$pid" || true)" ]; then kill -KILL "$pid" 2>/dev/null || true; fi
-  done
-  rest="$(wait_gone "$rest" 5)"
-  [ -z "${rest// /}" ] || left="$left fakes:$rest"
-  owned_fake_pids >/dev/null
-fi
+# fake_records prints "alive <pid> <record>" or "unknown <record>".
+while read -r state rest; do
+  case "$state" in
+    alive) stop_record "${rest#* }" "fake review process" 10 ;;
+    unknown) left="$left fake(unknown:$rest)" ;;
+  esac
+done < <(fake_records)
+# Records of processes that are gone now are cleaned up.
+fake_records >/dev/null
 
-if [ -n "$left" ]; then
-  die "still running:$left"
-fi
+[ -z "$left" ] || die "still running or not checkable:$left"
 echo "Stopped."

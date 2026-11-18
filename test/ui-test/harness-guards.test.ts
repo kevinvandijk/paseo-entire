@@ -1,7 +1,19 @@
 // Guards of the UI test harness (scripts/ui-test): it must never reach a real Paseo home, the
 // user's folders or processes it did not start. Everything here runs in temporary folders.
-import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -98,13 +110,99 @@ describe("the test home guard", () => {
 });
 
 describe("process records", () => {
-  it("treat a process as owned only while its recorded start time matches", () => {
+  it("are alive only while the recorded start time matches, gone after, and unknown when unreadable", () => {
     const record = path.join(root, "run", "procs", "self.json");
-    expect(helper("proc-write", record, String(process.pid), "test").status).toBe(0);
-    expect(helper("proc-alive", record).stdout.trim()).toBe(String(process.pid));
+    expect(helper("proc-write", root, record, String(process.pid), "test").status).toBe(0);
+    expect(helper("proc-state", record).stdout.trim()).toBe(`alive ${process.pid}`);
     const stale = JSON.parse(readFileSync(record, "utf8"));
     writeFileSync(record, JSON.stringify({ ...stale, lstart: "Thu Jan  1 00:00:00 1970" }));
-    expect(helper("proc-alive", record).status).not.toBe(0);
+    expect(helper("proc-state", record).stdout.trim()).toBe("gone");
+    writeFileSync(record, "{ not json");
+    expect(helper("proc-state", record).stdout.trim()).toBe("unknown");
+    expect(helper("proc-state", path.join(root, "missing.json")).stdout.trim()).toBe("gone");
+  });
+
+  it("refuse to record a process whose start time cannot be read", () => {
+    const record = path.join(root, "run", "procs", "dead.json");
+    const dead = spawnSync("/usr/bin/true").pid as number;
+    expect(helper("proc-write", root, record, String(dead), "test").status).not.toBe(0);
+    expect(existsSync(record)).toBe(false);
+  });
+
+  it("signal only a process that is still the recorded one, checked right before", () => {
+    const child = spawn("/bin/sleep", ["30"]);
+    try {
+      const record = path.join(root, "run", "procs", "child.json");
+      expect(helper("proc-write", root, record, String(child.pid), "test").status).toBe(0);
+      const kept = JSON.parse(readFileSync(record, "utf8"));
+      // Same pid, another start time: not the recorded process, so no signal.
+      writeFileSync(record, JSON.stringify({ ...kept, lstart: "Thu Jan  1 00:00:00 1970" }));
+      expect(helper("proc-signal", record, "TERM").status).toBe(1);
+      expect(child.exitCode).toBeNull();
+      writeFileSync(record, JSON.stringify(kept));
+      expect(helper("proc-signal", record, "TERM").stdout.trim()).toBe(`signalled ${child.pid}`);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+});
+
+describe("checked file operations", () => {
+  it("refuse to delete or write through a symlinked folder, and leave its target alone", () => {
+    const testHome = path.join(root, "test-home");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    const outside = path.join(root, "outside");
+    mkdirSync(path.join(outside, "paseo-entire-ui-test"), { recursive: true });
+    writeFileSync(path.join(outside, "paseo-entire-ui-test", "repos.json"), "keep me");
+    symlinkSync(outside, path.join(testHome, "plugin-settings"));
+
+    const removal = helper("remove-inside", testHome, path.join(testHome, "plugin-settings", "paseo-entire-ui-test", "repos.json"));
+    expect(removal.status).not.toBe(0);
+    expect(removal.stderr).toMatch(/symlink/);
+    expect(readFileSync(path.join(outside, "paseo-entire-ui-test", "repos.json"), "utf8")).toBe("keep me");
+    expect(helper("safe-write", testHome, path.join(testHome, "plugin-settings", "new.txt"), "x").status).not.toBe(0);
+    expect(existsSync(path.join(outside, "new.txt"))).toBe(false);
+    expect(helper("safe-write", testHome, path.join(testHome, "..", "escape.txt"), "x").status).not.toBe(0);
+
+    // An ordinary file under the test home is fine.
+    expect(helper("safe-write", testHome, path.join(testHome, "run", "ok.txt"), "x").status).toBe(0);
+    expect(helper("remove-inside", testHome, path.join(testHome, "run", "ok.txt")).status).toBe(0);
+    expect(existsSync(path.join(testHome, "run", "ok.txt"))).toBe(false);
+  });
+});
+
+describe("remove.sh and real mode", () => {
+  it("refuse removal while a process record cannot be checked", () => {
+    const testHome = path.join(root, "test-home");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    mkdirSync(path.join(testHome, "run", "procs"), { recursive: true });
+    writeFileSync(path.join(testHome, "run", "procs", "123.json"), "{ unreadable");
+    const bin = path.join(root, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, "paseo"), "#!/bin/sh\nexit 0\n");
+    chmodSync(path.join(bin, "paseo"), 0o755);
+    const result = spawnSync("/bin/bash", [path.join(HARNESS, "remove.sh"), "--yes"], {
+      encoding: "utf8",
+      env: { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, PASEO_TEST_HOME: testHome },
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/cannot check/);
+    expect(existsSync(path.join(testHome, ".paseo-entire-ui-test"))).toBe(true);
+  });
+
+  it("keep the daemon's HOME isolated in real-agents mode and hand the real one on only through the wrapper", () => {
+    const result = common({});
+    expect(result.status).toBe(0);
+    const testHome = result.stdout.trim();
+    const env = spawnSync("/bin/bash", ["-c", `source "${HARNESS}/common.sh" && clean_env real /usr/bin/env`], {
+      encoding: "utf8",
+      env: { PATH: `${path.join(root, "bin")}:${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: home },
+    });
+    const vars = Object.fromEntries(env.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+    expect(vars.HOME).toBe(path.join(testHome, "home"));
+    expect(vars.PATH?.split(":")[0]).toBe(path.join(testHome, "real", "bin"));
+    expect(vars.CLAUDE_CONFIG_DIR).toBe(path.join(home, ".claude"));
+    expect(vars.GIT_CONFIG_GLOBAL).toBe("/dev/null");
   });
 });
 
@@ -115,20 +213,24 @@ describe("the fakes", () => {
     copyFileSync(path.join(HARNESS, "fake", "harness.cjs"), path.join(testHome, "fake", "lib", "harness.cjs"));
     copyFileSync(path.join(HARNESS, "fake", "entire.cjs"), path.join(testHome, "fake", "bin", "entire"));
     copyFileSync(path.join(HARNESS, "fake", "review-gate.cjs"), path.join(testHome, "fake", "bin", "review-gate"));
+    copyFileSync(path.join(HARNESS, "fake", "agent.cjs"), path.join(testHome, "fake", "agents", "claude"));
   }
 
+  /** A scratch repository, with git as isolated as the harness's own fixture_git. */
   function gitRepo(dir: string) {
     mkdirSync(dir, { recursive: true });
-    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
-    execFileSync("git", ["init", "-q", "--template=", dir], { env });
-    execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"], { env });
+    // Nothing from the test runner's environment (GIT_DIR, GIT_WORK_TREE, injected config).
+    const env = { PATH: "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    const git = ["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+    execFileSync("git", [...git, "init", "-q", "--template=", dir], { env });
+    execFileSync("git", ["-C", dir, ...git, "commit", "-q", "--allow-empty", "-m", "x"], { env });
   }
 
-  function run(file: string, args: string[], cwd: string) {
+  function run(file: string, args: string[], cwd: string, extra: Record<string, string> = {}) {
     return spawnSync(process.execPath, [file, ...args], {
       cwd,
       encoding: "utf8",
-      env: { PATH: process.env.PATH ?? "", HOME: root, FAKE_REVIEW_MODE: "success" },
+      env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", HOME: root, FAKE_REVIEW_MODE: "success", ...extra },
       timeout: 20_000,
     });
   }
@@ -163,5 +265,32 @@ describe("the fakes", () => {
     const result = run(path.join(testHome, "fake", "bin", "entire"), ["version"], root);
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(/Entire CLI 0\.13\.2/);
+  });
+
+  it("refuse to write a transcript or a process record through a symlinked folder", () => {
+    const testHome = path.join(root, "test-home");
+    installFakes(testHome);
+    const checkout = path.join(testHome, "fixtures", "acme-api");
+    gitRepo(checkout);
+    const outside = path.join(root, "outside");
+    mkdirSync(outside, { recursive: true });
+    const claudeHome = path.join(testHome, "fake", "claude-home");
+    mkdirSync(claudeHome, { recursive: true });
+    symlinkSync(outside, path.join(claudeHome, "projects"));
+    const agent = path.join(testHome, "fake", "agents", "claude");
+    const env = { CLAUDE_CONFIG_DIR: claudeHome, CODEX_HOME: path.join(testHome, "fake", "codex-home"), FAKE_AGENT_MS: "800" };
+
+    const transcript = run(agent, ["-p", "--model", "m"], checkout, env);
+    expect(transcript.status).toBe(3);
+    expect(transcript.stderr).toMatch(/symlink/);
+    expect(readdirSync(outside)).toEqual([]);
+
+    rmSync(path.join(claudeHome, "projects"));
+    rmSync(path.join(testHome, "run", "procs"), { recursive: true, force: true });
+    mkdirSync(path.join(testHome, "run"), { recursive: true });
+    symlinkSync(outside, path.join(testHome, "run", "procs"));
+    const registration = run(agent, ["-p", "--model", "m"], checkout, env);
+    expect(registration.status).toBe(3);
+    expect(readdirSync(outside)).toEqual([]);
   });
 });

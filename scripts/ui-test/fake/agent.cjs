@@ -48,14 +48,13 @@ function iso(ms = Date.now()) {
   return new Date(ms).toISOString();
 }
 
+/** Every write goes through the harness, which checks the final path right before it. */
 function appendJsonl(file, records) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, records.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  harness.append(file, records.map((record) => `${JSON.stringify(record)}\n`).join(""));
 }
 
 function writeState(file, state) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(state, null, 2));
+  harness.write(file, JSON.stringify(state, null, 2));
 }
 
 const STEPS = [

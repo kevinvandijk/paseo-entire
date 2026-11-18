@@ -191,9 +191,8 @@ async function review(mode) {
 }
 
 function writeManifest(commonDir, stamp, sessionId, manifest) {
-  const directory = harness.writable(path.join(harness.checkout(commonDir), "entire-review", "manifests"));
-  fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(path.join(directory, `${stamp}-${sessionId}.json`), JSON.stringify(manifest, null, 2));
+  const directory = path.join(harness.checkout(commonDir), "entire-review", "manifests");
+  harness.write(path.join(directory, `${stamp}-${sessionId}.json`), JSON.stringify(manifest, null, 2));
 }
 
 async function main() {

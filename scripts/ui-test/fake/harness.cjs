@@ -1,20 +1,21 @@
 "use strict";
-// Guards for the fakes of the UI test harness, installed as <test home>/fake/lib/harness.cjs.
-// A fake runs only from a verified test home (one that carries the harness's ownership marker
-// naming itself), writes only inside it, and acts only on checkouts under its fixtures folder.
-// Whatever invokes a fake anywhere else gets an error and no file is written.
+// Guards for the UI test harness, installed as <test home>/fake/lib/harness.cjs for the fakes and
+// used by scripts/ui-test/helper.cjs and driver.mjs as well.
+//
+// Every file the harness creates, changes or deletes is anchored to the canonical test home: the
+// target must lie under it (as written, no ".." escapes), and no existing path component below
+// the test home, the target included, may be a symlink. The check runs right before each write.
+// A fake also runs only from a verified test home (one with the harness's ownership marker naming
+// itself) and acts only on checkouts under its fixtures folder. Anything else is refused.
 
-const { execFileSync } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
 const MARKER = ".paseo-entire-ui-test";
 const HARNESS = "paseo-entire-ui-test";
 
-function refuse(message) {
-  process.stderr.write(`fake: ${message}\n`);
-  process.exit(3);
-}
+class HarnessRefusal extends Error {}
 
 /** Like realpath, for paths that may not exist yet: resolves the longest existing prefix. */
 function canonical(input) {
@@ -40,6 +41,114 @@ function isInside(child, base) {
 }
 
 /**
+ * The absolute target, after checking that it lies under the canonical `root` and that no
+ * existing component from the root down to the target is a symlink. Throws HarnessRefusal.
+ */
+function safeTarget(root, target) {
+  const base = fs.realpathSync(root);
+  if (base !== path.resolve(root)) throw new HarnessRefusal(`${root} is not a canonical path`);
+  const absolute = path.resolve(target);
+  const relative = path.relative(base, absolute);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new HarnessRefusal(`${absolute} is outside ${base}`);
+  }
+  let current = base;
+  for (const part of relative === "" ? [] : relative.split(path.sep)) {
+    current = path.join(current, part);
+    let stats;
+    try {
+      stats = fs.lstatSync(current);
+    } catch (error) {
+      if (error && error.code === "ENOENT") break;
+      throw new HarnessRefusal(`cannot check ${current}: ${error.message}`);
+    }
+    if (stats.isSymbolicLink()) throw new HarnessRefusal(`${current} is a symlink`);
+  }
+  return absolute;
+}
+
+/** Writing, appending, creating and deleting, each checked with safeTarget right before. */
+function safeOps(root) {
+  return {
+    target: (target) => safeTarget(root, target),
+    mkdir(dir) {
+      fs.mkdirSync(safeTarget(root, dir), { recursive: true });
+      safeTarget(root, dir);
+    },
+    write(file, data, options) {
+      this.mkdir(path.dirname(file));
+      fs.writeFileSync(safeTarget(root, file), data, options);
+    },
+    append(file, data) {
+      this.mkdir(path.dirname(file));
+      fs.appendFileSync(safeTarget(root, file), data);
+    },
+    remove(target) {
+      const checked = safeTarget(root, target);
+      if (checked === path.resolve(root)) throw new HarnessRefusal(`refusing to delete ${checked} itself`);
+      fs.rmSync(checked, { recursive: true, force: true });
+    },
+    copy(source, file, mode) {
+      this.mkdir(path.dirname(file));
+      const destination = safeTarget(root, file);
+      fs.copyFileSync(source, destination);
+      fs.chmodSync(destination, mode);
+    },
+  };
+}
+
+/**
+ * A process's start time as `ps` prints it, in a fixed locale and time zone so the text does not
+ * change between runs. `alive` with the start, `gone` when ps says there is no such process,
+ * `unknown` when ps could not answer.
+ */
+function processStart(pid) {
+  if (!/^\d+$/.test(String(pid))) return { state: "unknown" };
+  const result = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+    encoding: "utf8",
+    env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+  });
+  if (result.error) return { state: "unknown" };
+  const out = (result.stdout || "").trim();
+  if (result.status === 0 && out) return { state: "alive", start: out };
+  if (result.status === 1 && !out) return { state: "gone" };
+  return { state: "unknown" };
+}
+
+/** A recorded process: `alive` (same pid, same start), `gone`, or `unknown`. */
+function recordState(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    return { state: error && error.code === "ENOENT" ? "gone" : "unknown" };
+  }
+  let record;
+  try {
+    record = JSON.parse(text);
+  } catch {
+    return { state: "unknown" };
+  }
+  if (!record || !Number.isInteger(record.pid) || typeof record.lstart !== "string" || !record.lstart) return { state: "unknown" };
+  const now = processStart(record.pid);
+  if (now.state === "unknown") return { state: "unknown", pid: record.pid };
+  if (now.state === "gone" || now.start !== record.lstart) return { state: "gone", pid: record.pid };
+  return { state: "alive", pid: record.pid };
+}
+
+/** Records the process `pid` with its start time. Throws when the start time cannot be read. */
+function writeRecord(root, file, pid, role) {
+  const now = processStart(pid);
+  if (now.state !== "alive") throw new HarnessRefusal(`cannot read the start time of process ${pid}`);
+  safeOps(root).write(file, `${JSON.stringify({ pid, lstart: now.start, role })}\n`);
+}
+
+function refuse(message) {
+  process.stderr.write(`fake: ${message}\n`);
+  process.exit(3);
+}
+
+/**
  * The verified harness context for a fake installed at <test home>/fake/<bin|agents>/<name>.
  * Exits when the test home has no marker for itself.
  */
@@ -54,6 +163,14 @@ function harnessContext(fakeFile) {
   }
   if (marker.harness !== HARNESS || marker.home !== testHome) refuse(`${testHome} is not a UI test home`);
   const fixturesDir = path.join(testHome, "fixtures");
+  const ops = safeOps(testHome);
+  const guarded = (action) => {
+    try {
+      return action();
+    } catch (error) {
+      refuse(error instanceof HarnessRefusal ? `refusing: ${error.message}` : String(error && error.message ? error.message : error));
+    }
+  };
 
   return {
     testHome,
@@ -65,24 +182,23 @@ function harnessContext(fakeFile) {
       if (!isInside(resolved, fixturesDir) || resolved === fixturesDir) refuse(`${resolved} is not a scratch checkout of the test home`);
       return resolved;
     },
-    /** A path this fake may write, which must lie inside the test home. */
-    writable(target) {
-      const resolved = canonical(target);
-      if (!isInside(resolved, testHome)) refuse(`refusing to write ${resolved}: outside the test home`);
-      return resolved;
-    },
-    /** Records this process (pid and start time) so stop.sh can verify it before signalling. */
+    /** A path this fake may write, checked against the test home (see safeTarget). */
+    writable: (target) => guarded(() => ops.target(target)),
+    mkdir: (dir) => guarded(() => ops.mkdir(dir)),
+    write: (file, data) => guarded(() => ops.write(file, data)),
+    append: (file, data) => guarded(() => ops.append(file, data)),
+    remove: (target) => guarded(() => ops.remove(target)),
+    /** Records this process (pid and start time) for stop.sh; refuses to run when it cannot. */
     register(role) {
       const file = path.join(testHome, "run", "procs", `${process.pid}.json`);
-      let start = "";
-      try {
-        start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8" }).trim();
-      } catch {
-        return;
-      }
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, `${JSON.stringify({ pid: process.pid, lstart: start, role })}\n`);
-      process.on("exit", () => fs.rmSync(file, { force: true }));
+      guarded(() => writeRecord(testHome, file, process.pid, role));
+      process.on("exit", () => {
+        try {
+          ops.remove(file);
+        } catch {
+          // Left for stop.sh, which tells a gone process from a running one.
+        }
+      });
     },
   };
 }
@@ -96,4 +212,15 @@ function gitEnv() {
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 }
 
-module.exports = { harnessContext, gitEnv, canonical, isInside };
+module.exports = {
+  HarnessRefusal,
+  canonical,
+  gitEnv,
+  harnessContext,
+  isInside,
+  processStart,
+  recordState,
+  safeOps,
+  safeTarget,
+  writeRecord,
+};

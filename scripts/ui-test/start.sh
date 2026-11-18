@@ -3,9 +3,10 @@
 # 127.0.0.1:$PASEO_TEST_PORT answers with the test home's own server id.
 #
 # Usage: scripts/ui-test/start.sh [--real-agents]
-#   --real-agents  give the daemon the real HOME, PATH and agent homes (~/.claude, ~/.codex), for a
-#                  real Entire run; the default uses an isolated HOME, the fake Entire CLI and fake
-#                  agent homes.
+#   --real-agents  for a real Entire run: the real Entire CLI (through a wrapper that gives it, and
+#                  so its reviewers, the real HOME) and the real agent folders for the plugin to
+#                  read. The daemon keeps its isolated HOME in both modes. The default uses the
+#                  fake Entire CLI and fake agent homes.
 source "$(dirname "$0")/common.sh"
 
 mode=fake
@@ -27,8 +28,21 @@ fi
 holder="$(listening_pid "$TEST_PORT")"
 [ -z "$holder" ] || die "port $TEST_PORT is in use by pid $holder; set PASEO_TEST_PORT and use a new test home"
 
-mkdir -p "$TEST_TMP" "$ISOLATED_HOME"
-echo "$mode" >"$AGENTS_FILE"
+helper safe-mkdir "$TEST_HOME" "$TEST_TMP" "$ISOLATED_HOME"
+if [ "$mode" = "real" ]; then
+  # The wrapper is the only way the user's setup reaches a process: the real Entire CLI, and so
+  # its reviewers and judge, get the real HOME and the user's git and agent configuration. The
+  # daemon keeps the isolated HOME.
+  real_entire="$(command -v entire || true)"
+  [ -n "$real_entire" ] || die "the Entire CLI is not on PATH"
+  ! helper inside "$real_entire" "$TEST_HOME" 2>/dev/null || die "$real_entire is inside the test home, not the real Entire CLI"
+  case "$real_entire$REAL_HOME" in *"'"*) die "paths with a single quote are not supported" ;; esac
+  wrapper="#!/bin/sh
+# Real-agents mode of the UI test harness: runs the real Entire CLI with the user's HOME.
+exec /usr/bin/env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_NOSYSTEM HOME='$REAL_HOME' '$real_entire' \"\$@\""
+  helper safe-write "$TEST_HOME" "$REAL_BIN/entire" "$wrapper" 755
+fi
+helper safe-write "$TEST_HOME" "$AGENTS_FILE" "$mode"
 ptest daemon start --timeout 120
 helper identity "$TEST_PORT" "$TEST_HOME" || die "the daemon on 127.0.0.1:$TEST_PORT is not the test daemon"
 echo "Web UI: http://127.0.0.1:$TEST_PORT/"

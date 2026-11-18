@@ -21,7 +21,7 @@ function gitDir() {
   return harness.checkout(path.resolve(cwd, dir));
 }
 
-const directory = harness.writable(path.join(gitDir(), "review-gate"));
+const directory = path.join(gitDir(), "review-gate");
 const stateFile = path.join(directory, "state.json");
 const lockFile = path.join(directory, "lock");
 
@@ -48,13 +48,12 @@ if (command === "status") {
   );
 } else if (command === "run") {
   harness.register("review-gate run");
-  fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(lockFile, String(process.pid));
+  harness.write(lockFile, String(process.pid));
   const child = spawn(path.join(FAKE_DIR, "bin", "entire"), ["review"], { cwd, stdio: "inherit" });
   const finish = (code) => {
-    fs.rmSync(lockFile, { force: true });
+    harness.remove(lockFile);
     const state = readState();
-    fs.writeFileSync(stateFile, JSON.stringify({ rounds: (state.rounds ?? 0) + 1, passed: code === 0, finishedAt: new Date().toISOString() }));
+    harness.write(stateFile, JSON.stringify({ rounds: (state.rounds ?? 0) + 1, passed: code === 0, finishedAt: new Date().toISOString() }));
     process.exit(code);
   };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {

@@ -16,11 +16,15 @@ require_owned_home
 
 pid="$(capture_pid)"
 [ -z "$pid" ] || die "a screenshot capture is running (pid $pid); wait for it or run stop.sh first"
+unknown="$(unknown_records | tr '\n' ' ')"
+[ -z "${unknown// /}" ] || die "cannot check the processes recorded in: $unknown; not deleting $TEST_HOME"
 
 "$HARNESS_DIR/stop.sh" || die "could not stop everything; not deleting $TEST_HOME"
 [ -z "$(test_daemon_pid)" ] || die "the test daemon still runs; not deleting $TEST_HOME"
 [ -z "$(owned_fake_pids)" ] || die "fake processes still run; not deleting $TEST_HOME"
-[ -z "$(capture_pid)" ] || die "a screenshot capture still runs; not deleting $TEST_HOME"
+[ "$(capture_state)" = "gone" ] || die "a screenshot capture still runs or cannot be checked; not deleting $TEST_HOME"
+unknown="$(unknown_records | tr '\n' ' ')"
+[ -z "${unknown// /}" ] || die "cannot check the processes recorded in: $unknown; not deleting $TEST_HOME"
 
 require_owned_home
 rm -rf "$TEST_HOME"

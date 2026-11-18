@@ -57,6 +57,9 @@ CAPTURE_FILE="$RUN_DIR/capture.json"
 PROCS_DIR="$RUN_DIR/procs"
 # Set by start.sh: "fake" (fake agent homes, fake entire first on PATH) or "real".
 AGENTS_FILE="$TEST_HOME/harness-agents"
+# Real-agents mode only: a wrapper `entire` that gives the real Entire CLI (and so its reviewers
+# and judge) the user's HOME; the daemon itself keeps the isolated one.
+REAL_BIN="$TEST_HOME/real/bin"
 
 SYSTEM_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -65,37 +68,38 @@ require_owned_home() {
 }
 
 # The PATH the test daemon gets. In fake mode the fake entire comes first, so the plugin's
-# checks and reviews never reach the real Entire CLI.
+# checks and reviews never reach the real Entire CLI. In real mode the wrapper comes first, and
+# the user's PATH follows so Entire finds the claude and codex programs.
 daemon_path() {
   local base
   base="$(dirname "$NODE_BIN"):$(dirname "$PASEO_BIN"):$SYSTEM_PATH"
   if [ "${1:-fake}" = "fake" ]; then
     echo "$FAKE_DIR/bin:$base"
   else
-    echo "$base:$PATH"
+    echo "$REAL_BIN:$base:$PATH"
   fi
 }
 
 # A clean environment: nothing from the calling shell (PASEO_HOME, GIT_DIR, agent session
-# variables) reaches the test daemon or the CLI. In fake mode HOME is the isolated one and git
-# reads no user or system config; real mode keeps the real HOME, which real agents need.
+# variables) reaches the test daemon or the CLI. HOME is the isolated one in both modes, and git
+# reads no user or system config. In fake mode the agent homes are fakes in the test home; in
+# real mode they are the user's, for the plugin to read reviewers' session files and Codex's trust
+# settings (it never writes there), while only the wrapper `entire` hands the real HOME on.
 clean_env() {
   local mode="${1:-fake}"
   shift
-  local home="$ISOLATED_HOME"
-  local extra=()
-  if [ "$mode" = "fake" ]; then
-    extra+=("CLAUDE_CONFIG_DIR=$FAKE_DIR/claude-home" "CODEX_HOME=$FAKE_DIR/codex-home" "GIT_CONFIG_NOSYSTEM=1" "GIT_CONFIG_GLOBAL=/dev/null")
-  else
-    home="$REAL_HOME"
+  local agent_homes=("CLAUDE_CONFIG_DIR=$FAKE_DIR/claude-home" "CODEX_HOME=$FAKE_DIR/codex-home")
+  if [ "$mode" = "real" ]; then
+    agent_homes=("CLAUDE_CONFIG_DIR=$REAL_HOME/.claude" "CODEX_HOME=$REAL_HOME/.codex")
   fi
   env -i \
-    HOME="$home" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" SHELL=/bin/sh \
+    HOME="$ISOLATED_HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" SHELL=/bin/sh \
     LANG="${LANG:-en_US.UTF-8}" TMPDIR="$TEST_TMP" TERM="${TERM:-xterm-256color}" \
     PATH="$(daemon_path "$mode")" \
     PASEO_HOME="$TEST_HOME" \
     PASEO_NODE_ENV=development \
-    ${extra[@]+"${extra[@]}"} \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    "${agent_homes[@]}" \
     "$@"
 }
 
@@ -125,23 +129,48 @@ test_daemon_pid() {
   helper daemon-pid "$TEST_HOME" 2>/dev/null || true
 }
 
+# A process record's state: "alive <pid>", "gone" or "unknown" (verified by pid and start time).
+record_state() {
+  helper proc-state "$1" 2>/dev/null || echo unknown
+}
+
 # The running screenshot capture's pid, verified by its start time.
 capture_pid() {
-  helper proc-alive "$CAPTURE_FILE" 2>/dev/null || true
+  local state
+  state="$(record_state "$CAPTURE_FILE")"
+  case "$state" in alive\ *) echo "${state#alive }" ;; esac
+}
+
+capture_state() {
+  [ -e "$CAPTURE_FILE" ] || { echo gone; return; }
+  record_state "$CAPTURE_FILE"
+}
+
+# Records of fake review processes, one "<state> <file>" line each. Records of processes that
+# are gone are deleted; unknown ones (ps could not answer, unreadable record) are kept.
+fake_records() {
+  local record state
+  [ -d "$PROCS_DIR" ] || return 0
+  for record in "$PROCS_DIR"/*.json; do
+    [ -e "$record" ] || continue
+    state="$(record_state "$record")"
+    if [ "$state" = "gone" ]; then
+      helper remove-inside "$TEST_HOME" "$record" || echo "unknown $record"
+    else
+      echo "$state $record"
+    fi
+  done
 }
 
 # Pids of fake review processes this harness recorded and that still run (verified).
 owned_fake_pids() {
-  local record pid
-  [ -d "$PROCS_DIR" ] || return 0
-  for record in "$PROCS_DIR"/*.json; do
-    [ -e "$record" ] || continue
-    if pid="$(helper proc-alive "$record" 2>/dev/null)"; then
-      echo "$pid"
-    else
-      rm -f "$record"
-    fi
-  done
+  fake_records | awk '$1 == "alive" { print $2 }'
+}
+
+# Records whose process the harness could not check.
+unknown_records() {
+  fake_records | awk '$1 == "unknown" { print $2 }'
+  [ "$(capture_state)" != "unknown" ] || echo "$CAPTURE_FILE"
 }
 
 # Waits up to $2 seconds for every pid in $1 (space separated) to exit; prints those left.

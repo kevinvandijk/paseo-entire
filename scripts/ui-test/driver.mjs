@@ -15,8 +15,12 @@
 //   --real-timeout <min>    how long to wait for the real review (default: 30)
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { chromium } from "playwright";
+
+// The harness's guards: checked writes anchored to the test home, and process records.
+const { recordState, safeOps, writeRecord } = createRequire(import.meta.url)("./fake/harness.cjs");
 
 const env = process.env;
 const TEST_HOME = fs.realpathSync(required("PASEO_TEST_HOME"));
@@ -130,7 +134,8 @@ async function shot(view, name) {
   if (!view.phone) await view.page.mouse.move(2, view.options.viewport.height - 2);
   await sleep(500);
   const file = path.join(OUT_DIR, `${name}--${view.name}.png`);
-  await view.page.screenshot({ path: file });
+  // Checked right before writing: under the test home, no symlinked components.
+  await view.page.screenshot({ path: safeOps(TEST_HOME).target(file) });
   saved.push(file);
 }
 
@@ -196,15 +201,10 @@ async function captureAll(views, name, { chat = false } = {}) {
   log(`captured ${name}`);
 }
 
-function lstart(pid) {
-  try {
-    return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" }).trim();
-  } catch {
-    return "";
-  }
-}
-
-/** Fake `entire review` processes the fakes recorded in the test home, verified by start time. */
+/**
+ * Fake `entire review` processes the fakes recorded in the test home, verified by start time.
+ * A record that cannot be checked counts as running, so waits for an end never pass on it.
+ */
 function fakeProcesses() {
   const dir = path.join(RUN_DIR, "procs");
   let names = [];
@@ -213,16 +213,21 @@ function fakeProcesses() {
   } catch {
     return "";
   }
-  const alive = [];
+  const running = [];
   for (const name of names) {
+    const file = path.join(dir, name);
+    let role;
     try {
-      const record = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
-      if (record.role === "entire review" && record.lstart && lstart(record.pid) === record.lstart) alive.push(record.pid);
+      role = JSON.parse(fs.readFileSync(file, "utf8")).role;
     } catch {
-      // A record being written or removed.
+      // Being written or removed: checked again on the next poll.
+      continue;
     }
+    if (role !== "entire review") continue;
+    const state = recordState(file);
+    if (state.state !== "gone") running.push(state.pid ?? name);
   }
-  return alive.join(" ");
+  return running.join(" ");
 }
 
 async function waitFor(condition, timeoutMs, what) {
@@ -238,7 +243,7 @@ const reviewStarted = () => waitFor(() => fakeProcesses() !== "", 30_000, "the f
 const reviewEnded = (timeoutMs = 180_000) => waitFor(() => fakeProcesses() === "", timeoutMs, "the fake review to end");
 
 function setMode(mode) {
-  fs.writeFileSync(MODE_FILE, `${mode}\n`);
+  safeOps(TEST_HOME).write(MODE_FILE, `${mode}\n`);
 }
 
 async function startFromAgent(view) {
@@ -513,7 +518,10 @@ const STEPS = {
 
 async function realRun(views, args) {
   const [main] = views;
-  const workspace = execFileSync("git", ["-C", args.realRepo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim();
+  const workspace = execFileSync("git", ["-C", args.realRepo, "rev-parse", "--abbrev-ref", "HEAD"], {
+    encoding: "utf8",
+    env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", HOME: ISOLATED_HOME, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+  }).trim();
   log(`real run in workspace ${workspace}`);
   await Promise.all(views.map((view) => openWorkspace(view, workspace).then(() => openPanel(view))));
   const setup = panel(main).getByText("Set up this repository", { exact: true }).last();
@@ -552,21 +560,16 @@ async function verifyTestDaemon() {
 
 /** Records this capture (pid and start time) for stop.sh and remove.sh; refuses a second one. */
 function registerCapture() {
-  try {
-    const record = JSON.parse(fs.readFileSync(CAPTURE_FILE, "utf8"));
-    if (record.pid !== process.pid && record.lstart && lstart(record.pid) === record.lstart) {
-      throw new Error(`another capture is running (pid ${record.pid})`);
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("another capture")) throw error;
-  }
-  fs.mkdirSync(RUN_DIR, { recursive: true });
-  fs.writeFileSync(CAPTURE_FILE, `${JSON.stringify({ pid: process.pid, lstart: lstart(process.pid), role: "capture" })}\n`);
+  const previous = recordState(CAPTURE_FILE);
+  if (previous.state === "alive" && previous.pid !== process.pid) throw new Error(`another capture is running (pid ${previous.pid})`);
+  if (previous.state === "unknown") throw new Error(`cannot check the capture recorded in ${CAPTURE_FILE}`);
+  // Throws when the start time cannot be read or the path is not safe: no capture without a record.
+  writeRecord(TEST_HOME, CAPTURE_FILE, process.pid, "capture");
   process.on("exit", () => {
     try {
-      if (JSON.parse(fs.readFileSync(CAPTURE_FILE, "utf8")).pid === process.pid) fs.rmSync(CAPTURE_FILE, { force: true });
+      if (JSON.parse(fs.readFileSync(CAPTURE_FILE, "utf8")).pid === process.pid) safeOps(TEST_HOME).remove(CAPTURE_FILE);
     } catch {
-      // Already gone.
+      // Already gone, or left for stop.sh, which tells a gone process from a running one.
     }
   });
 }
@@ -575,7 +578,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   await verifyTestDaemon();
   registerCapture();
-  fs.mkdirSync(OUT_DIR, { recursive: true });
+  safeOps(TEST_HOME).mkdir(OUT_DIR);
   const browser = await chromium.launch();
   // stop.sh sends SIGTERM: close the browser, then exit.
   for (const signal of ["SIGTERM", "SIGINT"]) {
@@ -603,7 +606,10 @@ async function main() {
     if (args.realRepo) await realRun(views, args);
   } catch (error) {
     for (const view of views) {
-      await view.page.screenshot({ path: path.join(OUT_DIR, `zz-error--${view.name}.png`) }).catch(() => {});
+      const file = path.join(OUT_DIR, `zz-error--${view.name}.png`);
+      await Promise.resolve()
+        .then(() => view.page.screenshot({ path: safeOps(TEST_HOME).target(file) }))
+        .catch(() => {});
     }
     throw error;
   } finally {

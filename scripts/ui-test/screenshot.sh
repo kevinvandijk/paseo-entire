@@ -35,18 +35,13 @@ fi
 # A full run starts from an unconfigured repository: clear the plugin's settings and run history
 # in the test daemon, and the scratch repository's review files.
 if [ $# -eq 0 ]; then
-  # Each path is checked to lie inside the test home (or its fixtures) before it is deleted.
-  remove_inside() {
-    local base="$1" target="$2"
-    helper inside "$target" "$base" || die "refusing to delete $target"
-    rm -rf "$target"
-  }
-  remove_inside "$TEST_HOME/plugin-settings" "$TEST_HOME/plugin-settings/$PLUGIN_ID/repos.json"
-  for name in review-gate entire-review entire-sessions; do remove_inside "$FIXTURES_DIR" "$FIXTURE_REPO/.git/$name"; done
-  remove_inside "$FAKE_DIR" "$FAKE_DIR/claude-home/projects"
-  remove_inside "$FAKE_DIR" "$FAKE_DIR/codex-home/sessions"
-  helper inside "$SCREENS_DIR" "$TEST_HOME" || die "refusing to clear $SCREENS_DIR"
-  find "$SCREENS_DIR" -maxdepth 1 -type f -name '*.png' -delete
+  # Each deletion is anchored to the canonical test home (no symlinked path components).
+  remove_inside() { helper remove-inside "$TEST_HOME" "$1" || die "refusing to delete $1"; }
+  remove_inside "$TEST_HOME/plugin-settings/$PLUGIN_ID/repos.json"
+  for name in review-gate entire-review entire-sessions; do remove_inside "$FIXTURE_REPO/.git/$name"; done
+  remove_inside "$FAKE_DIR/claude-home/projects"
+  remove_inside "$FAKE_DIR/codex-home/sessions"
+  remove_inside "$SCREENS_DIR"
   ptest plugin reload "$PLUGIN_ID" >/dev/null
   # A new agent, so its chat holds only this run's timeline rows.
   ptest agent delete --cwd "$FIXTURE_REPO" >/dev/null 2>&1 || true
@@ -55,7 +50,7 @@ if [ $# -eq 0 ]; then
   echo "Reset the test plugin's settings and history, and the example agent."
 fi
 
-mkdir -p "$SCREENS_DIR" "$RUN_DIR"
+helper safe-mkdir "$TEST_HOME" "$SCREENS_DIR" "$RUN_DIR"
 # The driver records itself in run/capture.json (pid and start time) for stop.sh and remove.sh.
 PASEO_TEST_HOME="$TEST_HOME" PASEO_TEST_PORT="$TEST_PORT" PASEO_TEST_PLUGIN_ID="$PLUGIN_ID" \
   UI_TEST_FIXTURE_REPO="$FIXTURE_REPO" UI_TEST_SCREENS="$SCREENS_DIR" UI_TEST_ISOLATED_HOME="$ISOLATED_HOME" \

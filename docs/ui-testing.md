@@ -33,9 +33,15 @@ The test daemon never touches a regular Paseo setup or your agent folders:
 - The daemon's `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point to fake folders in the test home, and
   the fake `entire` comes first on its `PATH`, so the plugin reads and runs only fakes.
 - The plugin is installed from this working copy under its own id, `paseo-entire-ui-test`.
+- Every file the harness creates, changes or deletes is checked right before: it must lie under
+  the canonical test home, and no existing path component below it (the file included) may be a
+  symlink. A symlinked `plugin-settings`, agent home or `run/procs` cannot redirect a write or a
+  deletion elsewhere.
 - Processes are tracked, not searched for: the fakes and the screenshot driver record their pid
-  and start time in `<test home>/run/`, and `stop.sh` signals only processes whose recorded start
-  time still matches.
+  and start time (as `ps` prints it with `LC_ALL=C TZ=UTC`) in `<test home>/run/`; a process that
+  cannot be recorded does not run. `stop.sh` signals only a process whose start time still matches,
+  checked again right before each signal. A record that cannot be checked is kept and reported,
+  and `remove.sh` refuses to delete anything while one exists.
 
 ## Requirements
 
@@ -118,9 +124,9 @@ from Entire's manifest), `slow` (about a minute of reviewing, half a minute of j
 
 ## A real review
 
-To check the UI with real Entire output once, restart the daemon with the real `HOME`, `PATH`
-and agent homes, and pass a checkout that has Entire set up. This is the one mode that uses
-your own setup on purpose:
+To check the UI with real Entire output once, restart the daemon in real-agents mode and pass a
+checkout that has Entire set up. This is the one mode that uses your own setup on purpose, and
+only where a real review needs it:
 
 ```bash
 scripts/ui-test/stop.sh && scripts/ui-test/start.sh --real-agents
@@ -129,12 +135,24 @@ scripts/ui-test/screenshot.sh --views desktop-light,phone-light \
 ```
 
 This adds the checkout as a project in the test daemon, sets it up in profile mode and starts
-one review from the panel, screenshotting it until it ends (`real-*.png`). The reviewers are
-real: they use your Claude Code and Codex accounts, write their usual session files under
-`~/.claude` and `~/.codex`, and Entire writes its hooks and metadata in that checkout. With the
-real `HOME`, Paseo's start-up skill check also looks at your agent folders (it only repairs
-skills that differ from its bundle). Restart with `start.sh` (no flag) before the scripted
-states again.
+one review from the panel, screenshotting it until it ends (`real-*.png`). What real-agents mode
+shares with your setup, exactly:
+
+- The daemon keeps the isolated `HOME` (`<test home>/home`) and git without user or system
+  config, as in the default mode; Paseo's own start-up work never sees your home folder.
+- Its `PATH` starts with `<test home>/real/bin`, then the harness's tools, then your `PATH`, so
+  Entire finds the `claude` and `codex` programs.
+- `<test home>/real/bin/entire`, written by `start.sh`, runs your Entire CLI with your `HOME`
+  and without the harness's git and agent-home overrides. Only processes started through it get
+  your setup: the review (`entire review`, its reviewers and its judge) and the plugin's Entire
+  checks (`entire version`, `entire status`, `entire review --list`, `entire session list`). The
+  reviewers use your Claude Code and Codex accounts and write their usual session files under
+  `~/.claude` and `~/.codex`; Entire writes its hooks and metadata in the checkout.
+- The daemon's `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point to `~/.claude` and `~/.codex`, for the
+  plugin to read the reviewers' session files (live activity) and Codex's trust settings. It
+  never writes there.
+
+Restart with `start.sh` (no flag) before the scripted states again.
 
 ## What it creates
 
@@ -143,7 +161,7 @@ states again.
   `daemon-keypair.json`, `local-credential`, `cli-client-id`, `agents/`, `projects/`,
   `creations/`, `schedules/`, `runtime/`, `terminal-worker/`, `models/`, `plugin-settings/`), the
   isolated `home/`, `tmp/`, `run/` (process records), `harness-agents`, `fake/` (with `lib/`),
-  `fixtures/acme-api/` and `screens/`.
+  `real/bin/entire` (real-agents mode only), `fixtures/acme-api/` and `screens/`.
 - Processes: the test daemon ("Paseo Supervisor" and "Paseo Daemon" with their workers and the
   plugin's subprocess), fake review processes from `<test home>/fake/` while a review runs, and
   a headless Chromium while `screenshot.sh` runs.

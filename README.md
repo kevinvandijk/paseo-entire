@@ -5,6 +5,8 @@ Paseo, follows the reviewers live, and brings the verdict and findings back into
 review with `/entire-review` or the Command Center, watch it in a workspace panel and in the
 agent's chat, send the findings to an agent, and see reviews started outside Paseo.
 
+![A finished Entire review in the panel and in the agent's chat](assets/screenshot-review-done.png)
+
 [OVERVIEW.md](OVERVIEW.md) is the user-facing description shown in Paseo: setup, what the plugin
 runs and reads, where data goes, and the side effects that come from Entire.
 

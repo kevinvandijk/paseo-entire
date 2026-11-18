@@ -22,6 +22,9 @@
   "files": [
     "paseo-plugin.json",
     "assets/icon.png",
+    "assets/screenshot-review-done.png",
+    "assets/screenshot-reviewing-dark.png",
+    "assets/screenshot-review-done-dark.png",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
     "index.client.tsx",

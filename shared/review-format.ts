@@ -88,7 +88,8 @@ export function isVerdictText(text: string): boolean {
 
 /**
  * Splits Entire's judge line `verdict — summary` (an em dash with spaces) into its parts. Only a
- * known verdict before the dash counts as one: any other line is kept as written, dash included.
+ * known verdict before the dash counts as one: any other line is kept whole, dash included (only
+ * its first letter is capitalized).
  */
 export function splitJudgeLine(line: string): { verdict?: string; summary?: string } {
   const trimmed = line.trim();
@@ -98,7 +99,7 @@ export function splitJudgeLine(line: string): { verdict?: string; summary?: stri
     return { verdict: trimmed.slice(0, separator).trim(), ...(summary ? { summary: capitalize(summary) } : {}) };
   }
   if (isVerdictText(trimmed)) return { verdict: trimmed };
-  return { verdict: leadingVerdict(trimmed), ...(trimmed ? { summary: trimmed } : {}) };
+  return { verdict: leadingVerdict(trimmed), ...(trimmed ? { summary: capitalize(trimmed) } : {}) };
 }
 
 /**

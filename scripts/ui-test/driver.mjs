@@ -1,0 +1,525 @@
+// Drives the test daemon's web UI with Playwright and screenshots every state of the plugin, at
+// desktop and phone width, in light and dark theme. Run it through screenshot.sh, which checks
+// the test daemon and passes the settings below. Four browser contexts watch the same workspace,
+// so one scripted review is captured in all of them at the same moment.
+//
+// Environment (set by screenshot.sh): PASEO_TEST_HOME, PASEO_TEST_PORT, PASEO_TEST_PLUGIN_ID,
+// UI_TEST_FIXTURE_REPO, UI_TEST_SCREENS.
+// Options:
+//   --states a,b,...        only these states (default: all fake states, in order; none with
+//                           --real-repo)
+//   --views a,b,...         only these views (desktop-light, desktop-dark, phone-light, phone-dark)
+//   --real-repo <path>      also run one real Entire review in that checkout (profile mode); the
+//                           daemon must run with --real-agents and the path must be a project
+//   --profile <name>        the Entire profile for --real-repo (default: review)
+//   --real-timeout <min>    how long to wait for the real review (default: 30)
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { chromium } from "playwright";
+
+const env = process.env;
+const TEST_HOME = required("PASEO_TEST_HOME");
+const BASE_URL = `http://127.0.0.1:${env.PASEO_TEST_PORT || "6871"}`;
+const PLUGIN_ID = env.PASEO_TEST_PLUGIN_ID || "paseo-entire-ui-test";
+const FIXTURE_REPO = required("UI_TEST_FIXTURE_REPO");
+const OUT_DIR = env.UI_TEST_SCREENS || path.join(TEST_HOME, "screens");
+const FAKE_DIR = path.join(TEST_HOME, "fake");
+const MODE_FILE = path.join(FAKE_DIR, "mode");
+const WORKSPACE = "feature/parser";
+const PANEL_TAB = `workspace-tab-plugin_workspace_${PLUGIN_ID.length}_${PLUGIN_ID}_7_reviews`;
+const PANEL_MENU_ITEM = `workspace-new-tab-menu-plugin:${PLUGIN_ID}:reviews`;
+
+const ALL_VIEWS = [
+  { name: "desktop-light", phone: false, options: { viewport: { width: 1440, height: 900 }, colorScheme: "light" } },
+  { name: "desktop-dark", phone: false, options: { viewport: { width: 1440, height: 900 }, colorScheme: "dark" } },
+  {
+    name: "phone-light",
+    phone: true,
+    options: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: "light" },
+  },
+  {
+    name: "phone-dark",
+    phone: true,
+    options: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: "dark" },
+  },
+];
+
+const FAKE_STATES = [
+  "panel-setup",
+  "settings",
+  "panel-ready",
+  "reviewing",
+  "judging",
+  "complete",
+  "timeline-details",
+  "send-findings",
+  "reviewer-failed",
+  "reviewer-unrecorded",
+  "stop",
+  "outside-paseo",
+  "history",
+];
+
+function required(name) {
+  if (!env[name]) throw new Error(`${name} is not set; run scripts/ui-test/screenshot.sh`);
+  return env[name];
+}
+
+function parseArgs(argv) {
+  const args = { states: undefined, views: ALL_VIEWS.map((view) => view.name), profile: "review", realTimeoutMin: 30 };
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    const value = () => {
+      index += 1;
+      if (argv[index] === undefined) throw new Error(`${flag} needs a value`);
+      return argv[index];
+    };
+    if (flag === "--states") args.states = value().split(",");
+    else if (flag === "--views") args.views = value().split(",");
+    else if (flag === "--real-repo") args.realRepo = path.resolve(value());
+    else if (flag === "--profile") args.profile = value();
+    else if (flag === "--real-timeout") args.realTimeoutMin = Number(value());
+    else throw new Error(`unknown option ${flag}`);
+  }
+  args.states ??= args.realRepo ? [] : FAKE_STATES;
+  return args;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const log = (...parts) => console.log(`[${new Date().toISOString().slice(11, 19)}]`, ...parts);
+const saved = [];
+/** UI problems found on the way: the run goes on and reports them at the end. */
+const problems = [];
+
+function problem(view, state, message) {
+  problems.push(`${state} (${view.name}): ${message}`);
+  log(`PROBLEM ${state} (${view.name}): ${message}`);
+}
+
+/** After Paseo's "ran into a problem" screen, reload and go back to the panel. */
+async function recover(view, state) {
+  const crash = view.page.getByText("Paseo ran into a problem.", { exact: true }).first();
+  if (!(await isVisible(crash))) return false;
+  const details = await view.page.locator("body").innerText().catch(() => "");
+  const message = /Message: (.*)/.exec(details)?.[1] ?? "the app crashed";
+  problem(view, state, `the app crashed: ${message}`);
+  await openWorkspace(view);
+  await openPanel(view);
+  return true;
+}
+
+function visible(page, testId) {
+  return page.getByTestId(testId).locator("visible=true").first();
+}
+
+function panel(view) {
+  return visible(view.page, "workspace-explorer-sidebar");
+}
+
+async function isVisible(locator) {
+  return locator.isVisible().catch(() => false);
+}
+
+async function shot(view, name) {
+  if (!view.phone) await view.page.mouse.move(2, view.options.viewport.height - 2);
+  await sleep(500);
+  const file = path.join(OUT_DIR, `${name}--${view.name}.png`);
+  await view.page.screenshot({ path: file });
+  saved.push(file);
+}
+
+async function openWorkspace(view, workspace = WORKSPACE) {
+  const { page } = view;
+  await page.goto(`${BASE_URL}/`, { waitUntil: "domcontentloaded" });
+  const row = page.locator('[data-testid^="sidebar-workspace-row-"]').filter({ hasText: workspace }).locator("visible=true").first();
+  if (view.phone) {
+    // The app may reopen the last workspace; otherwise pick it from the menu.
+    const menu = visible(page, "menu-button");
+    await menu.waitFor({ timeout: 30_000 });
+    await sleep(1_000);
+    const title = visible(page, "workspace-header-title");
+    if (!((await isVisible(title)) && (await title.innerText()).trim() === workspace)) {
+      await menu.click();
+      await row.click({ timeout: 30_000 });
+    }
+  } else {
+    await row.click({ timeout: 30_000 });
+  }
+  await visible(page, "workspace-explorer-toggle").waitFor({ timeout: 30_000 });
+  // Paseo's own "set up worktree scripts" hint is not part of this plugin.
+  const dismiss = page.locator('[data-testid^="worktree-setup-callout-"][data-testid$="-dismiss"]').locator("visible=true").first();
+  if (await isVisible(dismiss)) await dismiss.click();
+}
+
+async function openPanel(view) {
+  const { page } = view;
+  if (!(await isVisible(panel(view)))) {
+    await visible(page, "workspace-explorer-toggle").click();
+    await panel(view).waitFor({ timeout: 15_000 });
+  }
+  const tab = visible(page, PANEL_TAB);
+  if (await isVisible(tab)) {
+    await tab.click();
+  } else {
+    await panel(view).getByTestId("workspace-new-tab-button").click();
+    await visible(page, PANEL_MENU_ITEM).click();
+  }
+  await panel(view).getByText("Entire Reviews", { exact: true }).last().waitFor({ timeout: 15_000 });
+}
+
+/** On a phone the explorer covers the chat: close it to see the agent's timeline. */
+async function showChat(view) {
+  if (view.phone && (await isVisible(panel(view)))) {
+    await panel(view).getByTestId("workspace-explorer-toggle").click();
+    await sleep(600);
+  }
+}
+
+/** Screenshots the panel in every view, and the agent chat too where it is not beside it. */
+async function captureAll(views, name, { chat = false } = {}) {
+  await Promise.all(
+    views.map(async (view) => {
+      await shot(view, name);
+      if (chat && view.phone) {
+        await showChat(view);
+        await shot(view, `${name}-chat`);
+        await openPanel(view);
+      }
+    }),
+  );
+  log(`captured ${name}`);
+}
+
+function fakeProcesses() {
+  try {
+    return execFileSync("pgrep", ["-f", `${FAKE_DIR}/bin/entire review`], { encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+async function waitFor(condition, timeoutMs, what) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await sleep(500);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+const reviewStarted = () => waitFor(() => fakeProcesses() !== "", 30_000, "the fake review to start");
+const reviewEnded = (timeoutMs = 180_000) => waitFor(() => fakeProcesses() === "", timeoutMs, "the fake review to end");
+
+function setMode(mode) {
+  fs.writeFileSync(MODE_FILE, `${mode}\n`);
+}
+
+async function startFromAgent(view) {
+  const { page } = view;
+  await showChat(view);
+  const input = page.getByLabel("Message agent...").locator("visible=true").first();
+  await input.click();
+  await input.pressSequentially("/entire-review", { delay: 20 });
+  await sleep(800);
+  await page.keyboard.press("Enter");
+  await sleep(300);
+  if ((await input.inputValue()).trim().startsWith("/entire-review")) await page.keyboard.press("Enter");
+}
+
+async function startFromPanel(view) {
+  await panel(view).getByText("Start review", { exact: true }).last().click();
+}
+
+async function waitPanelText(views, text, timeoutMs) {
+  await Promise.all(views.map((view) => panel(view).getByText(text).first().waitFor({ timeout: timeoutMs })));
+}
+
+async function fillRepoForm(view, fields) {
+  const { page } = view;
+  if (fields.mode === "command") {
+    await page.getByRole("button", { name: /^Runs:/ }).locator("visible=true").first().click();
+    await page.getByText("Custom command", { exact: true }).locator("visible=true").last().click();
+    await page.getByLabel("Command", { exact: true }).locator("visible=true").first().fill(fields.command);
+  } else {
+    await page.getByLabel("Profile", { exact: true }).locator("visible=true").first().fill(fields.profile);
+  }
+  if (fields.statusCommand) {
+    await page.getByLabel("Status command (optional)").locator("visible=true").first().fill(fields.statusCommand);
+  }
+  if (fields.markerFile) {
+    await page.getByLabel("Round running marker (optional)").locator("visible=true").first().fill(fields.markerFile);
+  }
+  await sleep(800);
+}
+
+async function saveRepoForm(view) {
+  const { page } = view;
+  await page.getByRole("button", { name: "Save", exact: true }).locator("visible=true").first().click();
+  const saved = page.getByText("Saved", { exact: true }).first();
+  const error = page.getByText(/Not saved|could not be saved|Invalid input/).first();
+  await Promise.race([saved.waitFor({ timeout: 20_000 }), error.waitFor({ timeout: 20_000 }).then(async () => {
+    throw new Error(`saving the settings failed: ${await error.innerText()}`);
+  })]);
+}
+
+const fakeForm = {
+  mode: "command",
+  command: `${FAKE_DIR}/bin/review-gate run`,
+  statusCommand: `${FAKE_DIR}/bin/review-gate status`,
+  markerFile: "review-gate/lock",
+};
+
+/** The fake states, in order; each leaves the UI where the next one starts. */
+const STEPS = {
+  async "panel-setup"(views) {
+    await captureAll(views, "01-panel-setup");
+  },
+
+  async settings(views, [main, ...others]) {
+    await Promise.all(
+      views.map(async (view) => {
+        await panel(view).getByText("Set up this repository", { exact: true }).last().click();
+        await view.page.getByLabel("Main checkout").locator("visible=true").first().waitFor({ timeout: 15_000 });
+        await view.page.getByText(/^Found: /).first().waitFor({ timeout: 15_000 });
+        await fillRepoForm(view, fakeForm);
+      }),
+    );
+    await captureAll(views, "02-settings-form");
+    await saveRepoForm(main);
+    for (const view of others) {
+      await view.page.getByRole("button", { name: "Cancel", exact: true }).locator("visible=true").first().click();
+    }
+    // The label is the remote's owner/name, or the folder name while an older lookup is cached.
+    await Promise.all(views.map((view) => view.page.getByText(/^acme[-/]api$/).locator("visible=true").first().waitFor({ timeout: 20_000 })));
+    await captureAll(views, "03-settings-list");
+    await Promise.all(views.map(async (view) => {
+      await openWorkspace(view);
+      await openPanel(view);
+    }));
+  },
+
+  async "panel-ready"(views) {
+    await waitPanelText(views, /^Ready/, 60_000);
+    await waitPanelText(views, "Gate status", 30_000);
+    await captureAll(views, "04-panel-ready");
+  },
+
+  async reviewing(views, [main]) {
+    setMode("slow");
+    await startFromAgent(main);
+    await reviewStarted();
+    if (!main.phone) await openPanel(main);
+    await waitPanelText(views, /reviewers working/, 30_000);
+    await sleep(14_000);
+    await captureAll(views, "05-reviewing", { chat: true });
+  },
+
+  async judging(views) {
+    await waitPanelText(views, /is combining the reviews/, 120_000);
+    await sleep(3_000);
+    await captureAll(views, "06-judging", { chat: true });
+  },
+
+  async complete(views) {
+    await reviewEnded();
+    await waitPanelText(views, /Review complete/, 60_000);
+    await sleep(2_000);
+    await captureAll(views, "07-complete", { chat: true });
+  },
+
+  async "timeline-details"(views) {
+    await Promise.all(
+      views.map(async (view) => {
+        await showChat(view);
+        const chat = visible(view.page, "agent-chat-scroll");
+        // The row's label ends with "Show details" or "Hide details".
+        await chat.getByRole("button", { name: /Show details$/ }).last().click();
+        await sleep(800);
+        await shot(view, "08-timeline-details");
+        await chat.getByRole("button", { name: /Hide details$/ }).last().click();
+        if (view.phone) await openPanel(view);
+      }),
+    );
+    log("captured 08-timeline-details");
+  },
+
+  async "send-findings"(views) {
+    await Promise.all(
+      views.map(async (view) => {
+        await panel(view).getByText("Send findings to agent", { exact: true }).last().click();
+        const opened = await view.page
+          .getByText("Send findings to an agent", { exact: true })
+          .locator("visible=true")
+          .first()
+          .waitFor({ timeout: 15_000 })
+          .then(() => true, () => false);
+        await sleep(1_500);
+        await shot(view, "09-send-findings");
+        if (opened) {
+          await view.page.getByRole("button", { name: "Cancel", exact: true }).locator("visible=true").last().click();
+        } else if (!(await recover(view, "send-findings"))) {
+          problem(view, "send-findings", "the dialog did not open");
+        }
+      }),
+    );
+    log("captured 09-send-findings");
+  },
+
+  async "reviewer-failed"(views, [main]) {
+    setMode("fail");
+    await startFromPanel(main);
+    await reviewStarted();
+    await reviewEnded();
+    await sleep(4_000);
+    await captureAll(views, "10-reviewer-failed");
+  },
+
+  async "reviewer-unrecorded"(views, [main]) {
+    setMode("unrecorded");
+    await startFromPanel(main);
+    await reviewStarted();
+    await reviewEnded();
+    await sleep(4_000);
+    await captureAll(views, "11-reviewer-unrecorded");
+  },
+
+  async stop(views, [main]) {
+    setMode("hang");
+    await startFromPanel(main);
+    await reviewStarted();
+    await waitPanelText(views, /reviewers working/, 30_000);
+    await sleep(6_000);
+    await captureAll(views, "12-hang-running");
+    // The confirmation in every view; only the first one confirms, the others keep running.
+    await Promise.all(
+      views.map(async (view) => {
+        await panel(view).getByText("Stop", { exact: true }).last().click();
+        const opened = await view.page
+          .getByText("Stop this review?", { exact: true })
+          .locator("visible=true")
+          .first()
+          .waitFor({ timeout: 10_000 })
+          .then(() => true, () => false);
+        await sleep(800);
+        await shot(view, "13-stop-confirm");
+        if (!opened && !(await recover(view, "stop-confirm"))) problem(view, "stop-confirm", "the confirmation did not open");
+        if (opened && view !== main) {
+          await view.page.getByRole("button", { name: "Keep running", exact: true }).locator("visible=true").last().click();
+        }
+      }),
+    );
+    log("captured 13-stop-confirm");
+    if (!(await isVisible(main.page.getByText("Stop this review?", { exact: true }).locator("visible=true").first()))) {
+      await panel(main).getByText("Stop", { exact: true }).last().click();
+    }
+    await main.page.getByRole("button", { name: "Stop review", exact: true }).locator("visible=true").last().click();
+    await reviewEnded(60_000);
+    await waitPanelText(views, /Review stopped/, 30_000);
+    await sleep(2_000);
+    await captureAll(views, "14-stopped");
+  },
+
+  async "outside-paseo"(views) {
+    setMode("success");
+    const child = spawn(path.join(FAKE_DIR, "bin", "review-gate"), ["run"], {
+      cwd: FIXTURE_REPO,
+      env: {
+        HOME: env.HOME,
+        PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`,
+        TMPDIR: path.join(TEST_HOME, "tmp"),
+        CLAUDE_CONFIG_DIR: path.join(FAKE_DIR, "claude-home"),
+        CODEX_HOME: path.join(FAKE_DIR, "codex-home"),
+      },
+      stdio: "ignore",
+    });
+    await reviewStarted();
+    await waitPanelText(views, "Outside Paseo", 60_000);
+    await sleep(3_000);
+    await captureAll(views, "15-outside-paseo");
+    await new Promise((resolve) => child.on("exit", resolve));
+    await sleep(6_000);
+    await captureAll(views, "16-outside-paseo-done");
+  },
+
+  async history(views) {
+    await Promise.all(
+      views.map(async (view) => {
+        await panel(view).getByText("History", { exact: true }).last().scrollIntoViewIfNeeded();
+        await sleep(500);
+      }),
+    );
+    await captureAll(views, "17-history");
+  },
+};
+
+async function realRun(views, args) {
+  const [main] = views;
+  const workspace = execFileSync("git", ["-C", args.realRepo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim();
+  log(`real run in workspace ${workspace}`);
+  await Promise.all(views.map((view) => openWorkspace(view, workspace).then(() => openPanel(view))));
+  const setup = panel(main).getByText("Set up this repository", { exact: true }).last();
+  if (await isVisible(setup)) {
+    await setup.click();
+    await main.page.getByText(/^Found: /).first().waitFor({ timeout: 15_000 });
+    await fillRepoForm(main, { mode: "profile", profile: args.profile });
+    await saveRepoForm(main);
+    await openWorkspace(main, workspace);
+    await openPanel(main);
+  }
+  await waitPanelText(views, /^Ready|^Cannot start/, 120_000);
+  await captureAll(views, "real-01-ready");
+  await startFromPanel(main);
+  const deadline = Date.now() + args.realTimeoutMin * 60_000;
+  let index = 0;
+  while (Date.now() < deadline) {
+    await sleep(index === 0 ? 30_000 : 60_000);
+    index += 1;
+    const done = await isVisible(panel(main).getByText(/^Review (complete|failed|stopped)/).first());
+    await captureAll(views, done ? "real-03-finished" : `real-02-running-${String(index).padStart(2, "0")}`);
+    if (done) return;
+  }
+  log("the real review did not finish in time; it keeps running in the test daemon");
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  const browser = await chromium.launch();
+  const views = [];
+  try {
+    for (const spec of ALL_VIEWS.filter((view) => args.views.includes(view.name))) {
+      const context = await browser.newContext(spec.options);
+      const page = await context.newPage();
+      views.push({ ...spec, context, page });
+    }
+    if (views.length === 0) throw new Error("no views selected");
+    log(`opening ${views.map((view) => view.name).join(", ")}`);
+    if (args.states.length > 0) await Promise.all(views.map((view) => openWorkspace(view).then(() => openPanel(view))));
+    for (const state of args.states) {
+      const step = STEPS[state];
+      if (!step) throw new Error(`unknown state ${state}; known: ${FAKE_STATES.join(", ")}`);
+      log(`state ${state}`);
+      await step(views, views);
+    }
+    if (args.realRepo) await realRun(views, args);
+  } catch (error) {
+    for (const view of views) {
+      await view.page.screenshot({ path: path.join(OUT_DIR, `zz-error--${view.name}.png`) }).catch(() => {});
+    }
+    throw error;
+  } finally {
+    setMode("success");
+    await browser.close();
+  }
+  console.log(`\n${saved.length} screenshots in ${OUT_DIR}`);
+  if (problems.length > 0) {
+    console.log(`\n${problems.length} UI problem(s):\n${problems.map((line) => `  - ${line}`).join("\n")}`);
+    process.exitCode = 2;
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

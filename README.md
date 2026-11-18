@@ -45,6 +45,10 @@ paseo plugin logs paseo-entire-dev
 In Paseo worktrees the same commands are scripts in `paseo.json` (`dev-install`, `dev-reload`,
 `dev-logs`, `typecheck`, `test`, `check-client`).
 
+To test the UI without touching your own Paseo setup, `scripts/ui-test/` runs an isolated test
+daemon with scripted reviews and screenshots every state headlessly; see
+[docs/ui-testing.md](docs/ui-testing.md).
+
 ## Layout
 
 - `index.client.tsx`, `client/`: app side. The workspace panel (`client/panel/`), the settings

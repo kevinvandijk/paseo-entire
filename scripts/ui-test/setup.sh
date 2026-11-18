@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Creates the isolated test setup: the test home and its config, the fake Entire CLI and agents,
+# a scratch git repository, then starts the test daemon and installs this working copy as a
+# plugin there. Safe to run again; existing pieces are kept.
+#
+# Usage: scripts/ui-test/setup.sh
+source "$(dirname "$0")/common.sh"
+
+mkdir -p "$TEST_HOME" "$TEST_TMP" "$FAKE_DIR/bin" "$FAKE_DIR/agents" "$FAKE_DIR/claude-home" "$FAKE_DIR/codex-home" "$FIXTURES_DIR" "$SCREENS_DIR"
+chmod 700 "$TEST_HOME"
+
+# Daemon config: loopback only, bundled web UI, plugins on, relay off, no agent providers that
+# start real CLIs (only Paseo's development "mock" provider, enabled by PASEO_NODE_ENV).
+if [ ! -f "$TEST_HOME/config.json" ]; then
+  cat >"$TEST_HOME/config.json" <<JSON
+{
+  "version": 1,
+  "daemon": {
+    "listen": "127.0.0.1:$TEST_PORT",
+    "relay": { "enabled": false },
+    "mcp": { "injectIntoAgents": false },
+    "browserTools": { "enabled": false }
+  },
+  "features": { "webUi": { "enabled": true } },
+  "pluginsEnabled": true,
+  "agents": {
+    "providers": {
+      "claude": { "enabled": false },
+      "codex": { "enabled": false },
+      "copilot": { "enabled": false },
+      "opencode": { "enabled": false },
+      "pi": { "enabled": false },
+      "omp": { "enabled": false },
+      "mock-slow": { "enabled": false }
+    }
+  }
+}
+JSON
+  echo "Wrote $TEST_HOME/config.json (listen 127.0.0.1:$TEST_PORT)"
+fi
+
+# Fakes: copied (not linked) so their process names are entire, claude and codex.
+install -m 755 "$HARNESS_DIR/fake/entire.cjs" "$FAKE_DIR/bin/entire"
+install -m 755 "$HARNESS_DIR/fake/review-gate.cjs" "$FAKE_DIR/bin/review-gate"
+install -m 755 "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/claude"
+install -m 755 "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/codex"
+[ -f "$MODE_FILE" ] || echo success >"$MODE_FILE"
+
+# Scratch repository: a main branch and a feature branch with a change to review.
+if [ ! -d "$FIXTURE_REPO/.git" ]; then
+  mkdir -p "$FIXTURE_REPO/src" "$FIXTURE_REPO/test"
+  g() { git -C "$FIXTURE_REPO" -c user.name="UI test" -c user.email="ui-test@example.com" -c commit.gpgsign=false "$@"; }
+  g init -q -b main
+  printf '# acme/api\n\nA scratch repository for the Entire Reviews UI tests.\n' >"$FIXTURE_REPO/README.md"
+  printf 'export function parseList(input: string): string[] {\n  return input.split(",");\n}\n' >"$FIXTURE_REPO/src/parser.ts"
+  mkdir -p "$FIXTURE_REPO/.entire"
+  printf '{\n  "review_profiles": {\n    "fake": { "reviewers": ["claude-code:model-a", "codex:model-b"] },\n    "quick": { "reviewers": ["claude-code:model-a"] }\n  }\n}\n' >"$FIXTURE_REPO/.entire/settings.json"
+  g add -A && g commit -q -m "Initial commit"
+  # Gives the repository the label acme/api; the .invalid host can never be reached.
+  g remote add origin https://example.invalid/acme/api.git
+  g switch -q -c feature/parser
+  printf 'export function parseList(input: string): string[] | undefined {\n  if (!input) return undefined;\n  return input.split(",").map((item) => item.trim());\n}\n' >"$FIXTURE_REPO/src/parser.ts"
+  printf 'import { parseList } from "../src/parser";\n\nconsole.assert(parseList("a, b").length === 2);\n' >"$FIXTURE_REPO/test/parser.test.ts"
+  g add -A && g commit -q -m "Trim list items"
+  echo "Created the scratch repository $FIXTURE_REPO"
+fi
+
+"$HARNESS_DIR/start.sh"
+
+if ! ptest plugin ls --json 2>/dev/null | grep -q "\"$PLUGIN_ID\""; then
+  ptest plugin install "$REPO_DIR" --id "$PLUGIN_ID"
+fi
+
+if ! ptest project ls --json 2>/dev/null | grep -q "$FIXTURE_REPO"; then
+  ptest project create "$FIXTURE_REPO" >/dev/null
+  echo "Added the project $FIXTURE_REPO"
+fi
+
+if ! ptest agent ls --json 2>/dev/null | grep -q '"Example agent"'; then
+  start_example_agent
+  echo "Started the mock agent \"Example agent\""
+fi
+
+echo
+"$HARNESS_DIR/status.sh"

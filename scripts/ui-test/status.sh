@@ -1,19 +1,33 @@
 #!/usr/bin/env bash
-# Shows the test daemon's state, its plugin and where things are.
+# Shows the test daemon's state, its plugin and where things are. Read only.
 #
 # Usage: scripts/ui-test/status.sh
 source "$(dirname "$0")/common.sh"
 
 echo "Test home:   $TEST_HOME"
+if ! helper marker-check "$TEST_HOME" >/dev/null 2>&1; then
+  echo "Setup:       none (run scripts/ui-test/setup.sh)"
+  exit 0
+fi
 pid="$(test_daemon_pid)"
 if [ -z "$pid" ]; then
   echo "Daemon:      not running"
-  exit 0
+else
+  echo "Daemon:      running, pid $pid, $(current_agents_mode) agents"
+  if helper identity "$TEST_PORT" "$TEST_HOME" 2>/dev/null; then
+    echo "Web UI:      http://127.0.0.1:$TEST_PORT/"
+  else
+    echo "Web UI:      127.0.0.1:$TEST_PORT does not answer as the test daemon"
+  fi
 fi
-echo "Daemon:      running, pid $pid, $(current_agents_mode) agents"
-echo "Web UI:      http://127.0.0.1:$TEST_PORT/"
 echo "Log:         $TEST_HOME/daemon.log"
 echo "Screenshots: $SCREENS_DIR"
 echo "Fake mode:   $(cat "$MODE_FILE" 2>/dev/null || echo success)"
-echo
-ptest plugin ls "$PLUGIN_ID" 2>/dev/null || echo "Plugin $PLUGIN_ID is not installed."
+capture="$(capture_pid)"
+[ -z "$capture" ] || echo "Capture:     running, pid $capture"
+fakes="$(owned_fake_pids | tr '\n' ' ')"
+[ -z "${fakes// /}" ] || echo "Fakes:       $fakes"
+if [ -n "$pid" ]; then
+  echo
+  ptest plugin ls "$PLUGIN_ID" 2>/dev/null || echo "Plugin $PLUGIN_ID is not installed."
+fi

@@ -1,56 +1,74 @@
 # Shared settings for the UI test harness. Sourced by the other scripts, never run directly.
 #
 # Everything lives in its own Paseo home (default $HOME/.paseo-test) and talks to its own daemon
-# on 127.0.0.1:$PASEO_TEST_PORT. Every paseo command here passes --home explicitly and runs with
-# a clean environment, so it can never reach the regular daemon (~/.paseo, port 6767).
+# on 127.0.0.1:$PASEO_TEST_PORT. The home is resolved canonically, may not be or contain the
+# user's own setup, and must carry this harness's ownership marker before anything reuses or
+# deletes it. Every paseo command passes --home explicitly and runs with a clean environment and
+# its own HOME inside the test home, so it can never reach the regular daemon (~/.paseo, 6767)
+# or the user's agent folders.
 
 set -euo pipefail
-
-TEST_HOME="${PASEO_TEST_HOME:-$HOME/.paseo-test}"
-TEST_PORT="${PASEO_TEST_PORT:-6871}"
-HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(cd "$HARNESS_DIR/../.." && pwd)"
-PLUGIN_ID="${PASEO_TEST_PLUGIN_ID:-paseo-entire-ui-test}"
-
-FAKE_DIR="$TEST_HOME/fake"
-FIXTURES_DIR="$TEST_HOME/fixtures"
-SCREENS_DIR="$TEST_HOME/screens"
-FIXTURE_REPO="$FIXTURES_DIR/acme-api"
-MODE_FILE="$FAKE_DIR/mode"
-# The test daemon's own temporary directory, so nothing it creates or sweeps there (such as the
-# plugin's paseo-entire-run-* output folders) is shared with the regular daemon.
-TEST_TMP="$TEST_HOME/tmp"
-# Set by start.sh: "fake" (fake agent homes, fake entire first on PATH) or "real".
-AGENTS_FILE="$TEST_HOME/harness-agents"
 
 die() {
   echo "ui-test: $*" >&2
   exit 1
 }
 
-# Refuse anything that could point at the regular daemon.
-guard() {
-  case "$TEST_HOME" in
-    "" | "/" | "$HOME" | "$HOME/" | "$HOME/.paseo" | "$HOME/.paseo/"*) die "refusing to use $TEST_HOME as the test home" ;;
-  esac
-  [ "$TEST_PORT" != "6767" ] || die "refusing port 6767 (the regular daemon's port)"
-  case "$TEST_PORT" in
-    *[!0-9]* | "") die "PASEO_TEST_PORT must be a number" ;;
-  esac
-}
-guard
-
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$HARNESS_DIR/../.." && pwd)"
 PASEO_BIN="$(command -v paseo || true)"
 NODE_BIN="$(command -v node || true)"
 [ -n "$PASEO_BIN" ] || die "paseo is not on PATH"
 [ -n "$NODE_BIN" ] || die "node is not on PATH"
 
+helper() {
+  "$NODE_BIN" "$HARNESS_DIR/helper.cjs" "$@"
+}
+
+REAL_HOME="$(helper canonical "$HOME")"
+TEST_HOME="$(helper canonical "${PASEO_TEST_HOME:-$REAL_HOME/.paseo-test}")"
+TEST_PORT="${PASEO_TEST_PORT:-6871}"
+PLUGIN_ID="${PASEO_TEST_PLUGIN_ID:-paseo-entire-ui-test}"
+
+case "$TEST_PORT" in
+  "" | *[!0-9]*) die "PASEO_TEST_PORT must be a number" ;;
+esac
+[ "$TEST_PORT" -ge 1024 ] && [ "$TEST_PORT" -le 65535 ] || die "PASEO_TEST_PORT must be between 1024 and 65535"
+[ "$TEST_PORT" != "6767" ] || die "refusing port 6767 (the regular daemon's port)"
+[[ "$PLUGIN_ID" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || die "PASEO_TEST_PLUGIN_ID must be lowercase letters, digits and dashes"
+
+# The test home may not be, contain or sit inside the user's own setup or this repository.
+helper guard-home "$TEST_HOME" \
+  --not-containing "$REAL_HOME" "$REAL_HOME/Library" "$REAL_HOME/.config" \
+  --not-within "$REAL_HOME/.paseo" "${PASEO_HOME:-$REAL_HOME/.paseo}" "$REAL_HOME/.claude" "$REAL_HOME/.codex" \
+  "$REAL_HOME/.agents" "$REAL_HOME/Library" "$REPO_DIR" >/dev/null
+
+FAKE_DIR="$TEST_HOME/fake"
+FIXTURES_DIR="$TEST_HOME/fixtures"
+SCREENS_DIR="$TEST_HOME/screens"
+FIXTURE_REPO="$FIXTURES_DIR/acme-api"
+MODE_FILE="$FAKE_DIR/mode"
+# The test daemon's own HOME and temporary folder: Paseo's start-up skill check, git and the
+# plugin's temporary output folders never reach the user's.
+ISOLATED_HOME="$TEST_HOME/home"
+TEST_TMP="$TEST_HOME/tmp"
+RUN_DIR="$TEST_HOME/run"
+CAPTURE_FILE="$RUN_DIR/capture.json"
+PROCS_DIR="$RUN_DIR/procs"
+# Set by start.sh: "fake" (fake agent homes, fake entire first on PATH) or "real".
+AGENTS_FILE="$TEST_HOME/harness-agents"
+
 SYSTEM_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+require_owned_home() {
+  helper marker-check "$TEST_HOME" >/dev/null || die "refusing to touch $TEST_HOME"
+}
 
 # The PATH the test daemon gets. In fake mode the fake entire comes first, so the plugin's
 # checks and reviews never reach the real Entire CLI.
 daemon_path() {
-  local base="$(dirname "$NODE_BIN"):$(dirname "$PASEO_BIN"):$SYSTEM_PATH"
+  local base
+  base="$(dirname "$NODE_BIN"):$(dirname "$PASEO_BIN"):$SYSTEM_PATH"
   if [ "${1:-fake}" = "fake" ]; then
     echo "$FAKE_DIR/bin:$base"
   else
@@ -58,17 +76,21 @@ daemon_path() {
   fi
 }
 
-# A clean environment: nothing from the calling shell (PASEO_HOME, agent session variables)
-# reaches the test daemon or the CLI.
+# A clean environment: nothing from the calling shell (PASEO_HOME, GIT_DIR, agent session
+# variables) reaches the test daemon or the CLI. In fake mode HOME is the isolated one and git
+# reads no user or system config; real mode keeps the real HOME, which real agents need.
 clean_env() {
   local mode="${1:-fake}"
   shift
+  local home="$ISOLATED_HOME"
   local extra=()
   if [ "$mode" = "fake" ]; then
-    extra+=("CLAUDE_CONFIG_DIR=$FAKE_DIR/claude-home" "CODEX_HOME=$FAKE_DIR/codex-home")
+    extra+=("CLAUDE_CONFIG_DIR=$FAKE_DIR/claude-home" "CODEX_HOME=$FAKE_DIR/codex-home" "GIT_CONFIG_NOSYSTEM=1" "GIT_CONFIG_GLOBAL=/dev/null")
+  else
+    home="$REAL_HOME"
   fi
   env -i \
-    HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" SHELL="${SHELL:-/bin/zsh}" \
+    HOME="$home" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" SHELL=/bin/sh \
     LANG="${LANG:-en_US.UTF-8}" TMPDIR="$TEST_TMP" TERM="${TERM:-xterm-256color}" \
     PATH="$(daemon_path "$mode")" \
     PASEO_HOME="$TEST_HOME" \
@@ -78,7 +100,7 @@ clean_env() {
 }
 
 current_agents_mode() {
-  if [ -f "$AGENTS_FILE" ]; then cat "$AGENTS_FILE"; else echo fake; fi
+  if [ -f "$AGENTS_FILE" ] && [ "$(cat "$AGENTS_FILE")" = "real" ]; then echo real; else echo fake; fi
 }
 
 # `paseo` against the test home only.
@@ -86,18 +108,54 @@ ptest() {
   clean_env "$(current_agents_mode)" "$PASEO_BIN" "$@" --home "$TEST_HOME"
 }
 
+# git for the scratch repositories: no user or system config, no hooks, no templates, and no
+# GIT_* variables from the calling shell.
+fixture_git() {
+  env -i HOME="$ISOLATED_HOME" PATH="$SYSTEM_PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -c core.hooksPath=/dev/null -c user.name="UI test" -c user.email="ui-test@example.com" \
+    -c commit.gpgsign=false -c init.templateDir= "$@"
+}
+
 listening_pid() {
   lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1 || true
 }
 
+# The test daemon's pid, only when its pid file matches a live process started at that time.
 test_daemon_pid() {
-  [ -f "$TEST_HOME/paseo.pid" ] || return 0
-  local pid
-  pid="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$TEST_HOME/paseo.pid" | head -1)"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "$pid"; fi
+  helper daemon-pid "$TEST_HOME" 2>/dev/null || true
 }
 
-# The scratch repository's workspace id in the test daemon, if it has one.
+# The running screenshot capture's pid, verified by its start time.
+capture_pid() {
+  helper proc-alive "$CAPTURE_FILE" 2>/dev/null || true
+}
+
+# Pids of fake review processes this harness recorded and that still run (verified).
+owned_fake_pids() {
+  local record pid
+  [ -d "$PROCS_DIR" ] || return 0
+  for record in "$PROCS_DIR"/*.json; do
+    [ -e "$record" ] || continue
+    if pid="$(helper proc-alive "$record" 2>/dev/null)"; then
+      echo "$pid"
+    else
+      rm -f "$record"
+    fi
+  done
+}
+
+# Waits up to $2 seconds for every pid in $1 (space separated) to exit; prints those left.
+wait_gone() {
+  local pids="$1" seconds="$2" left pid
+  for _ in $(seq 1 $((seconds * 4))); do
+    left=""
+    for pid in $pids; do kill -0 "$pid" 2>/dev/null && left="$left $pid"; done
+    [ -z "$left" ] && return 0
+    sleep 0.25
+  done
+  echo "$left"
+}
+
 fixture_workspace_id() {
   ptest workspace ls --json 2>/dev/null | "$NODE_BIN" -e '
     let text = ""; process.stdin.on("data", (chunk) => (text += chunk)).on("end", () => {

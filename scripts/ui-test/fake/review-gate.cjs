@@ -4,18 +4,24 @@
 //   review-gate run      runs the fake `entire review` installed next to it (never the real
 //                        Entire CLI), with a round marker <git dir>/review-gate/lock while it runs
 //   review-gate status   prints the gate's state as JSON
-// State lives in <git dir>/review-gate/ of the scratch repository.
+// State lives in <git dir>/review-gate/ of the scratch repository. Like the other fakes it runs
+// only from a verified test home, on checkouts under its fixtures folder (see harness.cjs).
 
 const { spawn, execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
+const FAKE_DIR = path.dirname(path.dirname(fs.realpathSync(__filename)));
+const { harnessContext, gitEnv } = require(path.join(FAKE_DIR, "lib", "harness.cjs"));
+const harness = harnessContext(__filename);
+const cwd = harness.checkout(process.cwd());
+
 function gitDir() {
-  const dir = execFileSync("git", ["rev-parse", "--git-dir"], { encoding: "utf8" }).trim();
-  return path.resolve(process.cwd(), dir);
+  const dir = execFileSync("git", ["rev-parse", "--git-dir"], { cwd, env: gitEnv(), encoding: "utf8" }).trim();
+  return harness.checkout(path.resolve(cwd, dir));
 }
 
-const directory = path.join(gitDir(), "review-gate");
+const directory = harness.writable(path.join(gitDir(), "review-gate"));
 const stateFile = path.join(directory, "state.json");
 const lockFile = path.join(directory, "lock");
 
@@ -41,9 +47,10 @@ if (command === "status") {
     })}\n`,
   );
 } else if (command === "run") {
+  harness.register("review-gate run");
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(lockFile, String(process.pid));
-  const child = spawn(path.join(path.dirname(fs.realpathSync(__filename)), "entire"), ["review"], { stdio: "inherit" });
+  const child = spawn(path.join(FAKE_DIR, "bin", "entire"), ["review"], { cwd, stdio: "inherit" });
   const finish = (code) => {
     fs.rmSync(lockFile, { force: true });
     const state = readState();

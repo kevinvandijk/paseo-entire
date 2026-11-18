@@ -8,18 +8,33 @@
 //   - Entire's session state in <git common dir>/entire-sessions/<id>.json, owned by this process
 //   - a Claude Code transcript or a Codex rollout with a few tool calls
 // Settings come from FAKE_AGENT_* variables set by entire.cjs. Every fake exits within 15 minutes.
+// Like the other fakes it runs only from a verified test home, on checkouts under its fixtures
+// folder, and writes only inside the test home (see harness.cjs).
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const FAKE_DIR = path.dirname(path.dirname(fs.realpathSync(__filename)));
+const { harnessContext } = require(path.join(FAKE_DIR, "lib", "harness.cjs"));
+const harness = harnessContext(__filename);
+
 const program = path.basename(__filename);
 const env = process.env;
 const durationMs = Math.max(500, Number(env.FAKE_AGENT_MS) || 5000);
 const exitCode = Number(env.FAKE_AGENT_EXIT) || 0;
 const role = env.FAKE_AGENT_ROLE || "reviewer";
-const cwd = process.cwd();
+const cwd = harness.checkout(process.cwd());
+
+/** A fake agent home from the environment; it must lie inside the test home. */
+function agentHome(name) {
+  if (!env[name]) {
+    process.stderr.write(`fake: ${name} is not set; the test daemon sets it to a folder in the test home\n`);
+    process.exit(3);
+  }
+  return harness.writable(env[name]);
+}
 const startedMs = Date.now();
 const model = (() => {
   const index = process.argv.lastIndexOf("--model");
@@ -52,7 +67,7 @@ const STEPS = [
 ];
 
 function claudeWriter(sessionId) {
-  const home = env.CLAUDE_CONFIG_DIR || path.join(os.tmpdir(), "fake-claude-home");
+  const home = agentHome("CLAUDE_CONFIG_DIR");
   const file = path.join(home, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
   const common = { sessionId, cwd, entrypoint: "sdk-cli" };
   let usage = 1200;
@@ -109,7 +124,7 @@ function claudeWriter(sessionId) {
 }
 
 function codexWriter(threadId) {
-  const home = env.CODEX_HOME || path.join(os.tmpdir(), "fake-codex-home");
+  const home = agentHome("CODEX_HOME");
   const date = new Date(startedMs);
   const pad = (value) => String(value).padStart(2, "0");
   const day = path.join(home, "sessions", String(date.getFullYear()), pad(date.getMonth() + 1), pad(date.getDate()));
@@ -159,6 +174,7 @@ function codexWriter(threadId) {
 }
 
 async function main() {
+  harness.register(role === "judge" ? "judge" : `${program} reviewer`);
   if (role === "judge") {
     await new Promise((resolve) => setTimeout(resolve, durationMs));
     clearTimeout(lifetime);
@@ -166,7 +182,9 @@ async function main() {
   }
   const sessionId = env.FAKE_AGENT_SESSION || crypto.randomUUID();
   const writer = program === "codex" ? codexWriter(sessionId) : claudeWriter(sessionId);
-  const stateFile = env.FAKE_COMMON_DIR ? path.join(env.FAKE_COMMON_DIR, "entire-sessions", `${sessionId}.json`) : undefined;
+  const stateFile = env.FAKE_COMMON_DIR
+    ? harness.writable(path.join(harness.checkout(env.FAKE_COMMON_DIR), "entire-sessions", `${sessionId}.json`))
+    : undefined;
   const state = {
     session_id: sessionId,
     cli_version: "0.13.2-fake",

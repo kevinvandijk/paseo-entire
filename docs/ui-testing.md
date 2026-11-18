@@ -7,29 +7,35 @@ reviewer processes, so every state can be reproduced in a few minutes without re
 
 ## Isolation
 
-The test daemon never touches a regular Paseo setup:
+The test daemon never touches a regular Paseo setup or your agent folders:
 
-- Its own home, `$HOME/.paseo-test` (override with `PASEO_TEST_HOME`). The scripts refuse
-  `~/.paseo` and port 6767.
-- It listens on `127.0.0.1:6871` only (override with `PASEO_TEST_PORT`); the relay is off, so it
-  never shows up as a host in a Paseo app.
-- Every `paseo` command passes `--home` and runs with a clean environment (`env -i` plus `HOME`,
-  `USER`, `PATH` and the like), so variables such as `PASEO_HOME` from the calling shell cannot
-  leak in. Its `TMPDIR` is `<test home>/tmp`, so the plugin's temporary output folders are not
-  shared with the regular daemon.
+- Its own home, `$HOME/.paseo-test` (override with `PASEO_TEST_HOME`). The path is resolved
+  canonically (symlinks, `.` and `..`); the scripts refuse a home that is, contains or sits inside
+  `~/.paseo` (or `$PASEO_HOME`), `~/.claude`, `~/.codex`, `~/.agents`, `~/Library`, your home
+  folder itself or this repository.
+- `setup.sh` claims only a new or empty folder, by writing an ownership marker
+  (`.paseo-entire-ui-test`, naming the folder). Every other script, and every fake, refuses a
+  folder without the marker, so nothing is reused or deleted that the harness did not create.
+- It listens on `127.0.0.1:6871` only (override with `PASEO_TEST_PORT`; 6767 is refused); the
+  relay is off, so it never shows up as a host in a Paseo app. `start.sh` reads the listen
+  address from its config and, like `screenshot.sh` and the driver, checks that the port answers
+  with the test home's own server id before using it.
+- Every `paseo` command passes `--home` and runs with a clean environment (`env -i`), so
+  variables such as `PASEO_HOME` or `GIT_DIR` from the calling shell cannot leak in. Its `HOME` is
+  `<test home>/home`: Paseo's start-up check of its bundled agent skills, and anything else that
+  looks in the home folder, stays there. Its `TMPDIR` is `<test home>/tmp`, and git reads no user
+  or system config (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`).
 - It is a plain background process started by `paseo daemon start --home`, with its pid file and
   log in the test home. No launchd agent or login item.
 - No real agent providers: Claude Code, Codex and the others are disabled. Its only provider is
   Paseo's development `mock` provider (enabled by `PASEO_NODE_ENV=development`), which writes
   nothing outside the test home and uses no account.
-- In the default (fake) mode the daemon's `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point to fake
-  folders in the test home, and the fake `entire` comes first on its `PATH`, so the plugin reads
-  and runs only fakes.
+- The daemon's `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point to fake folders in the test home, and
+  the fake `entire` comes first on its `PATH`, so the plugin reads and runs only fakes.
 - The plugin is installed from this working copy under its own id, `paseo-entire-ui-test`.
-
-It runs as your user. On start Paseo checks its bundled agent skills in `~/.claude/skills`,
-`~/.agents/skills` and `~/.codex/skills`; it only repairs them when they differ from its bundle,
-which does not happen when the regular daemon runs the same Paseo version.
+- Processes are tracked, not searched for: the fakes and the screenshot driver record their pid
+  and start time in `<test home>/run/`, and `stop.sh` signals only processes whose recorded start
+  time still matches.
 
 ## Requirements
 
@@ -60,7 +66,8 @@ Screenshots go to `<test home>/screens`, named `<state>--<view>.png`, where the 
 chat, so states with a timeline row also have a `<state>-chat--phone-*.png`.
 
 A full run first clears the plugin's settings and run history in the test daemon and recreates
-the mock agent, then goes through these states:
+the mock agent (each deleted path is checked to lie inside the test home), then goes through
+these states:
 
 | State | What it shows |
 | --- | --- |
@@ -74,6 +81,10 @@ the mock agent, then goes through these states:
 | `stop` | A hanging review, the stop confirmation, and the stopped result |
 | `outside-paseo` | A review started from a terminal, while it runs and after |
 | `history` | The history list |
+| `remove-dialog` | The remove-repository confirmation, opened and cancelled |
+
+Every dialog (send findings, stop, remove) is opened in the phone views too: on phones Paseo
+renders dialogs outside the plugin's own React tree, which once crashed the app.
 
 Run part of it with `--states a,b` (the repository must then already be set up) and limit the
 views with `--views desktop-light,phone-dark`. When the app crashes or a dialog does not open,
@@ -84,6 +95,10 @@ status 2.
 
 `setup.sh` installs these into `<test home>/fake`; they are only ever configured in the test
 daemon.
+
+Each fake first checks that it runs from a test home with the ownership marker, that the
+checkout it acts on lies under `<test home>/fixtures`, and that every file it writes lies inside
+the test home (`fake/harness.cjs`); otherwise it exits without writing anything.
 
 - `bin/entire` (`fake/entire.cjs`): answers `entire version`, `status`, `review --list`,
   `session list --json` and `review --findings`, and plays `entire review` like Entire CLI 0.13:
@@ -103,8 +118,9 @@ from Entire's manifest), `slow` (about a minute of reviewing, half a minute of j
 
 ## A real review
 
-To check the UI with real Entire output once, restart the daemon with the real `PATH` and agent
-homes, and pass a checkout that has Entire set up:
+To check the UI with real Entire output once, restart the daemon with the real `HOME`, `PATH`
+and agent homes, and pass a checkout that has Entire set up. This is the one mode that uses
+your own setup on purpose:
 
 ```bash
 scripts/ui-test/stop.sh && scripts/ui-test/start.sh --real-agents
@@ -115,16 +131,19 @@ scripts/ui-test/screenshot.sh --views desktop-light,phone-light \
 This adds the checkout as a project in the test daemon, sets it up in profile mode and starts
 one review from the panel, screenshotting it until it ends (`real-*.png`). The reviewers are
 real: they use your Claude Code and Codex accounts, write their usual session files under
-`~/.claude` and `~/.codex`, and Entire writes its hooks and metadata in that checkout. Restart
-with `start.sh` (no flag) before the scripted states again.
+`~/.claude` and `~/.codex`, and Entire writes its hooks and metadata in that checkout. With the
+real `HOME`, Paseo's start-up skill check also looks at your agent folders (it only repairs
+skills that differ from its bundle). Restart with `start.sh` (no flag) before the scripted
+states again.
 
 ## What it creates
 
-- The test home (`$HOME/.paseo-test`): `config.json`, `paseo.pid`, `daemon.log`,
-  `terminal-worker.log`, the daemon's identity and data (`server-id`, `daemon-keypair.json`,
-  `local-credential`, `cli-client-id`, `agents/`, `projects/`, `creations/`, `schedules/`,
-  `runtime/`, `terminal-worker/`, `models/`, `plugin-settings/`), `tmp/`, `harness-agents`,
-  `fake/`, `fixtures/acme-api/` and `screens/`.
+- The test home (`$HOME/.paseo-test`): the marker `.paseo-entire-ui-test`, `config.json`,
+  `paseo.pid`, `daemon.log`, `terminal-worker.log`, the daemon's identity and data (`server-id`,
+  `daemon-keypair.json`, `local-credential`, `cli-client-id`, `agents/`, `projects/`,
+  `creations/`, `schedules/`, `runtime/`, `terminal-worker/`, `models/`, `plugin-settings/`), the
+  isolated `home/`, `tmp/`, `run/` (process records), `harness-agents`, `fake/` (with `lib/`),
+  `fixtures/acme-api/` and `screens/`.
 - Processes: the test daemon ("Paseo Supervisor" and "Paseo Daemon" with their workers and the
   plugin's subprocess), fake review processes from `<test home>/fake/` while a review runs, and
   a headless Chromium while `screenshot.sh` runs.
@@ -139,10 +158,12 @@ Nothing else is written outside the test home, except by a real review (see abov
 scripts/ui-test/remove.sh --yes
 ```
 
-This stops the test daemon and the fake processes and deletes the test home. By hand:
+This refuses while a screenshot capture runs. Otherwise it stops the test daemon and the fake
+processes, waits for them, checks that none of them still runs, and deletes the test home (only
+a folder with the harness's marker). By hand:
 
-1. `paseo daemon stop --home "$HOME/.paseo-test"`, then check with
-   `pgrep -fl "$HOME/.paseo-test"` that nothing is left (kill what is).
+1. `scripts/ui-test/stop.sh` (or `paseo daemon stop --home "$HOME/.paseo-test"`), then check with
+   `scripts/ui-test/status.sh` that nothing is left.
 2. `rm -rf "$HOME/.paseo-test"`.
 3. Optionally `npm uninstall playwright` here, and if you downloaded a browser only for this,
    delete its folder from the Playwright cache (for example

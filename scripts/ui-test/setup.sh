@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Creates the isolated test setup: the test home and its config, the fake Entire CLI and agents,
 # a scratch git repository, then starts the test daemon and installs this working copy as a
-# plugin there. Safe to run again; existing pieces are kept.
+# plugin there. Safe to run again; existing pieces are kept. It claims a new or empty folder as
+# the test home (ownership marker) and refuses an existing folder that is not one.
 #
 # Usage: scripts/ui-test/setup.sh
 source "$(dirname "$0")/common.sh"
 
-mkdir -p "$TEST_HOME" "$TEST_TMP" "$FAKE_DIR/bin" "$FAKE_DIR/agents" "$FAKE_DIR/claude-home" "$FAKE_DIR/codex-home" "$FIXTURES_DIR" "$SCREENS_DIR"
+helper marker-write "$TEST_HOME" || die "not setting up $TEST_HOME"
+require_owned_home
+mkdir -p "$TEST_TMP" "$ISOLATED_HOME" "$RUN_DIR" "$PROCS_DIR" "$FAKE_DIR/bin" "$FAKE_DIR/agents" "$FAKE_DIR/lib" \
+  "$FAKE_DIR/claude-home" "$FAKE_DIR/codex-home" "$FIXTURES_DIR" "$SCREENS_DIR"
 chmod 700 "$TEST_HOME"
 
 # Daemon config: loopback only, bundled web UI, plugins on, relay off, no agent providers that
@@ -40,6 +44,7 @@ JSON
 fi
 
 # Fakes: copied (not linked) so their process names are entire, claude and codex.
+install -m 644 "$HARNESS_DIR/fake/harness.cjs" "$FAKE_DIR/lib/harness.cjs"
 install -m 755 "$HARNESS_DIR/fake/entire.cjs" "$FAKE_DIR/bin/entire"
 install -m 755 "$HARNESS_DIR/fake/review-gate.cjs" "$FAKE_DIR/bin/review-gate"
 install -m 755 "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/claude"
@@ -49,8 +54,8 @@ install -m 755 "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/codex"
 # Scratch repository: a main branch and a feature branch with a change to review.
 if [ ! -d "$FIXTURE_REPO/.git" ]; then
   mkdir -p "$FIXTURE_REPO/src" "$FIXTURE_REPO/test"
-  g() { git -C "$FIXTURE_REPO" -c user.name="UI test" -c user.email="ui-test@example.com" -c commit.gpgsign=false "$@"; }
-  g init -q -b main
+  g() { fixture_git -C "$FIXTURE_REPO" "$@"; }
+  g init -q --template= -b main
   printf '# acme/api\n\nA scratch repository for the Entire Reviews UI tests.\n' >"$FIXTURE_REPO/README.md"
   printf 'export function parseList(input: string): string[] {\n  return input.split(",");\n}\n' >"$FIXTURE_REPO/src/parser.ts"
   mkdir -p "$FIXTURE_REPO/.entire"

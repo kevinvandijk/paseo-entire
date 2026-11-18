@@ -7,6 +7,9 @@
 // verdict and a findings handle. Reviewers and the judge are short-lived fake processes named
 // `claude` and `codex` (see agent.cjs), so the plugin sees the same process tree as a real run.
 //
+// It runs only from a verified test home and reviews only checkouts under its fixtures folder
+// (see harness.cjs); anywhere else it refuses before writing anything.
+//
 // The mode comes from $FAKE_REVIEW_MODE, else <test home>/fake/mode, else "success":
 //   success     two reviewers and a judge, a few seconds each
 //   fail        the Codex reviewer fails
@@ -20,6 +23,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const FAKE_DIR = path.dirname(path.dirname(fs.realpathSync(__filename)));
+const { harnessContext, gitEnv } = require(path.join(FAKE_DIR, "lib", "harness.cjs"));
+const harness = harnessContext(__filename);
 const MAX_LIFETIME_MS = 15 * 60 * 1000;
 
 function readMode() {
@@ -65,7 +70,7 @@ const STATUS_JSON = { enabled: true, agents: ["Claude Code", "Codex"], active_se
 
 function git(args, cwd) {
   try {
-    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return execFileSync("git", args, { cwd, env: gitEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
   } catch {
     return "";
   }
@@ -85,8 +90,9 @@ function out(lines) {
 
 async function review(mode) {
   const scenario = SCENARIOS[mode] ?? SCENARIOS.success;
-  const cwd = process.cwd();
-  const commonDir = path.resolve(cwd, git(["rev-parse", "--git-common-dir"], cwd) || ".git");
+  const cwd = harness.checkout(process.cwd());
+  const commonDir = harness.checkout(path.resolve(cwd, git(["rev-parse", "--git-common-dir"], cwd) || ".git"));
+  harness.register("entire review");
   const head = git(["rev-parse", "HEAD"], cwd) || "0".repeat(40);
   const branch = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd) || "HEAD";
   const startedMs = Date.now();
@@ -185,7 +191,7 @@ async function review(mode) {
 }
 
 function writeManifest(commonDir, stamp, sessionId, manifest) {
-  const directory = path.join(commonDir, "entire-review", "manifests");
+  const directory = harness.writable(path.join(harness.checkout(commonDir), "entire-review", "manifests"));
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, `${stamp}-${sessionId}.json`), JSON.stringify(manifest, null, 2));
 }

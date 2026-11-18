@@ -6,7 +6,10 @@
 #        scripts/ui-test/screenshot.sh --states panel-ready --real-repo <checkout> --profile <name>
 source "$(dirname "$0")/common.sh"
 
+require_owned_home
 [ -n "$(test_daemon_pid)" ] || die "the test daemon is not running; run scripts/ui-test/start.sh"
+helper identity "$TEST_PORT" "$TEST_HOME" || die "127.0.0.1:$TEST_PORT is not the test daemon"
+[ -z "$(capture_pid)" ] || die "another screenshot capture is running (pid $(capture_pid))"
 [ -d "$REPO_DIR/node_modules/playwright" ] || die "playwright is missing; run npm install"
 
 real_repo=""
@@ -32,10 +35,18 @@ fi
 # A full run starts from an unconfigured repository: clear the plugin's settings and run history
 # in the test daemon, and the scratch repository's review files.
 if [ $# -eq 0 ]; then
-  rm -f "$TEST_HOME/plugin-settings/$PLUGIN_ID/repos.json"
-  rm -rf "$FIXTURE_REPO/.git/review-gate" "$FIXTURE_REPO/.git/entire-review" "$FIXTURE_REPO/.git/entire-sessions"
-  rm -rf "$FAKE_DIR/claude-home/projects" "$FAKE_DIR/codex-home/sessions"
-  rm -f "$SCREENS_DIR"/*.png
+  # Each path is checked to lie inside the test home (or its fixtures) before it is deleted.
+  remove_inside() {
+    local base="$1" target="$2"
+    helper inside "$target" "$base" || die "refusing to delete $target"
+    rm -rf "$target"
+  }
+  remove_inside "$TEST_HOME/plugin-settings" "$TEST_HOME/plugin-settings/$PLUGIN_ID/repos.json"
+  for name in review-gate entire-review entire-sessions; do remove_inside "$FIXTURES_DIR" "$FIXTURE_REPO/.git/$name"; done
+  remove_inside "$FAKE_DIR" "$FAKE_DIR/claude-home/projects"
+  remove_inside "$FAKE_DIR" "$FAKE_DIR/codex-home/sessions"
+  helper inside "$SCREENS_DIR" "$TEST_HOME" || die "refusing to clear $SCREENS_DIR"
+  find "$SCREENS_DIR" -maxdepth 1 -type f -name '*.png' -delete
   ptest plugin reload "$PLUGIN_ID" >/dev/null
   # A new agent, so its chat holds only this run's timeline rows.
   ptest agent delete --cwd "$FIXTURE_REPO" >/dev/null 2>&1 || true
@@ -44,7 +55,8 @@ if [ $# -eq 0 ]; then
   echo "Reset the test plugin's settings and history, and the example agent."
 fi
 
-mkdir -p "$SCREENS_DIR"
+mkdir -p "$SCREENS_DIR" "$RUN_DIR"
+# The driver records itself in run/capture.json (pid and start time) for stop.sh and remove.sh.
 PASEO_TEST_HOME="$TEST_HOME" PASEO_TEST_PORT="$TEST_PORT" PASEO_TEST_PLUGIN_ID="$PLUGIN_ID" \
-  UI_TEST_FIXTURE_REPO="$FIXTURE_REPO" UI_TEST_SCREENS="$SCREENS_DIR" \
+  UI_TEST_FIXTURE_REPO="$FIXTURE_REPO" UI_TEST_SCREENS="$SCREENS_DIR" UI_TEST_ISOLATED_HOME="$ISOLATED_HOME" \
   "$NODE_BIN" "$HARNESS_DIR/driver.mjs" "$@"

@@ -19,8 +19,12 @@ import path from "node:path";
 import { chromium } from "playwright";
 
 const env = process.env;
-const TEST_HOME = required("PASEO_TEST_HOME");
-const BASE_URL = `http://127.0.0.1:${env.PASEO_TEST_PORT || "6871"}`;
+const TEST_HOME = fs.realpathSync(required("PASEO_TEST_HOME"));
+const PORT = env.PASEO_TEST_PORT || "6871";
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+const ISOLATED_HOME = env.UI_TEST_ISOLATED_HOME || path.join(TEST_HOME, "home");
+const RUN_DIR = path.join(TEST_HOME, "run");
+const CAPTURE_FILE = path.join(RUN_DIR, "capture.json");
 const PLUGIN_ID = env.PASEO_TEST_PLUGIN_ID || "paseo-entire-ui-test";
 const FIXTURE_REPO = required("UI_TEST_FIXTURE_REPO");
 const OUT_DIR = env.UI_TEST_SCREENS || path.join(TEST_HOME, "screens");
@@ -59,6 +63,7 @@ const FAKE_STATES = [
   "stop",
   "outside-paseo",
   "history",
+  "remove-dialog",
 ];
 
 function required(name) {
@@ -191,12 +196,33 @@ async function captureAll(views, name, { chat = false } = {}) {
   log(`captured ${name}`);
 }
 
-function fakeProcesses() {
+function lstart(pid) {
   try {
-    return execFileSync("pgrep", ["-f", `${FAKE_DIR}/bin/entire review`], { encoding: "utf8" }).trim();
+    return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" }).trim();
   } catch {
     return "";
   }
+}
+
+/** Fake `entire review` processes the fakes recorded in the test home, verified by start time. */
+function fakeProcesses() {
+  const dir = path.join(RUN_DIR, "procs");
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return "";
+  }
+  const alive = [];
+  for (const name of names) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      if (record.role === "entire review" && record.lstart && lstart(record.pid) === record.lstart) alive.push(record.pid);
+    } catch {
+      // A record being written or removed.
+    }
+  }
+  return alive.join(" ");
 }
 
 async function waitFor(condition, timeoutMs, what) {
@@ -424,20 +450,25 @@ const STEPS = {
     setMode("success");
     const child = spawn(path.join(FAKE_DIR, "bin", "review-gate"), ["run"], {
       cwd: FIXTURE_REPO,
+      // The same isolated environment the test daemon gives its fakes.
       env: {
-        HOME: env.HOME,
+        HOME: ISOLATED_HOME,
         PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`,
         TMPDIR: path.join(TEST_HOME, "tmp"),
         CLAUDE_CONFIG_DIR: path.join(FAKE_DIR, "claude-home"),
         CODEX_HOME: path.join(FAKE_DIR, "codex-home"),
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
       },
       stdio: "ignore",
     });
+    // Listen right away: the fake can end before the screenshots below are done.
+    const exited = new Promise((resolve) => child.on("exit", resolve));
     await reviewStarted();
     await waitPanelText(views, "Outside Paseo", 60_000);
     await sleep(3_000);
     await captureAll(views, "15-outside-paseo");
-    await new Promise((resolve) => child.on("exit", resolve));
+    await exited;
     await sleep(6_000);
     await captureAll(views, "16-outside-paseo-done");
   },
@@ -450,6 +481,33 @@ const STEPS = {
       }),
     );
     await captureAll(views, "17-history");
+  },
+
+  /** The remove-repository confirmation, opened and cancelled in every view (a phone-width dialog check). */
+  async "remove-dialog"(views) {
+    await Promise.all(
+      views.map(async (view) => {
+        await panel(view).getByRole("button", { name: "Open Entire Reviews settings" }).last().click();
+        await view.page.getByRole("button", { name: "Edit", exact: true }).locator("visible=true").first().click();
+        await view.page.getByRole("button", { name: "Remove repository", exact: true }).locator("visible=true").first().click();
+        const opened = await view.page
+          .getByText(/^Remove acme[-/]api\?$/)
+          .locator("visible=true")
+          .first()
+          .waitFor({ timeout: 10_000 })
+          .then(() => true, () => false);
+        await sleep(800);
+        await shot(view, "18-remove-confirm");
+        if (opened) {
+          await view.page.getByRole("button", { name: "Cancel", exact: true }).locator("visible=true").last().click();
+        } else if (!(await recover(view, "remove-confirm"))) {
+          problem(view, "remove-confirm", "the confirmation did not open");
+        }
+        await openWorkspace(view);
+        await openPanel(view);
+      }),
+    );
+    log("captured 18-remove-confirm");
   },
 };
 
@@ -482,10 +540,50 @@ async function realRun(views, args) {
   log("the real review did not finish in time; it keeps running in the test daemon");
 }
 
+/** Refuses anything but the test daemon of a verified test home. */
+async function verifyTestDaemon() {
+  if (PORT === "6767" || !/^\d+$/.test(PORT)) throw new Error(`refusing port ${PORT}`);
+  const marker = JSON.parse(fs.readFileSync(path.join(TEST_HOME, ".paseo-entire-ui-test"), "utf8"));
+  if (marker.harness !== "paseo-entire-ui-test" || marker.home !== TEST_HOME) throw new Error(`${TEST_HOME} is not a UI test home`);
+  const expected = fs.readFileSync(path.join(TEST_HOME, "server-id"), "utf8").trim();
+  const status = await (await fetch(`${BASE_URL}/api/status`, { signal: AbortSignal.timeout(5_000) })).json();
+  if (status?.serverId !== expected) throw new Error(`${BASE_URL} is server ${status?.serverId}, not the test daemon ${expected}`);
+}
+
+/** Records this capture (pid and start time) for stop.sh and remove.sh; refuses a second one. */
+function registerCapture() {
+  try {
+    const record = JSON.parse(fs.readFileSync(CAPTURE_FILE, "utf8"));
+    if (record.pid !== process.pid && record.lstart && lstart(record.pid) === record.lstart) {
+      throw new Error(`another capture is running (pid ${record.pid})`);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("another capture")) throw error;
+  }
+  fs.mkdirSync(RUN_DIR, { recursive: true });
+  fs.writeFileSync(CAPTURE_FILE, `${JSON.stringify({ pid: process.pid, lstart: lstart(process.pid), role: "capture" })}\n`);
+  process.on("exit", () => {
+    try {
+      if (JSON.parse(fs.readFileSync(CAPTURE_FILE, "utf8")).pid === process.pid) fs.rmSync(CAPTURE_FILE, { force: true });
+    } catch {
+      // Already gone.
+    }
+  });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  await verifyTestDaemon();
+  registerCapture();
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const browser = await chromium.launch();
+  // stop.sh sends SIGTERM: close the browser, then exit.
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, () => {
+      setMode("success");
+      void browser.close().finally(() => process.exit(143));
+    });
+  }
   const views = [];
   try {
     for (const spec of ALL_VIEWS.filter((view) => args.views.includes(view.name))) {

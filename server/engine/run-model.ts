@@ -128,11 +128,19 @@ export function applyObservedProcesses(
 
 /**
  * Reviewers (and the judge) still marked running when the review ended have finished, or, when
- * the person stopped the review, were stopped by it.
+ * the person stopped the review, were stopped by it. `runningAtStop` names the reviewers that
+ * were still running when Stop was requested: their processes can vanish while the run is
+ * stopping, which marks them finished, but Stop ended them. Reviewers that finished earlier keep
+ * that.
  */
-export function markReviewersFinished(state: RunState, now: string, options: { stopped?: boolean } = {}): void {
+export function markReviewersFinished(
+  state: RunState,
+  now: string,
+  options: { stopped?: boolean; runningAtStop?: ReadonlySet<string> } = {},
+): void {
   for (const reviewer of state.reviewers) {
-    if (reviewer.status === "running" || reviewer.status === "pending") {
+    const killedByStop = options.stopped === true && options.runningAtStop?.has(reviewer.key) === true && reviewer.status === "finished";
+    if (reviewer.status === "running" || reviewer.status === "pending" || killedByStop) {
       reviewer.status = options.stopped ? "stopped" : "finished";
       reviewer.endedAt ??= now;
     }

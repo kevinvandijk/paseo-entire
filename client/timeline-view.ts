@@ -1,7 +1,7 @@
 import { capitalize, formatDuration, formatTimer, type Tone } from "../shared/review-format";
 import type { TimelineRow, TimelineRowReviewer } from "../shared/timeline-row";
 import { copy } from "./copy";
-import { elapsedMs, endWithin, formatTimeOfDay } from "./format";
+import { elapsedMs, endWithin, formatTimeOfDay, startWithin } from "./format";
 import type { StatusView } from "./run-view";
 
 /** A live row with no update for this long is stale: its timer stops. */
@@ -107,8 +107,11 @@ export function rowReviewerLine(
   phase: string,
   nowMs: number,
   runEndedAt?: string,
+  runStartedAt?: string,
 ): RowReviewerLine {
-  const timer = reviewer.startedAt ? formatTimer(elapsedMs(reviewer.startedAt, endWithin(reviewer.endedAt, runEndedAt), nowMs)) : undefined;
+  const timer = reviewer.startedAt
+    ? formatTimer(elapsedMs(startWithin(reviewer.startedAt, runStartedAt), endWithin(reviewer.endedAt, runEndedAt), nowMs))
+    : undefined;
   const withTimer = (text: string) => (timer ? `${text} · ${timer}` : text);
   const verdict = reviewer.verdict ? capitalize(reviewer.verdict) : undefined;
   const findings = reviewer.findings !== undefined ? (reviewer.findings === 0 ? "no findings" : copy.timeline.finding(reviewer.findings)) : undefined;

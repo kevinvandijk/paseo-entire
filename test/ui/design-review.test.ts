@@ -1,14 +1,14 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { endWithin } from "../../client/format";
+import { endWithin, startWithin } from "../../client/format";
 import { reviewerLines } from "../../client/run-view";
 import { rowReviewerLine } from "../../client/timeline-view";
 import { buildFindingsMessage } from "../../server/findings";
-import { applyOutput, markReviewersFinished, settleReviewerTimes } from "../../server/engine/run-model";
+import { applyObservedProcesses, applyOutput, markReviewersFinished, settleReviewerTimes } from "../../server/engine/run-model";
 import { ReviewOutputParser } from "../../server/engine/output";
 import { projectRun } from "../../server/timeline";
-import { judgeSummaryText } from "../../shared/review-format";
+import { judgeSummaryText, splitJudgeLine } from "../../shared/review-format";
 import { REVIEW_STDOUT } from "../fixtures/entire";
 import { T0, doneRun, iso, reviewer, run } from "./fixtures";
 
@@ -124,5 +124,56 @@ describe("design review: the judge's summary without Entire's verdict prefix", (
     });
     expect(text).toContain("Judge (Claude Code · claude-model-judge): Both reviewers approve.");
     expect(text).not.toContain("approve —");
+  });
+});
+
+describe("verification round 2", () => {
+  it("strips only a known verdict before the judge's dash and keeps other text intact", () => {
+    expect(judgeSummaryText("The parser handles empty input — but crashes on null.")).toBe(
+      "The parser handles empty input — but crashes on null.",
+    );
+    expect(judgeSummaryText("request-changes — fix the null case.")).toBe("Fix the null case.");
+    expect(judgeSummaryText("Approved — looks good.")).toBe("Looks good.");
+    expect(judgeSummaryText("approve-with-nits")).toBe("");
+    expect(splitJudgeLine("Mostly fine — one nit")).toEqual({ summary: "Mostly fine — one nit" });
+  });
+
+  it("marks reviewers that were running at Stop as stopped, even when their process vanished while stopping", () => {
+    const state = run({
+      phase: "reviewing",
+      reviewers: [
+        reviewer({ key: "done-before", status: "finished", pid: 4101, startedAt: iso(0), endedAt: iso(10_000) }),
+        reviewer({ key: "killed", status: "running", pid: 4102, startedAt: iso(0), endedAt: undefined }),
+        reviewer({ key: "still-there", status: "running", pid: 4103, startedAt: iso(0), endedAt: undefined }),
+      ],
+    });
+    // Stop is requested: these reviewers were running then.
+    const runningAtStop = new Set(state.reviewers.filter((entry) => entry.status === "running").map((entry) => entry.key));
+    // While stopping, one process is gone: it is marked finished for now.
+    applyObservedProcesses(state, { reviewers: [{ pid: 4103, startedAtMs: T0, agent: "claude-code", model: "claude-model-a", descendantPids: [4103] }] }, iso(20_000));
+    expect(state.reviewers.find((entry) => entry.key === "killed")?.status).toBe("finished");
+    markReviewersFinished(state, iso(22_000), { stopped: true, runningAtStop });
+    expect(state.reviewers.map((entry) => [entry.key, entry.status, entry.endedAt])).toEqual([
+      ["done-before", "finished", iso(10_000)],
+      ["killed", "stopped", iso(20_000)],
+      ["still-there", "stopped", iso(22_000)],
+    ]);
+  });
+
+  it("never starts a reviewer's duration before the run's start", () => {
+    expect(startWithin(iso(-1_000), iso(0))).toBe(iso(0));
+    expect(startWithin(iso(2_000), iso(0))).toBe(iso(2_000));
+    expect(startWithin(undefined, iso(0))).toBeUndefined();
+    // ps start times are whole seconds: the reviewer seems to start a second before the run.
+    const stopped = run({
+      phase: "stopped",
+      startedAt: iso(0),
+      endedAt: iso(16_000),
+      reviewers: [reviewer({ status: "stopped", startedAt: iso(-1_000), endedAt: iso(16_000) })],
+    });
+    expect(reviewerLines(stopped, T0 + 60_000)[0]?.text).toBe("Stopped · 16s");
+    expect(rowReviewerLine({ label: "Codex · m", state: "stopped", startedAt: iso(-1_000), endedAt: iso(16_000) }, "stopped", T0 + 60_000, iso(16_000), iso(0)).text).toBe(
+      "Stopped · 0:16",
+    );
   });
 });

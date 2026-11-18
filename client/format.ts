@@ -65,6 +65,18 @@ export function endWithin(ownEnd: string | undefined, runEnd: string | undefined
   return Number.isFinite(own) && Number.isFinite(limit) && own > limit ? runEnd : ownEnd;
 }
 
+/**
+ * When something inside a run started, for its duration: its own start, but never before the
+ * run's (process start times are whole seconds, so a reviewer could seem to start first).
+ */
+export function startWithin(ownStart: string | undefined, runStart: string | undefined): string | undefined {
+  if (!ownStart) return undefined;
+  if (!runStart) return ownStart;
+  const own = Date.parse(ownStart);
+  const limit = Date.parse(runStart);
+  return Number.isFinite(own) && Number.isFinite(limit) && own < limit ? runStart : ownStart;
+}
+
 /** A path relative to the checkout when inside it, with `~` for the home folder otherwise. */
 export function displayPath(path: string, options: { checkout?: string; home?: string } = {}): string {
   const { checkout, home } = options;

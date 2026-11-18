@@ -103,6 +103,8 @@ interface RunRecord {
   exit?: ExitInfo;
   exitedAtMs?: number;
   stopRequested: boolean;
+  /** Reviewers still running or starting when Stop was requested: Stop ends them. */
+  runningAtStop?: ReadonlySet<string>;
   /**
    * Set when Stop came after Entire produced its result: what it ended. The run still ends as
    * done.
@@ -260,6 +262,9 @@ export class ReviewEngine {
 
     record.stopRequested = true;
     state.stopRequested = true;
+    record.runningAtStop = new Set(
+      state.reviewers.filter((reviewer) => reviewer.status === "running" || reviewer.status === "pending").map((reviewer) => reviewer.key),
+    );
     const command = formatCommandLine(state.command);
     const rootRunning = record.launched !== undefined && !record.launched.hasExited();
     if (state.phase === "finishing") {
@@ -524,7 +529,10 @@ export class ReviewEngine {
 
     // A stopped run stays stopping until its whole process tree is gone.
     if (record.stopRequested) await this.terminate(record);
-    markReviewersFinished(state, this.deps.now().toISOString(), { stopped: record.stopRequested === true });
+    markReviewersFinished(state, this.deps.now().toISOString(), {
+      stopped: record.stopRequested === true,
+      ...(record.runningAtStop ? { runningAtStop: record.runningAtStop } : {}),
+    });
 
     if (!exit.startError) {
       // A run the user stopped has no result to compare with Entire's records.

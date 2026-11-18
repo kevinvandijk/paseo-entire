@@ -16,7 +16,7 @@ import {
 } from "../shared/review-format";
 import { isTerminalPhase } from "../shared/run-state";
 import { copy } from "./copy";
-import { elapsedMs, endWithin, formatClock } from "./format";
+import { elapsedMs, endWithin, formatClock, startWithin } from "./format";
 
 /**
  * Pure mapping from the daemon's run state to what the panel and timeline row show. Kept free of
@@ -172,8 +172,9 @@ export function reviewerLines(run: PanelRun, nowMs: number): ReviewerLine[] {
   const stopped = run.phase === "stopped";
   return run.reviewers.map((reviewer): ReviewerLine => {
     const label = reviewerLabel(reviewer);
+    const runStart = run.startedAt ?? run.createdAt;
     const duration = reviewer.startedAt
-      ? formatDuration(elapsedMs(reviewer.startedAt, endWithin(reviewer.endedAt, run.endedAt), nowMs))
+      ? formatDuration(elapsedMs(startWithin(reviewer.startedAt, runStart), endWithin(reviewer.endedAt, run.endedAt), nowMs))
       : undefined;
     const withDuration = (text: string) => (duration ? `${text} · ${duration}` : text);
     const state = reviewerRowState(reviewer);

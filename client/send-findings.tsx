@@ -152,6 +152,7 @@ export function SendFindingsModal({
   };
 
   const overflowing = previewHeight > PREVIEW_MAX_HEIGHT;
+  const sendToLabel = copy.send.sendTo(target?.title ?? copy.untitledAgent);
   const footer = (
     <>
       {interrupting && target ? <Text style={text.warning}>{copy.send.working(target.title)}</Text> : null}
@@ -162,7 +163,8 @@ export function SendFindingsModal({
       <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
         <Button label={copy.send.cancel} onPress={onClose} style={compact ? { flex: 1 } : undefined} />
         <Button
-          label={interrupting ? copy.send.interruptAndSend : copy.send.sendTo(target?.title ?? copy.untitledAgent)}
+          label={interrupting ? copy.send.interruptAndSend : compact ? copy.send.send : sendToLabel}
+          accessibilityLabel={interrupting ? copy.send.interruptAndSend : sendToLabel}
           icon="Send"
           variant="primary"
           busy={busy}

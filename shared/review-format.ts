@@ -80,28 +80,36 @@ export function leadingVerdict(line: string): string | undefined {
   return undefined;
 }
 
-/** Splits Entire's judge line `verdict — summary` (an em dash with spaces) into its parts. */
-export function splitJudgeLine(line: string): { verdict?: string; summary?: string } {
-  const separator = line.indexOf(" — ");
-  if (separator !== -1) {
-    const summary = line.slice(separator + 3).trim();
-    return { verdict: line.slice(0, separator).trim() || undefined, ...(summary ? { summary: capitalize(summary) } : {}) };
-  }
-  const trimmed = line.trim();
-  return { verdict: leadingVerdict(trimmed), ...(trimmed ? { summary: capitalize(trimmed) } : {}) };
+/** Whether a text is exactly a known verdict, such as "approve" or "request-changes". */
+export function isVerdictText(text: string): boolean {
+  const normalized = normalizeVerdictText(text);
+  return normalized !== "" && VERDICTS.some((entry) => entry.words.includes(normalized));
 }
 
 /**
- * The judge's summary for display, without Entire's leading `verdict — ` and capitalized: the
- * verdict already shows on its own. Later lines are kept; a first line that is only the verdict
- * is dropped.
+ * Splits Entire's judge line `verdict — summary` (an em dash with spaces) into its parts. Only a
+ * known verdict before the dash counts as one: any other line is kept as written, dash included.
+ */
+export function splitJudgeLine(line: string): { verdict?: string; summary?: string } {
+  const trimmed = line.trim();
+  const separator = trimmed.indexOf(" — ");
+  if (separator !== -1 && isVerdictText(trimmed.slice(0, separator))) {
+    const summary = trimmed.slice(separator + 3).trim();
+    return { verdict: trimmed.slice(0, separator).trim(), ...(summary ? { summary: capitalize(summary) } : {}) };
+  }
+  if (isVerdictText(trimmed)) return { verdict: trimmed };
+  return { verdict: leadingVerdict(trimmed), ...(trimmed ? { summary: trimmed } : {}) };
+}
+
+/**
+ * The judge's summary for display, without Entire's leading `verdict — ` (only a known verdict
+ * is stripped): the verdict already shows on its own. Later lines are kept; a first line that is
+ * only the verdict is dropped.
  */
 export function judgeSummaryText(text: string): string {
   const [first = "", ...rest] = text.trim().split("\n");
-  const { verdict, summary } = splitJudgeLine(first);
-  const onlyVerdict = summary !== undefined && verdict !== undefined && normalizeVerdictText(summary) === normalizeVerdictText(verdict);
-  const head = onlyVerdict ? "" : (summary ?? "");
-  return [head, ...rest].join("\n").trim();
+  const { summary } = splitJudgeLine(first);
+  return [summary ?? "", ...rest].join("\n").trim();
 }
 
 export function capitalize(text: string): string {

@@ -88,7 +88,7 @@ function RowBody({ row, agentId }: { row: TimelineRow; agentId: string }) {
           ) : null}
           {row.failure ? <Text style={text.body}>{row.failure}</Text> : null}
           {(row.reviewers ?? []).map((reviewer, index) => {
-            const line = rowReviewerLine(reviewer, row.phase, now, row.endedAt);
+            const line = rowReviewerLine(reviewer, row.phase, now, row.endedAt, row.startedAt);
             return (
               <View key={`${reviewer.label}-${index}`} style={{ gap: 1 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>

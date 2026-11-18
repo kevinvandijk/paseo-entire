@@ -177,6 +177,8 @@ export const copy = {
     characters: (count: number) => `${count.toLocaleString("en-US")} characters`,
     cancel: "Cancel",
     sendTo: (agent: string) => `Send to ${agent}`,
+    /** The send button on phones, where "Send to {agent}" would be cut off. */
+    send: "Send",
     interruptAndSend: "Interrupt and send",
     working: (agent: string) => `${agent} is working. Sending interrupts its turn.`,
     mayInterrupt: (agent: string) =>

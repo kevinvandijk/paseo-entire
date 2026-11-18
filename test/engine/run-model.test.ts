@@ -73,7 +73,7 @@ describe("reviewers", () => {
           { agent: "claude-code", label: "claude-code:a  (claude-code, model a)", status: "failed", output: "- [high] x.ts:1: broken" },
         ],
       },
-    });
+    }, NOW);
     expect(state.reviewers).toEqual([
       expect.objectContaining({
         key: "claude-code:a",

@@ -1,4 +1,4 @@
-import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { previewFindingsRpc, sendFindingsRpc } from "../shared/rpc";
@@ -6,9 +6,10 @@ import { type AgentChoice, type AgentLike, agentChoices, loadWorkspaceAgents } f
 import { copy } from "./copy";
 import { getClient } from "./store";
 import { requiredConsent } from "../shared/send-consent";
-import { Button, CheckRow, ErrorLine, RadioRow, TextButton, useCopy, useText, useUi } from "./ui-kit";
+import { Button, CheckRow, Dialog, ErrorLine, RadioRow, TextButton, useCopy, useText, useUi } from "./ui-kit";
 
-const PREVIEW_LINES = 20;
+/** The preview shows about ten lines (monospace, 18 px each) until "Show full message". */
+export const PREVIEW_MAX_HEIGHT = 10 * 18;
 /** Agent statuses that can take a message (everything but closed). */
 const OPEN_STATUSES = ["initializing", "idle", "running", "error"] as const;
 
@@ -39,6 +40,8 @@ export function SendFindingsModal({
   const [note, setNote] = useState("");
   const [preview, setPreview] = useState<MaybeText>(null);
   const [showFull, setShowFull] = useState(false);
+  // The preview's full height, to know whether the limit hides anything.
+  const [previewHeight, setPreviewHeight] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MaybeText>(null);
   // Learned from the daemon since the list loaded: agents that started working, and agents
@@ -148,11 +151,30 @@ export function SendFindingsModal({
     }
   };
 
-  const lines = preview?.split("\n") ?? [];
-  const clamped = !showFull && lines.length > PREVIEW_LINES;
+  const overflowing = previewHeight > PREVIEW_MAX_HEIGHT;
+  const footer = (
+    <>
+      {interrupting && target ? <Text style={text.warning}>{copy.send.working(target.title)}</Text> : null}
+      {needsConfirmation && target ? (
+        <CheckRow checked={confirmed} onPress={() => setConfirmed(!confirmed)} label={copy.send.mayInterrupt(target.title)} />
+      ) : null}
+      {error ? <ErrorLine message={error} /> : null}
+      <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+        <Button label={copy.send.cancel} onPress={onClose} style={compact ? { flex: 1 } : undefined} />
+        <Button
+          label={interrupting ? copy.send.interruptAndSend : copy.send.sendTo(target?.title ?? copy.untitledAgent)}
+          icon="Send"
+          variant="primary"
+          busy={busy}
+          disabled={!target || (needsConfirmation && !confirmed)}
+          onPress={() => void send()}
+          style={compact ? { flex: 1 } : undefined}
+        />
+      </View>
+    </>
+  );
   return (
-    <Modal title={copy.send.title} open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
-      <Modal.Content>
+    <Dialog title={copy.send.title} open={open} onOpenChange={(next) => (next ? undefined : onClose())} footer={footer}>
         <Text style={text.cardTitle}>{copy.send.to}</Text>
         <View accessibilityRole="radiogroup">
           {agents === null ? (
@@ -206,33 +228,21 @@ export function SendFindingsModal({
           {preview ? <Button label={copy.copy} onPress={() => doCopy(preview)} /> : null}
         </View>
         <View style={{ backgroundColor: theme.colors.surface1, borderRadius: 6, padding: 10, gap: 6 }}>
-          <Text selectable style={text.mono}>
-            {preview === null ? copy.send.loadingPreview : clamped ? `${lines.slice(0, PREVIEW_LINES).join("\n")}\n…` : preview}
-          </Text>
-          {lines.length > PREVIEW_LINES ? (
+          {/* Limited by height, not lines: long lines wrap at the dialog's width. */}
+          <View style={{ maxHeight: showFull ? undefined : PREVIEW_MAX_HEIGHT, overflow: "hidden" }}>
+            <Text
+              selectable
+              style={text.mono}
+              onLayout={(event) => setPreviewHeight(event.nativeEvent.layout.height)}
+            >
+              {preview ?? copy.send.loadingPreview}
+            </Text>
+          </View>
+          {overflowing ? (
             <TextButton label={showFull ? copy.showLess : copy.send.showFull} onPress={() => setShowFull(!showFull)} />
           ) : null}
         </View>
         {preview !== null ? <Text style={text.secondary}>{copy.send.characters(preview.length)}</Text> : null}
-
-        {interrupting && target ? <Text style={text.warning}>{copy.send.working(target.title)}</Text> : null}
-        {needsConfirmation && target ? (
-          <CheckRow checked={confirmed} onPress={() => setConfirmed(!confirmed)} label={copy.send.mayInterrupt(target.title)} />
-        ) : null}
-        {error ? <ErrorLine message={error} /> : null}
-        <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
-          <Button label={copy.send.cancel} onPress={onClose} style={compact ? { flex: 1 } : undefined} />
-          <Button
-            label={interrupting ? copy.send.interruptAndSend : copy.send.sendTo(target?.title ?? copy.untitledAgent)}
-            icon="Send"
-            variant="primary"
-            busy={busy}
-            disabled={!target || (needsConfirmation && !confirmed)}
-            onPress={() => void send()}
-            style={compact ? { flex: 1 } : undefined}
-          />
-        </View>
-      </Modal.Content>
-    </Modal>
+    </Dialog>
   );
 }

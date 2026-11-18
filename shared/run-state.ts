@@ -49,6 +49,8 @@ export const reviewerStatusSchema = z.enum([
   "succeeded",
   "failed",
   "cancelled",
+  /** Still running when the person stopped the review; Stop ended it. */
+  "stopped",
   "unknown",
 ]);
 export type ReviewerStatus = z.infer<typeof reviewerStatusSchema>;

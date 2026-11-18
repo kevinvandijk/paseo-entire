@@ -1,6 +1,7 @@
 {
   "id": "paseo-entire",
   "name": "Entire Reviews",
+  "icon": "assets/icon.png",
   "description": "Start Entire code reviews from Paseo and follow them live.",
   "media": [],
   "requirements": {

@@ -1,6 +1,6 @@
 import { gateMessageLines } from "../shared/gate-summary";
 import { type RpcFailure, type RunDetail, rpcFailure } from "../shared/rpc";
-import { agentLabel, findingsCommand, reviewerLabel, verdictDisplay } from "../shared/review-format";
+import { agentLabel, findingsCommand, judgeSummaryText, reviewerLabel, verdictDisplay } from "../shared/review-format";
 import type { GateState, RunState } from "../shared/run-state";
 import type { SentFindings } from "../shared/panel";
 import { type SendConsent, canSteer, decideSend } from "../shared/send-consent";
@@ -60,7 +60,8 @@ export function buildFindingsMessage(input: FindingsMessageInput): string {
   const when = run.startedAt ?? run.createdAt;
   head.push(capText(`Entire review of ${input.repoLabel}${scope} (${formatTime(when)})`, SECTION_LIMITS.line));
   head.push(`Verdict: ${capText(verdictDisplay(run.verdict).value, SECTION_LIMITS.line)}`);
-  const judgeText = detail.judgeText ?? run.judgeSummary;
+  const judgeRaw = detail.judgeText ?? run.judgeSummary;
+  const judgeText = judgeRaw ? judgeSummaryText(judgeRaw) : "";
   if (judgeText) {
     const judge = run.judge ? agentLabel(run.judge.agent, run.judge.model) : "";
     head.push(capText(`Judge${judge ? ` (${judge})` : ""}: ${judgeText.trim()}`, SECTION_LIMITS.judge));

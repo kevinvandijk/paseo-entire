@@ -83,6 +83,7 @@ export const copy = {
   liveUnavailable: "Running · live activity unavailable",
   quietFor: (duration: string) => `quiet for ${duration}`,
   finishedWaiting: "Finished, waiting for the others",
+  finished: "Finished",
   failed: "Failed",
   cancelled: "Cancelled",
   stopped: "Stopped",
@@ -212,7 +213,7 @@ export const copy = {
   settings: {
     screenTitle: "Repositories",
     intro:
-      "Entire Reviews runs only the commands you set up here. The review command runs when you start a review. A status command runs after each review and when you open or refresh the panel. To check your setup it also runs entire --version and entire status in the repository.",
+      "Entire Reviews runs only the commands you set up here. The review command runs when you start a review. A status command runs after each review and when you open or refresh the panel. To check your setup it also runs \"entire version\" and \"entire status\" in the repository.",
     repositories: "Repositories",
     edit: "Edit",
     add: "Add",
@@ -231,6 +232,7 @@ export const copy = {
     sourceNote: "These come from Entire and Codex, not from this plugin.",
     entireDocs: "Entire documentation",
     back: "Repositories",
+    backLabel: "Back to repositories",
     repository: "Repository",
     mainCheckout: "Main checkout",
     mainCheckoutHint: "The repository's main folder. Its worktrees share these settings.",
@@ -242,7 +244,7 @@ export const copy = {
     runs: "Runs",
     entireProfile: "Entire profile",
     customCommand: "Custom command",
-    profileModeHint: "Runs entire review with the profile below, in the workspace folder.",
+    profileModeHint: 'Runs "entire review" with the profile below, in the workspace folder.',
     commandModeHint: "Runs your command in the workspace folder.",
     profile: "Profile",
     profilesFound: (profiles: readonly string[]) =>
@@ -255,7 +257,7 @@ export const copy = {
     statusCommandHint: "Prints the gate's state as JSON. Runs after each review and when you open or refresh the panel.",
     marker: "Round running marker (optional)",
     markerHint:
-      "A file that exists only while a review round runs, so the panel can show rounds started outside Paseo. Relative to the checkout's git folder, the one git rev-parse --git-dir prints (each worktree has its own).",
+      "A file that exists only while a review round runs, so the panel can show rounds started outside Paseo. Relative to the checkout's git folder, the one \"git rev-parse --git-dir\" prints (each worktree has its own).",
     environment: "Environment",
     extraPath: "Extra PATH entries",
     extraPathHint:

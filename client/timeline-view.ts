@@ -1,7 +1,7 @@
 import { capitalize, formatDuration, formatTimer, type Tone } from "../shared/review-format";
 import type { TimelineRow, TimelineRowReviewer } from "../shared/timeline-row";
 import { copy } from "./copy";
-import { elapsedMs, formatTimeOfDay } from "./format";
+import { elapsedMs, endWithin, formatTimeOfDay } from "./format";
 import type { StatusView } from "./run-view";
 
 /** A live row with no update for this long is stale: its timer stops. */
@@ -102,8 +102,13 @@ export interface RowReviewerLine {
 }
 
 /** A reviewer in the expanded row: `◌ Claude Code · model` / `Running npm test · 1:04`. */
-export function rowReviewerLine(reviewer: TimelineRowReviewer, phase: string, nowMs: number): RowReviewerLine {
-  const timer = reviewer.startedAt ? formatTimer(elapsedMs(reviewer.startedAt, reviewer.endedAt, nowMs)) : undefined;
+export function rowReviewerLine(
+  reviewer: TimelineRowReviewer,
+  phase: string,
+  nowMs: number,
+  runEndedAt?: string,
+): RowReviewerLine {
+  const timer = reviewer.startedAt ? formatTimer(elapsedMs(reviewer.startedAt, endWithin(reviewer.endedAt, runEndedAt), nowMs)) : undefined;
   const withTimer = (text: string) => (timer ? `${text} · ${timer}` : text);
   const verdict = reviewer.verdict ? capitalize(reviewer.verdict) : undefined;
   const findings = reviewer.findings !== undefined ? (reviewer.findings === 0 ? "no findings" : copy.timeline.finding(reviewer.findings)) : undefined;
@@ -136,6 +141,8 @@ export function rowReviewerLine(reviewer: TimelineRowReviewer, phase: string, no
         label: reviewer.label,
         text: withTimer(phase === "stopped" ? copy.stopped : copy.cancelled),
       };
+    case "stopped":
+      return { status: { kind: "stop", tone: "neutral", label: copy.stopped }, label: reviewer.label, text: withTimer(copy.stopped) };
     default:
       return { status: { kind: "circle", tone: "neutral", label: copy.statusUnknown }, label: reviewer.label, text: copy.statusUnknown };
   }

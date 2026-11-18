@@ -198,6 +198,8 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
               />
             </>
           ) : null}
+          {/* While a run is active its card comes first: the gate status only updates when it ends. */}
+          {active && card ? <RunCard run={card} context={{ ...runContext, sent: sentFor(card.id) }} /> : null}
           {configured && repo.hasStatusCommand ? (
             <GateCard
               gate={gate.data}
@@ -209,7 +211,7 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
               onRefresh={() => void refreshGate()}
             />
           ) : null}
-          {card ? <RunCard run={card} context={{ ...runContext, sent: sentFor(card.id) }} /> : null}
+          {!active && card ? <RunCard run={card} context={{ ...runContext, sent: sentFor(card.id) }} /> : null}
           <HistoryCard runs={history} context={runContext} sentFor={sentFor} {...(historyFocus ? { focusRunId: historyFocus } : {})} />
         </>
       ) : null}

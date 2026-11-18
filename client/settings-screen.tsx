@@ -2,17 +2,16 @@ import { settingsRpc } from "@getpaseo/plugin";
 import { type PluginSurfaceProps, type SettingsState, useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
   ExternalLink,
-  Modal,
   SettingsAction,
   SettingsCard,
   SettingsInput,
-  type SettingsInputHandle,
   SettingsRow,
   SettingsSection,
   SettingsSelect,
+  TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { type RepoInspection, inspectRepoRpc } from "../shared/rpc";
 import { type ReviewMode, entireSettings, repoSettingsFor, repoSettingsSchema } from "../shared/settings";
@@ -40,7 +39,7 @@ import {
   submitRepoForm,
 } from "./settings-form";
 import { subscribeSetup, takeSetup } from "./store";
-import { Button, ErrorLine, TextButton, UiProvider, useText, useUi } from "./ui-kit";
+import { Button, Dialog, ErrorLine, MONOSPACE, TextButton, UiProvider, useText, useUi } from "./ui-kit";
 import { ENTIRE_DOCS_URL } from "./panel/setup";
 
 type SettingsSchema = typeof entireSettings.schema;
@@ -157,7 +156,10 @@ function RepoList({ settings, onAdd, onEdit }: { settings: ReadySettings; onAdd(
       <SettingsSection title={copy.settings.goodToKnow}>
         <View style={{ gap: 6 }}>
           {[copy.settings.hooksNote, copy.settings.metadataNote, copy.settings.codexNote].map((note) => (
-            <Text key={note} style={text.secondary}>{`• ${note}`}</Text>
+            <View key={note} style={{ flexDirection: "row", gap: 6 }}>
+              <Text style={text.secondary}>•</Text>
+              <Text style={[text.secondary, { flex: 1 }]}>{note}</Text>
+            </View>
           ))}
           <Text style={text.secondary}>{copy.settings.sourceNote}</Text>
           <ExternalLink href={ENTIRE_DOCS_URL}>{copy.settings.entireDocs}</ExternalLink>
@@ -185,7 +187,6 @@ function RepoForm({
   const { theme } = useUi();
   const toast = useToast();
   const inspect = useRpc(inspectRepoRpc);
-  const pathInput = useRef<SettingsInputHandle>(null);
   // The values and revision the draft saves against: those the form opened with, then exactly
   // the snapshot a Reload read. Later changes never become the base, so they cause a conflict.
   const [base, setBase] = useState<FormBase>(() => ready);
@@ -321,27 +322,33 @@ function RepoForm({
 
   return (
     <View style={{ gap: 16 }}>
-      <TextButton label={copy.settings.back} icon="ChevronLeft" onPress={close} disabled={busy} />
+      <TextButton
+        label={copy.settings.back}
+        accessibilityLabel={copy.settings.backLabel}
+        icon="ChevronLeft"
+        onPress={close}
+        disabled={busy}
+      />
 
       <SettingsSection title={copy.settings.repository}>
         <SettingsCard>
           {editing ? (
-            <SettingsRow label={copy.settings.mainCheckout} hint={copy.settings.mainCheckoutHint}>
+            <FieldRow label={copy.settings.mainCheckout} hint={copy.settings.mainCheckoutHint}>
               <Text selectable style={text.body}>
-                {target.key}
+                {displayPath(target.key, { ...(homeOf(target.key) ? { home: homeOf(target.key) } : {}) })}
               </Text>
-            </SettingsRow>
+            </FieldRow>
           ) : (
-            <SettingsInput
-              ref={pathInput}
-              label={copy.settings.mainCheckout}
-              hint={copy.settings.mainCheckoutHint}
-              initialValue={path}
-              placeholder="/Users/you/dev/acme/api"
-              error={errors.path ?? null}
-              disabled={busy}
-              onChangeText={setPath}
-            />
+            <FieldRow label={copy.settings.mainCheckout} hint={copy.settings.mainCheckoutHint} error={errors.path}>
+              <FieldInput
+                label={copy.settings.mainCheckout}
+                value={path}
+                placeholder="/Users/you/dev/acme/api"
+                disabled={busy}
+                invalid={Boolean(errors.path)}
+                onChangeText={setPath}
+              />
+            </FieldRow>
           )}
         </SettingsCard>
         {inspection ? (
@@ -378,27 +385,29 @@ function RepoForm({
               onChangeText={change("profile")}
             />
           ) : (
-            <SettingsInput
-              key="command"
-              label={copy.settings.command}
-              hint={copy.settings.commandHint}
-              initialValue={draft.command}
-              placeholder="scripts/review-gate run"
-              disabled={busy}
-              error={errors.command ?? null}
-              onChangeText={change("command")}
-            />
+            <FieldRow key="command" label={copy.settings.command} hint={copy.settings.commandHint} error={errors.command}>
+              <FieldInput
+                label={copy.settings.command}
+                value={draft.command}
+                placeholder="scripts/review-gate run"
+                mono
+                disabled={busy}
+                invalid={Boolean(errors.command)}
+                onChangeText={change("command")}
+              />
+            </FieldRow>
           )}
-          <SettingsInput
-            key="status"
-            label={copy.settings.statusCommand}
-            hint={copy.settings.statusCommandHint}
-            initialValue={draft.statusCommand}
-            placeholder="scripts/review-gate status"
-            disabled={busy}
-            error={errors.statusCommand ?? null}
-            onChangeText={change("statusCommand")}
-          />
+          <FieldRow key="status" label={copy.settings.statusCommand} hint={copy.settings.statusCommandHint} error={errors.statusCommand}>
+            <FieldInput
+              label={copy.settings.statusCommand}
+              value={draft.statusCommand}
+              placeholder="scripts/review-gate status"
+              mono
+              disabled={busy}
+              invalid={Boolean(errors.statusCommand)}
+              onChangeText={change("statusCommand")}
+            />
+          </FieldRow>
           <SettingsInput
             key="marker"
             label={copy.settings.marker}
@@ -424,15 +433,17 @@ function RepoForm({
 
       <SettingsSection title={copy.settings.environment}>
         <SettingsCard>
-          <SettingsInput
-            label={copy.settings.extraPath}
-            hint={copy.settings.extraPathHint}
-            initialValue={draft.extraPath}
-            placeholder="/Users/you/.local/share/mise/shims"
-            disabled={busy}
-            error={errors.extraPath ?? null}
-            onChangeText={change("extraPath")}
-          />
+          <FieldRow label={copy.settings.extraPath} hint={copy.settings.extraPathHint} error={errors.extraPath}>
+            <FieldInput
+              label={copy.settings.extraPath}
+              value={draft.extraPath}
+              placeholder="/Users/you/.local/share/mise/shims"
+              mono
+              disabled={busy}
+              invalid={Boolean(errors.extraPath)}
+              onChangeText={change("extraPath")}
+            />
+          </FieldRow>
         </SettingsCard>
       </SettingsSection>
 
@@ -449,15 +460,83 @@ function RepoForm({
       {editing ? (
         <Button label={copy.settings.remove} variant="danger" disabled={busy} onPress={() => setRemoving(true)} />
       ) : null}
-      <Modal title={copy.settings.removeTitle(label)} open={removing} onOpenChange={(next) => (next || saveGuard.saving ? undefined : setRemoving(false))}>
-        <Modal.Content>
-          <Text style={text.body}>{copy.settings.removeBody}</Text>
-          <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
-            <Button label={copy.settings.cancel} onPress={saveGuard.guard(() => setRemoving(false))} disabled={busy} />
-            <Button label={copy.settings.removeConfirm} variant="danger" busy={saving} disabled={busy} onPress={() => void remove()} />
-          </View>
-        </Modal.Content>
-      </Modal>
+      <Dialog
+        title={copy.settings.removeTitle(label)}
+        open={removing}
+        onOpenChange={(next) => (next || saveGuard.saving ? undefined : setRemoving(false))}
+      >
+        <Text style={text.body}>{copy.settings.removeBody}</Text>
+        <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+          <Button label={copy.settings.cancel} onPress={saveGuard.guard(() => setRemoving(false))} disabled={busy} />
+          <Button label={copy.settings.removeConfirm} variant="danger" busy={saving} disabled={busy} onPress={() => void remove()} />
+        </View>
+      </Dialog>
     </View>
+  );
+}
+
+/**
+ * A settings row for a long value: label and hint like Paseo's `SettingsRow`, the field below
+ * them across the row's whole width (Paseo's `SettingsInput` keeps its field narrow), then the
+ * field's error.
+ */
+function FieldRow({ label, hint, error, children }: { label: string; hint?: string; error?: string | undefined; children: ReactNode }) {
+  const { theme } = useUi();
+  return (
+    <View style={{ paddingHorizontal: 16, paddingVertical: 14, gap: 8 }}>
+      <View style={{ gap: 2 }}>
+        <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: theme.colors.foreground }}>{label}</Text>
+        {hint ? <Text style={{ fontSize: 12, lineHeight: 17, color: theme.colors.foregroundMuted }}>{hint}</Text> : null}
+      </View>
+      {children}
+      {error ? <ErrorLine message={error} /> : null}
+    </View>
+  );
+}
+
+/** A full-width text field styled like Paseo's settings fields. */
+function FieldInput({
+  label,
+  value,
+  placeholder,
+  mono = false,
+  disabled = false,
+  invalid = false,
+  onChangeText,
+}: {
+  label: string;
+  value: string;
+  placeholder: string;
+  mono?: boolean;
+  disabled?: boolean;
+  invalid?: boolean;
+  onChangeText(value: string): void;
+}) {
+  const { theme } = useUi();
+  return (
+    <TextInput
+      accessibilityLabel={label}
+      value={value}
+      onChangeText={onChangeText}
+      placeholder={placeholder}
+      placeholderTextColor={theme.colors.foregroundMuted}
+      editable={!disabled}
+      autoCapitalize="none"
+      autoCorrect={false}
+      spellCheck={false}
+      style={{
+        backgroundColor: theme.colors.surface2,
+        borderWidth: 1,
+        borderColor: invalid ? theme.colors.statusDanger : theme.colors.border,
+        borderRadius: 8,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        color: theme.colors.foreground,
+        fontSize: 13,
+        lineHeight: 18,
+        opacity: disabled ? 0.6 : 1,
+        ...(mono ? { fontFamily: MONOSPACE } : {}),
+      }}
+    />
   );
 }

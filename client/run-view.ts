@@ -16,7 +16,7 @@ import {
 } from "../shared/review-format";
 import { isTerminalPhase } from "../shared/run-state";
 import { copy } from "./copy";
-import { elapsedMs, formatClock } from "./format";
+import { elapsedMs, endWithin, formatClock } from "./format";
 
 /**
  * Pure mapping from the daemon's run state to what the panel and timeline row show. Kept free of
@@ -172,7 +172,9 @@ export function reviewerLines(run: PanelRun, nowMs: number): ReviewerLine[] {
   const stopped = run.phase === "stopped";
   return run.reviewers.map((reviewer): ReviewerLine => {
     const label = reviewerLabel(reviewer);
-    const duration = reviewer.startedAt ? formatDuration(elapsedMs(reviewer.startedAt, reviewer.endedAt, nowMs)) : undefined;
+    const duration = reviewer.startedAt
+      ? formatDuration(elapsedMs(reviewer.startedAt, endWithin(reviewer.endedAt, run.endedAt), nowMs))
+      : undefined;
     const withDuration = (text: string) => (duration ? `${text} · ${duration}` : text);
     const state = reviewerRowState(reviewer);
     const base = { key: reviewer.key, label, state };
@@ -198,8 +200,8 @@ export function reviewerLines(run: PanelRun, nowMs: number): ReviewerLine[] {
       case "finished":
         return {
           ...base,
-          status: { kind: "check", tone: "neutral", label: "Finished" },
-          text: stopped ? withDuration("Finished") : copy.finishedWaiting,
+          status: { kind: "check", tone: "neutral", label: copy.finished },
+          text: stopped ? withDuration(copy.finished) : copy.finishedWaiting,
           live: false,
         };
       case "succeeded":
@@ -233,6 +235,8 @@ export function reviewerLines(run: PanelRun, nowMs: number): ReviewerLine[] {
           text: withDuration(stopped ? copy.stopped : copy.cancelled),
           live: false,
         };
+      case "stopped":
+        return { ...base, status: { kind: "stop", tone: "neutral", label: copy.stopped }, text: withDuration(copy.stopped), live: false };
       default:
         return { ...base, status: { kind: "circle", tone: "neutral", label: copy.statusUnknown }, text: copy.statusUnknown, live: false };
     }

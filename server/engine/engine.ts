@@ -480,7 +480,9 @@ export class ReviewEngine {
       const lines = await launched.readOutput(final);
       for (const line of lines.stdout) parser.stdout(line);
       for (const line of lines.stderr) parser.stderr(line);
-      for (const [key, output] of applyOutput(record.state, parser)) record.reviewerOutputs.set(key, output);
+      for (const [key, output] of applyOutput(record.state, parser, this.deps.now().toISOString())) {
+        record.reviewerOutputs.set(key, output);
+      }
     });
     record.outputQueue = next.catch(() => {});
     await next;
@@ -522,7 +524,7 @@ export class ReviewEngine {
 
     // A stopped run stays stopping until its whole process tree is gone.
     if (record.stopRequested) await this.terminate(record);
-    markReviewersFinished(state, this.deps.now().toISOString());
+    markReviewersFinished(state, this.deps.now().toISOString(), { stopped: record.stopRequested === true });
 
     if (!exit.startError) {
       // A run the user stopped has no result to compare with Entire's records.
@@ -630,7 +632,7 @@ export class ReviewEngine {
       sessionIds: await this.runSessionIds(record).catch(() => new Set<string>()),
     });
     if (!manifest) return false;
-    for (const [key, output] of applyManifest(state, manifest)) {
+    for (const [key, output] of applyManifest(state, manifest, this.deps.now().toISOString())) {
       // Entire's printed section holds every message; the manifest only the final one.
       if (!record.reviewerOutputs.has(key)) record.reviewerOutputs.set(key, output);
     }

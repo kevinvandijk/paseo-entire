@@ -1,6 +1,7 @@
 import {
   activityLabel,
   agentLabel,
+  judgeSummaryText,
   reviewerLabel,
   reviewerRowState,
   truncate,
@@ -73,7 +74,9 @@ export function projectRun(run: RunState, updatedAt: string): TimelineRow {
           verdict: {
             value: truncate(verdict.value, TIMELINE_LIMITS.verdict),
             tone: verdict.tone,
-            ...(run.judgeSummary ? { summary: truncate(run.judgeSummary, TIMELINE_LIMITS.summary) } : {}),
+            ...(run.judgeSummary && judgeSummaryText(run.judgeSummary)
+              ? { summary: truncate(judgeSummaryText(run.judgeSummary), TIMELINE_LIMITS.summary) }
+              : {}),
           },
         }
       : {}),

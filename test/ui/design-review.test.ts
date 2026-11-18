@@ -1,0 +1,128 @@
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { endWithin } from "../../client/format";
+import { reviewerLines } from "../../client/run-view";
+import { rowReviewerLine } from "../../client/timeline-view";
+import { buildFindingsMessage } from "../../server/findings";
+import { applyOutput, markReviewersFinished, settleReviewerTimes } from "../../server/engine/run-model";
+import { ReviewOutputParser } from "../../server/engine/output";
+import { projectRun } from "../../server/timeline";
+import { judgeSummaryText } from "../../shared/review-format";
+import { REVIEW_STDOUT } from "../fixtures/entire";
+import { T0, doneRun, iso, reviewer, run } from "./fixtures";
+
+function sourceFiles(directory: string): string[] {
+  return readdirSync(directory).flatMap((name) => {
+    const entry = path.join(directory, name);
+    return statSync(entry).isDirectory() ? sourceFiles(entry) : /\.tsx?$/.test(name) ? [entry] : [];
+  });
+}
+
+describe("design review: dialogs on phones", () => {
+  it("opens every plugin dialog through the UI kit's Dialog, which provides the kit again inside it", () => {
+    // On phones Paseo renders Modal content outside the plugin's tree; a bare Modal crashed there.
+    const root = path.resolve(__dirname, "../..");
+    const offenders = [...sourceFiles(path.join(root, "client")), path.join(root, "index.client.tsx")]
+      .filter((file) => !file.endsWith(path.join("client", "ui-kit.tsx")))
+      .filter((file) => /\bModal\b/.test(readFileSync(file, "utf8").replace(/\/\/.*$|\/\*[\s\S]*?\*\//gm, "")))
+      .map((file) => path.relative(root, file));
+    expect(offenders).toEqual([]);
+    const kit = readFileSync(path.join(root, "client", "ui-kit.tsx"), "utf8");
+    expect(kit).toMatch(/<Modal\.Content[^>]*>\s*<UiProvider value=\{ui\}>/);
+  });
+});
+
+describe("design review: reviewer durations stop when reviewers end", () => {
+  it("gives a reviewer settled from Entire's counts an end time", () => {
+    const state = run({ reviewers: [reviewer({ status: "running", startedAt: iso(0), endedAt: undefined })] });
+    const parser = new ReviewOutputParser();
+    for (const line of REVIEW_STDOUT) parser.stdout(line);
+    applyOutput(state, parser, iso(90_000));
+    const settled = state.reviewers.find((entry) => entry.status === "succeeded" && entry.startedAt === iso(0));
+    expect(settled?.endedAt).toBe(iso(90_000));
+  });
+
+  it("keeps an earlier end and leaves running reviewers open", () => {
+    const state = run({
+      reviewers: [
+        reviewer({ key: "a", status: "failed", startedAt: iso(0), endedAt: iso(30_000) }),
+        reviewer({ key: "b", status: "running", startedAt: iso(0), endedAt: undefined }),
+        reviewer({ key: "c", status: "cancelled", startedAt: iso(0), endedAt: undefined }),
+      ],
+    });
+    settleReviewerTimes(state, iso(60_000));
+    expect(state.reviewers.map((entry) => entry.endedAt)).toEqual([iso(30_000), undefined, iso(60_000)]);
+  });
+
+  it("never counts a reviewer past the run's end in the panel or the timeline row", () => {
+    expect(endWithin(undefined, iso(50_000))).toBe(iso(50_000));
+    expect(endWithin(iso(70_000), iso(50_000))).toBe(iso(50_000));
+    expect(endWithin(iso(30_000), iso(50_000))).toBe(iso(30_000));
+    expect(endWithin(iso(30_000), undefined)).toBe(iso(30_000));
+
+    const finished = doneRun({
+      endedAt: iso(50_000),
+      reviewers: [reviewer({ status: "succeeded", verdict: "approve", startedAt: iso(0), endedAt: undefined, inManifest: true })],
+    });
+    // An hour later the duration still ends with the run.
+    const [line] = reviewerLines(finished, T0 + 3_600_000);
+    expect(line?.text).toMatch(/50s$/);
+    const row = rowReviewerLine({ label: "Claude Code · m", state: "failed", startedAt: iso(0) }, "done", T0 + 3_600_000, iso(50_000));
+    expect(row.text).toBe("Failed · 0:50");
+  });
+});
+
+describe("design review: stopped reviewers", () => {
+  it("marks reviewers still running at Stop as stopped, and ones that finished before as finished", () => {
+    const state = run({
+      phase: "stopping",
+      reviewers: [
+        reviewer({ key: "done-before", status: "finished", startedAt: iso(0), endedAt: iso(10_000) }),
+        reviewer({ key: "still-running", status: "running", startedAt: iso(0), endedAt: undefined }),
+      ],
+    });
+    markReviewersFinished(state, iso(26_000), { stopped: true });
+    expect(state.reviewers.map((entry) => [entry.key, entry.status, entry.endedAt])).toEqual([
+      ["done-before", "finished", iso(10_000)],
+      ["still-running", "stopped", iso(26_000)],
+    ]);
+
+    const lines = reviewerLines({ ...state, phase: "stopped", endedAt: iso(26_000) }, T0 + 60_000);
+    expect(lines.map((line) => [line.state, line.status.kind, line.text])).toEqual([
+      ["finished", "check", "Finished · 10s"],
+      ["stopped", "stop", "Stopped · 26s"],
+    ]);
+    expect(rowReviewerLine({ label: "Codex · m", state: "stopped", startedAt: iso(0), endedAt: iso(26_000) }, "stopped", T0 + 60_000).text).toBe(
+      "Stopped · 0:26",
+    );
+  });
+
+  it("keeps marking reviewers finished when the review ends on its own", () => {
+    const state = run({ reviewers: [reviewer({ status: "running", startedAt: iso(0), endedAt: undefined })] });
+    markReviewersFinished(state, iso(40_000));
+    expect(state.reviewers[0]).toMatchObject({ status: "finished", endedAt: iso(40_000) });
+  });
+});
+
+describe("design review: the judge's summary without Entire's verdict prefix", () => {
+  it("drops the leading verdict and capitalizes the summary", () => {
+    expect(judgeSummaryText("approve — both reviewers approve; one low finding.")).toBe("Both reviewers approve; one low finding.");
+    expect(judgeSummaryText("approve with nits — small change.\nSee the parser.")).toBe("Small change.\nSee the parser.");
+    expect(judgeSummaryText("approve")).toBe("");
+    expect(judgeSummaryText("The change is fine.")).toBe("The change is fine.");
+  });
+
+  it("shows only the summary in the timeline row and the findings message", () => {
+    const finished = doneRun({ judgeSummary: "approve — both reviewers approve." });
+    expect(projectRun(finished, iso(120_000)).verdict?.summary).toBe("Both reviewers approve.");
+    const text = buildFindingsMessage({
+      run: finished,
+      detail: { reviewerOutputs: {}, judgeText: "approve — both reviewers approve.", changedPaths: [] },
+      repoLabel: "acme/api",
+      formatTime: () => "Mar 4, 10:00 AM",
+    });
+    expect(text).toContain("Judge (Claude Code · claude-model-judge): Both reviewers approve.");
+    expect(text).not.toContain("approve —");
+  });
+});

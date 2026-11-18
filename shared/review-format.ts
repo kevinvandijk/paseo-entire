@@ -91,6 +91,19 @@ export function splitJudgeLine(line: string): { verdict?: string; summary?: stri
   return { verdict: leadingVerdict(trimmed), ...(trimmed ? { summary: capitalize(trimmed) } : {}) };
 }
 
+/**
+ * The judge's summary for display, without Entire's leading `verdict — ` and capitalized: the
+ * verdict already shows on its own. Later lines are kept; a first line that is only the verdict
+ * is dropped.
+ */
+export function judgeSummaryText(text: string): string {
+  const [first = "", ...rest] = text.trim().split("\n");
+  const { verdict, summary } = splitJudgeLine(first);
+  const onlyVerdict = summary !== undefined && verdict !== undefined && normalizeVerdictText(summary) === normalizeVerdictText(verdict);
+  const head = onlyVerdict ? "" : (summary ?? "");
+  return [head, ...rest].join("\n").trim();
+}
+
 export function capitalize(text: string): string {
   return text.length === 0 ? text : text[0]!.toUpperCase() + text.slice(1);
 }
@@ -218,6 +231,7 @@ export type ReviewerRowState =
   | "succeeded"
   | "failed"
   | "cancelled"
+  | "stopped"
   | "unrecorded"
   | "unknown";
 
@@ -235,6 +249,8 @@ export function reviewerRowState(reviewer: Pick<Reviewer, "status" | "inManifest
       return "failed";
     case "cancelled":
       return "cancelled";
+    case "stopped":
+      return "stopped";
     default:
       return "unknown";
   }

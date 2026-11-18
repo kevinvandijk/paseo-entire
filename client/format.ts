@@ -53,6 +53,18 @@ export function elapsedMs(startIso: string | undefined, endIso: string | undefin
   return Math.max(0, (Number.isFinite(end) ? end : nowMs) - start);
 }
 
+/**
+ * When something inside a run stopped, for its duration: its own end, else the run's, and never
+ * after the run's end. A reviewer of a finished run never keeps counting.
+ */
+export function endWithin(ownEnd: string | undefined, runEnd: string | undefined): string | undefined {
+  if (!ownEnd) return runEnd;
+  if (!runEnd) return ownEnd;
+  const own = Date.parse(ownEnd);
+  const limit = Date.parse(runEnd);
+  return Number.isFinite(own) && Number.isFinite(limit) && own > limit ? runEnd : ownEnd;
+}
+
 /** A path relative to the checkout when inside it, with `~` for the home folder otherwise. */
 export function displayPath(path: string, options: { checkout?: string; home?: string } = {}): string {
   const { checkout, home } = options;

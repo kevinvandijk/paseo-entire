@@ -1,5 +1,5 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import { Icon, type ToastApi, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, type ToastApi, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { createContext, type ReactNode, useContext, useMemo, useState } from "react";
 import {
   ActivityIndicator,
@@ -39,6 +39,56 @@ export function useUi(): UiContextValue {
   const value = useContext(UiContext);
   if (!value) throw new Error("UiProvider is missing.");
   return value;
+}
+
+/**
+ * A plugin dialog. On phones Paseo renders `Modal` content in a bottom sheet outside the plugin's
+ * React tree, so the UI kit's provider is created again inside it, with the value of the
+ * component that opens the dialog (this one runs in that tree). With a `footer`, the body
+ * scrolls on its own and the footer, the dialog's buttons, stays visible below it.
+ */
+export function Dialog({
+  title,
+  open,
+  onOpenChange,
+  footer,
+  children,
+}: {
+  title: string;
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  footer?: ReactNode;
+  children: ReactNode;
+}) {
+  const ui = useUi();
+  return (
+    <Modal title={title} open={open} onOpenChange={onOpenChange}>
+      {footer ? (
+        <Modal.Content scrollable={false} contentContainerStyle={{ padding: 0, gap: 0 }}>
+          <UiProvider value={ui}>
+            <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ padding: 24, gap: 16 }}>
+              {children}
+            </ScrollView>
+            <View
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: ui.theme.colors.border,
+                paddingHorizontal: 24,
+                paddingVertical: 16,
+                gap: 12,
+              }}
+            >
+              {footer}
+            </View>
+          </UiProvider>
+        </Modal.Content>
+      ) : (
+        <Modal.Content>
+          <UiProvider value={ui}>{children}</UiProvider>
+        </Modal.Content>
+      )}
+    </Modal>
+  );
 }
 
 export function widthClass(width: number): WidthClass {
@@ -197,17 +247,20 @@ export function TextButton({
   icon,
   onPress,
   disabled = false,
+  accessibilityLabel,
 }: {
   label: string;
   icon?: string;
   onPress(): void;
   disabled?: boolean;
+  /** When the visible label alone does not say where the button goes. */
+  accessibilityLabel?: string;
 }) {
   const { theme, compact } = useUi();
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}

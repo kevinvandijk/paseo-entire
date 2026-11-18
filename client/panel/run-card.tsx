@@ -1,11 +1,11 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, Markdown, Modal } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { formatCommandLine } from "../../shared/command-line";
 import type { PanelRepo, PanelRun, SentFindings } from "../../shared/panel";
-import { findingsCommand, formatTimer, verdictDisplay } from "../../shared/review-format";
+import { findingsCommand, formatTimer, judgeSummaryText, verdictDisplay } from "../../shared/review-format";
 import { getRunDetailRpc, startReviewRpc, stopReviewRpc } from "../../shared/rpc";
 import { copy } from "../copy";
 import { formatClock, formatRelative, formatTimeOfDay } from "../format";
@@ -36,6 +36,7 @@ import {
   CardRow,
   CardTitle,
   CodeBlock,
+  Dialog,
   Disclosure,
   ErrorLine,
   StatusIcon,
@@ -244,8 +245,7 @@ function StopModal({
     }
   };
   return (
-    <Modal title={copy.stopTitle} open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
-      <Modal.Content>
+    <Dialog title={copy.stopTitle} open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
         <Text style={text.body}>{finishing ? copy.stopBodyFinishing(commandLine) : copy.stopBody}</Text>
         {repo.mode === "command" ? <Text style={text.body}>{copy.stopCustomNote}</Text> : null}
         {error ? <ErrorLine message={error} /> : null}
@@ -260,8 +260,7 @@ function StopModal({
             style={compact ? { flex: 1 } : undefined}
           />
         </View>
-      </Modal.Content>
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -337,18 +336,19 @@ function DoneBody({
       return next;
     });
   const judge = judgeName(run);
-  const longSummary = (run.judgeSummary?.split("\n").length ?? 0) > 6 || (run.judgeSummary?.length ?? 0) > 480;
+  const summary = run.judgeSummary ? judgeSummaryText(run.judgeSummary) : "";
+  const longSummary = summary.split("\n").length > 6 || summary.length > 480;
   return (
     <View>
       <CardRow>
         <Badge label={verdict.value} tone={verdict.tone} />
         {verdict.known ? null : <Text style={text.body}>{copy.noVerdictText}</Text>}
-        {run.judgeSummary ? (
+        {summary ? (
           <View style={{ maxHeight: longSummary && !summaryOpen ? 114 : undefined, overflow: "hidden" }}>
-            <Markdown>{run.judgeSummary}</Markdown>
+            <Markdown>{summary}</Markdown>
           </View>
         ) : null}
-        {run.judgeSummary && longSummary ? (
+        {summary && longSummary ? (
           <TextButton label={summaryOpen ? copy.showLess : copy.showMore} onPress={() => setSummaryOpen(!summaryOpen)} />
         ) : null}
         {judge ? <Text style={text.secondary}>{copy.judgeLine(judge)}</Text> : null}

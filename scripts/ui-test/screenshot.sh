@@ -21,6 +21,10 @@ if [ -n "$real_repo" ]; then
     ptest project create "$real_repo" >/dev/null
     echo "Added the project $real_repo to the test daemon"
   fi
+  if ! ptest workspace ls --json 2>/dev/null | grep -q "\"cwd\": \"$real_repo\""; then
+    ptest workspace create --isolation local --path "$real_repo" >/dev/null
+    echo "Added a workspace for $real_repo"
+  fi
 elif [ "$(current_agents_mode)" != "fake" ]; then
   die "the scripted states need the fake agents: stop.sh && start.sh"
 fi

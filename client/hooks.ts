@@ -30,7 +30,7 @@ interface Snapshot {
  * The panel state, polled every 2 s while a run is active and every 10 s otherwise. A poll the
  * daemon answers as unchanged returns the same object, so idle polls do not re-render.
  */
-export function usePanelState(workspaceId: string) {
+export function usePanelState(workspaceId: string, boostUntilMs = 0) {
   const panelState = useRpc(panelStateRpc);
   const last = useRef<Snapshot | null>(null);
   return useQuery({
@@ -44,7 +44,7 @@ export function usePanelState(workspaceId: string) {
       last.current = { version: reply.version, state: reply.state };
       return reply.state;
     },
-    refetchInterval: (query) => pollIntervalMs(query.state.data?.runs),
+    refetchInterval: (query) => pollIntervalMs(query.state.data?.runs, Date.now() < boostUntilMs),
     refetchIntervalInBackground: false,
   });
 }

@@ -65,6 +65,28 @@ export function pendingRunFocus(workspaceId: string, handledSeq: number, nowMs =
 
 export const subscribeRunFocus = focusEvents.subscribe;
 
+/**
+ * Review starts, per workspace. The slash command and the Command Center item start reviews
+ * outside the panel; a start tells the workspace's panels to refetch right away and to poll at
+ * the active rate for a short while, so the new run shows without waiting for an idle poll.
+ */
+export const RUN_START_BOOST_MS = 30_000;
+
+const runStarts = new Map<string, number>();
+const runStartEvents = emitter();
+
+export function noteRunStarted(workspaceId: string, nowMs = Date.now()): void {
+  runStarts.set(workspaceId, nowMs);
+  runStartEvents.emit();
+}
+
+/** When the latest review start in the workspace was noted, if one was. */
+export function lastRunStart(workspaceId: string): number | undefined {
+  return runStarts.get(workspaceId);
+}
+
+export const subscribeRunStarts = runStartEvents.subscribe;
+
 let setupRequest: string | null = null;
 const setupEvents = emitter();
 

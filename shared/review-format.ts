@@ -87,16 +87,23 @@ export function isVerdictText(text: string): boolean {
 }
 
 /**
- * Splits Entire's judge line `verdict — summary` (an em dash with spaces) into its parts. Only a
- * known verdict before the dash counts as one: any other line is kept whole, dash included (only
- * its first letter is capitalized).
+ * A judge line's leading words (up to four, joined by spaces, dashes or underscores) and the
+ * separator after them: a colon, an em or en dash, or a hyphen followed by a space.
+ */
+const JUDGE_PREFIX = /^([A-Za-z]+(?:[\s_-]+[A-Za-z]+){0,3})\s*(?::|—|–|-(?=\s))\s*/;
+
+/**
+ * Splits Entire's judge line `verdict — summary` into its parts. Entire also writes
+ * `Approve with nits: summary`, so a colon, an en dash or a spaced hyphen separates as well, in
+ * any casing and spacing. Only a known verdict before the separator counts as one: any other line
+ * is kept whole, separator included (only its first letter is capitalized).
  */
 export function splitJudgeLine(line: string): { verdict?: string; summary?: string } {
   const trimmed = line.trim();
-  const separator = trimmed.indexOf(" — ");
-  if (separator !== -1 && isVerdictText(trimmed.slice(0, separator))) {
-    const summary = trimmed.slice(separator + 3).trim();
-    return { verdict: trimmed.slice(0, separator).trim(), ...(summary ? { summary: capitalize(summary) } : {}) };
+  const prefix = JUDGE_PREFIX.exec(trimmed);
+  if (prefix && isVerdictText(prefix[1] as string)) {
+    const summary = trimmed.slice(prefix[0].length).trim();
+    return { verdict: (prefix[1] as string).trim(), ...(summary ? { summary: capitalize(summary) } : {}) };
   }
   if (isVerdictText(trimmed)) return { verdict: trimmed };
   return { verdict: leadingVerdict(trimmed), ...(trimmed ? { summary: capitalize(trimmed) } : {}) };
@@ -111,6 +118,18 @@ export function judgeSummaryText(text: string): string {
   const [first = "", ...rest] = text.trim().split("\n");
   const { summary } = splitJudgeLine(first);
   return [summary ?? "", ...rest].join("\n").trim();
+}
+
+/** The longest base ref shown in full; longer ones are cut at the end. */
+export const MAX_BASE_REF_LENGTH = 40;
+
+/**
+ * A review's base for display: a commit SHA (7 to 40 hex characters) shortened to 7, a ref such
+ * as `origin/main` in full, cut with "…" at the end only when very long.
+ */
+export function displayBase(base: string): string {
+  if (/^[0-9a-f]{7,40}$/i.test(base)) return base.slice(0, 7);
+  return base.length > MAX_BASE_REF_LENGTH ? `${base.slice(0, MAX_BASE_REF_LENGTH - 1)}…` : base;
 }
 
 export function capitalize(text: string): string {

@@ -9,7 +9,7 @@ import { copy } from "../copy";
 import { QUERY_ROOT, useNow, usePanelState } from "../hooks";
 import { settingsChanged, settingsQueryKey } from "../query-keys";
 import { isActiveRun, splitRuns } from "../run-view";
-import { openRepoSettings, pendingRunFocus, subscribeRunFocus } from "../store";
+import { RUN_START_BOOST_MS, lastRunStart, noteRunStarted, openRepoSettings, pendingRunFocus, subscribeRunFocus, subscribeRunStarts } from "../store";
 import { Button, ErrorLine, IconButton, UiProvider, useText, useUi, widthClass } from "../ui-kit";
 import { GateCard } from "./gate-card";
 import { HistoryCard } from "./history";
@@ -42,7 +42,10 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
     directory: snapshot.directory,
     kind: snapshot.projectKind,
   }));
-  const panel = usePanelState(workspaceId);
+  // After a review starts (here, or from an agent's slash command or the Command Center), the
+  // panel refetches at once and polls at the active rate for a short while.
+  const [boostUntil, setBoostUntil] = useState(0);
+  const panel = usePanelState(workspaceId, boostUntil);
   const state: PanelState | undefined = panel.data;
   const repo = state?.repo;
   const configured = repo?.status === "configured";
@@ -53,6 +56,26 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
   const refetchPanel = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, "panel", workspaceId] });
   }, [queryClient, workspaceId]);
+
+  // From 0, so a panel that mounts right after a start (one the start opened) still boosts.
+  const handledStart = useRef(0);
+  useEffect(() => {
+    const observe = () => {
+      const startedAt = lastRunStart(workspaceId);
+      if (startedAt === undefined || startedAt <= handledStart.current) return;
+      handledStart.current = startedAt;
+      setBoostUntil(startedAt + RUN_START_BOOST_MS);
+      refetchPanel();
+    };
+    observe();
+    return subscribeRunStarts(observe);
+  }, [workspaceId, refetchPanel]);
+  // When the boost ends, the next poll interval goes back to the idle rate.
+  useEffect(() => {
+    if (boostUntil <= Date.now()) return undefined;
+    const timer = setTimeout(() => setBoostUntil(0), boostUntil - Date.now());
+    return () => clearTimeout(timer);
+  }, [boostUntil]);
 
   // "Open in panel": the run to show arrives through the client store.
   const [focusRunId, setFocusRunId] = useState<MaybeRunId>(undefined);
@@ -194,7 +217,7 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
                 blocked={blocked}
                 checking={checks.isLoading}
                 hasRuns={state.runs.length > 0}
-                onStarted={refetchPanel}
+                onStarted={() => noteRunStarted(workspaceId)}
               />
             </>
           ) : null}

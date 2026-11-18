@@ -5,7 +5,7 @@ import { type ReactNode, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { formatCommandLine } from "../../shared/command-line";
 import type { PanelRepo, PanelRun, SentFindings } from "../../shared/panel";
-import { findingsCommand, formatTimer, judgeSummaryText, verdictDisplay } from "../../shared/review-format";
+import { displayBase, findingsCommand, formatTimer, judgeSummaryText, verdictDisplay } from "../../shared/review-format";
 import { getRunDetailRpc, startReviewRpc, stopReviewRpc } from "../../shared/rpc";
 import { copy } from "../copy";
 import { formatClock, formatRelative, formatTimeOfDay } from "../format";
@@ -79,7 +79,7 @@ function OriginLine({ run, context }: { run: PanelRun; context: RunContext }) {
 function ScopeLine({ run }: { run: PanelRun }) {
   const text = useText();
   if (!run.scope) return null;
-  const parts = [`${run.scope.branch} vs ${run.scope.base.slice(0, 7)}`];
+  const parts = [`${run.scope.branch} vs ${displayBase(run.scope.base)}`];
   if (run.scope.commits !== undefined) parts.push(`${run.scope.commits} ${run.scope.commits === 1 ? "commit" : "commits"}`);
   if (run.scope.filesChanged !== undefined) parts.push(`${run.scope.filesChanged} ${run.scope.filesChanged === 1 ? "file" : "files"} changed`);
   if ((run.scope.uncommitted ?? 0) > 0) parts.push(`${run.scope.uncommitted} uncommitted`);

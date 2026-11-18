@@ -2,7 +2,7 @@ import type { RpcErrorCode } from "../shared/rpc";
 import { runChecksRpc, startReviewRpc } from "../shared/rpc";
 import type { PluginAgentCommandContext } from "@getpaseo/plugin/client";
 import { copy } from "./copy";
-import { PANEL_ID } from "./store";
+import { PANEL_ID, noteRunStarted } from "./store";
 
 /** What a failed start tells the person (as a toast) and whether the panel opens first. */
 export function startError(code: RpcErrorCode | "blocker", message: string, blockerId?: string): { message: string; openPanel: boolean } {
@@ -56,5 +56,9 @@ export async function startFromAgent(context: StartContext, extraPrompt?: string
     ...(prompt ? { extraPrompt: prompt } : {}),
   });
   if (!started.ok) fail(startError(started.error.code, started.error.message));
-  else if (started.timelineRow === "unavailable") open();
+  else {
+    // The workspace's panels refetch now instead of on their next idle poll.
+    noteRunStarted(workspaceId);
+    if (started.timelineRow === "unavailable") open();
+  }
 }

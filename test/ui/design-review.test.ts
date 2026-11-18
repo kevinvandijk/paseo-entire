@@ -8,7 +8,10 @@ import { buildFindingsMessage } from "../../server/findings";
 import { applyObservedProcesses, applyOutput, markReviewersFinished, settleReviewerTimes } from "../../server/engine/run-model";
 import { ReviewOutputParser } from "../../server/engine/output";
 import { projectRun } from "../../server/timeline";
-import { judgeSummaryText, splitJudgeLine } from "../../shared/review-format";
+import { displayBase, judgeSummaryText, splitJudgeLine } from "../../shared/review-format";
+import { pollIntervalMs } from "../../client/run-view";
+import { startFromAgent } from "../../client/start-review";
+import { lastRunStart, subscribeRunStarts } from "../../client/store";
 import { REVIEW_STDOUT } from "../fixtures/entire";
 import { T0, doneRun, iso, reviewer, run } from "./fixtures";
 
@@ -175,5 +178,67 @@ describe("verification round 2", () => {
     expect(rowReviewerLine({ label: "Codex · m", state: "stopped", startedAt: iso(-1_000), endedAt: iso(16_000) }, "stopped", T0 + 60_000, iso(16_000), iso(0)).text).toBe(
       "Stopped · 0:16",
     );
+  });
+});
+
+describe("real run findings", () => {
+  it("shortens only a commit SHA as the base and shows refs in full", () => {
+    expect(displayBase("0123456789abcdef0123456789abcdef01234567")).toBe("0123456");
+    expect(displayBase("abc1234")).toBe("abc1234");
+    expect(displayBase("DEADBEEF")).toBe("DEADBEE");
+    expect(displayBase("origin/main")).toBe("origin/main");
+    expect(displayBase("origin/trial/entire-review")).toBe("origin/trial/entire-review");
+    const long = `origin/${"very-long-branch-name-".repeat(3)}`;
+    expect(displayBase(long)).toHaveLength(40);
+    expect(displayBase(long).endsWith("…")).toBe(true);
+  });
+
+  it("strips a verdict before a colon or dash in any casing and spacing, and keeps other text", () => {
+    // The phrasing of a real Entire run.
+    expect(
+      judgeSummaryText(
+        "Approve with nits: the change only adds a comment, and its examples are correct; the only issue is that the JS copy was not updated to match.",
+      ),
+    ).toBe("The change only adds a comment, and its examples are correct; the only issue is that the JS copy was not updated to match.");
+    expect(judgeSummaryText("approve-with-nits: tidy up the comment.")).toBe("Tidy up the comment.");
+    expect(judgeSummaryText("REQUEST CHANGES — the limiter resets on every request.")).toBe("The limiter resets on every request.");
+    expect(judgeSummaryText("Request-changes - fix the null case.")).toBe("Fix the null case.");
+    expect(judgeSummaryText("approve with nits:no space after the colon")).toBe("No space after the colon");
+    expect(judgeSummaryText("Comment – a question about naming.")).toBe("A question about naming.");
+    // Ordinary text stays intact.
+    expect(judgeSummaryText("The parser handles empty input — but crashes on null.")).toBe("The parser handles empty input — but crashes on null.");
+    expect(judgeSummaryText("Note: the parser was rewritten.")).toBe("Note: the parser was rewritten.");
+    expect(judgeSummaryText("Approve the limiter change only after the test lands.")).toBe("Approve the limiter change only after the test lands.");
+    expect(splitJudgeLine("approve-with-nits")).toEqual({ verdict: "approve-with-nits" });
+  });
+
+  it("tells the workspace's panels when a review starts from an agent, so they refetch and poll quickly", async () => {
+    const seen: string[] = [];
+    const unsubscribe = subscribeRunStarts(() => seen.push("start"));
+    const calls: string[] = [];
+    const context = {
+      workspace: { id: "ws-start-test" },
+      agent: { id: "agent-1" },
+      openPanel: () => calls.push("open"),
+      rpc: async (contract: { name: string }) => {
+        calls.push(contract.name);
+        return contract.name.includes("checks") ? { ok: true, checks: [] } : { ok: true, run: {}, timelineRow: "appended" };
+      },
+    };
+    expect(lastRunStart("ws-start-test")).toBeUndefined();
+    await startFromAgent(context as never);
+    unsubscribe();
+    expect(seen).toEqual(["start"]);
+    expect(lastRunStart("ws-start-test")).toBeTypeOf("number");
+    expect(calls).not.toContain("open");
+
+    // A refused start tells no one.
+    const refused = { ...context, workspace: { id: "ws-refused" }, rpc: async (contract: { name: string }) => (contract.name.includes("checks") ? { ok: true, checks: [] } : { ok: false, error: { code: "run_active", message: "busy" } }) };
+    await expect(startFromAgent(refused as never)).rejects.toThrow(/already running/);
+    expect(lastRunStart("ws-refused")).toBeUndefined();
+
+    // The boost polls at the active rate; idle polling stays slow.
+    expect(pollIntervalMs([], true)).toBe(2_000);
+    expect(pollIntervalMs([], false)).toBe(10_000);
   });
 });

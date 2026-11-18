@@ -325,9 +325,12 @@ export function setupLine(
   return { kind: "ok", text: copy.ready(checks.entireVersion), tone: "success" };
 }
 
-/** How often the panel polls: often while a run is active, slowly otherwise (to notice outside runs). */
-export function pollIntervalMs(runs: readonly Pick<PanelRun, "phase">[] | undefined): number {
-  return runs?.some(isActiveRun) ? 2_000 : 10_000;
+/**
+ * How often the panel polls: often while a run is active, or for a short while after a review
+ * was started (`boosted`), slowly otherwise (to notice outside runs).
+ */
+export function pollIntervalMs(runs: readonly Pick<PanelRun, "phase">[] | undefined, boosted = false): number {
+  return boosted || runs?.some(isActiveRun) ? 2_000 : 10_000;
 }
 
 export type FinishedSection = "verdict" | "failure" | "stopped" | "problems" | "output" | "actions" | "reviewers" | "browse" | "notes";

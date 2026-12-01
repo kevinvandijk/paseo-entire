@@ -43,35 +43,67 @@ function modelKey(model: string): string {
     .replace(/^-|-$/g, "");
 }
 
-/** Claude Code's model aliases, which name a family rather than one model. */
-const MODEL_ALIASES = new Set(["opus", "sonnet", "haiku"]);
+/** A release after the model's name: a date, or `latest` for whichever release is current. */
+const RELEASE_SUFFIX = /-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/;
 
-/**
- * `full` is `base` with a release date or `latest` after it, such as `claude-opus-4-1-20250805`
- * or `o3-2025-04-16`.
- */
-function datedVariant(base: string, full: string): boolean {
-  if (!full.startsWith(`${base}-`)) return false;
-  return /^(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.test(full.slice(base.length + 1));
+/** Claude Code's family aliases: each runs a model of that family. */
+const MODEL_FAMILIES = new Set(["opus", "sonnet", "haiku"]);
+
+interface ModelName {
+  /** The name without its release, such as `claude-opus-4-1`. */
+  base: string;
+  /** A release date, `latest`, or undefined for the current release. */
+  release?: string;
+  /**
+   * A name without a version (`opus`, `opusplan`, `default`): an alias for whatever model it
+   * currently runs, not one model.
+   */
+  alias: boolean;
+  /** The Claude family the name runs, when it says. */
+  family?: string;
 }
 
-/** `alias` is one of Claude Code's family aliases and `full` a model of that family. */
-function aliasOf(alias: string, full: string): boolean {
-  return MODEL_ALIASES.has(alias) && full.split("-").includes(alias);
+function parseModel(model: string): ModelName {
+  const key = modelKey(model);
+  const match = RELEASE_SUFFIX.exec(key);
+  const base = match ? key.slice(0, match.index) : key;
+  const alias = !/\d/.test(base);
+  const family = alias
+    ? MODEL_FAMILIES.has(base)
+      ? base
+      : undefined
+    : base.split("-").find((token) => MODEL_FAMILIES.has(token));
+  return { base, release: match?.[1], alias, family };
+}
+
+function isDate(release: string | undefined): boolean {
+  return release !== undefined && release !== "latest";
 }
 
 /**
- * 1: same model, 0: unknown, -1: different. Equal names match, and so do a name and its dated
- * release (`claude-opus-4-1` and `claude-opus-4-1-20250805`) and one of Claude Code's family
- * aliases (`opus`) and a model of that family. A name that merely contains another one does not:
- * `gpt-5.1-codex` and `gpt-5.1-codex-mini` are different models.
+ * 1: same model, 0: unknown, -1: different.
+ *
+ * Two versioned names are the same model when their names without the release are equal, unless
+ * both name a release date and the dates differ: `claude-opus-4-1`, `claude-opus-4-1-20250805`
+ * and `claude-opus-4-1-latest` match, but `gpt-5.1-codex` and `gpt-5.1-codex-mini` do not.
+ *
+ * An alias is compared only by the family it runs: `opus` matches an Opus model and not a
+ * Sonnet one. Any other alias (`opusplan` runs Opus or Sonnet, `default` depends on the account)
+ * cannot be compared and is unknown, so it never rules a pair out.
  */
 export function compareModels(reviewer: string | undefined, candidate: string | undefined): -1 | 0 | 1 {
   if (!reviewer || !candidate) return 0;
-  const a = modelKey(reviewer);
-  const b = modelKey(candidate);
-  if (a === b || datedVariant(a, b) || datedVariant(b, a) || aliasOf(a, b) || aliasOf(b, a)) return 1;
-  return -1;
+  const a = parseModel(reviewer);
+  const b = parseModel(candidate);
+  if (!a.base || !b.base) return 0;
+  if (a.base === b.base && a.release === b.release) return 1;
+  if (!a.alias && !b.alias) {
+    if (a.base !== b.base) return -1;
+    return isDate(a.release) && isDate(b.release) ? -1 : 1;
+  }
+  // An alias against another name: only a family on both sides can tell.
+  if (!a.family || !b.family) return 0;
+  return a.family === b.family ? 1 : -1;
 }
 
 /** Whether a candidate can be the reviewer's at all: same agent, started within `window`, no other model. */

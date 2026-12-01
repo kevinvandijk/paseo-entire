@@ -240,7 +240,7 @@ describe("ClaudeTranscriptParser", () => {
       { type: "system", subtype: "stop_hook_summary", timestamp: at(4_100) },
     ]);
     const done = parser.snapshot();
-    expect(done).toMatchObject({ summary: "Writing review", turns: 3, ended: true, endedAtMs: RUN_START + 4_000, model: "claude-model-a" });
+    expect(done).toMatchObject({ summary: "Writing review", turns: 3, ended: true, endedAtMs: RUN_START + 4_000, model: "claude-model-1" });
     expect(JSON.stringify(done)).not.toMatch(/SECRET|MUST NOT SHOW/);
   });
 
@@ -275,8 +275,8 @@ describe("ClaudeTranscriptParser", () => {
 describe("CodexRolloutParser", () => {
   it("follows a review from session start to completion", () => {
     const parser = new CodexRolloutParser(CHECKOUT);
-    feed(parser, codexStart({ threadId: "thread-1", cwd: CHECKOUT, offsetMs: 1_000, model: "codex-model-b" }));
-    expect(parser.snapshot()).toMatchObject({ recognized: true, summary: "Starting", model: "codex-model-b", turns: 0 });
+    feed(parser, codexStart({ threadId: "thread-1", cwd: CHECKOUT, offsetMs: 1_000, model: "codex-model-2" }));
+    expect(parser.snapshot()).toMatchObject({ recognized: true, summary: "Starting", model: "codex-model-2", turns: 0 });
 
     feed(parser, [
       { timestamp: at(1_200), type: "world_state", payload: { full: true } },

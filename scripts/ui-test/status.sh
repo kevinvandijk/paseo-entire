@@ -2,7 +2,8 @@
 # Shows the test daemon's state, its plugin and where things are. Read only.
 #
 # Usage: scripts/ui-test/status.sh
-source "$(dirname "$0")/common.sh"
+# BASH_SOURCE, not $0: the script can also be sourced.
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 echo "Test home:   $TEST_HOME"
 if ! helper marker-check "$TEST_HOME" >/dev/null 2>&1; then

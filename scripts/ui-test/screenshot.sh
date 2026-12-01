@@ -4,7 +4,8 @@
 #
 # Usage: scripts/ui-test/screenshot.sh [--states a,b] [--views a,b]
 #        scripts/ui-test/screenshot.sh --states panel-ready --real-repo <checkout> --profile <name>
-source "$(dirname "$0")/common.sh"
+# BASH_SOURCE, not $0: the script can also be sourced.
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 require_owned_home
 daemon="$(test_daemon_state)"
@@ -26,11 +27,11 @@ if [ -n "$real_repo" ]; then
   [ "$(current_agents_mode)" = "real" ] || die "a real run needs the daemon started with: stop.sh && start.sh --real-agents"
   real_repo="$(cd "$real_repo" && pwd)"
   if ! ptest project ls --json 2>/dev/null | grep -q "\"$real_repo\""; then
-    ptest project create "$real_repo" >/dev/null
+    ptest project create "$real_repo" >/dev/null || die "cannot add $real_repo as a project"
     echo "Added the project $real_repo to the test daemon"
   fi
   if ! ptest workspace ls --json 2>/dev/null | grep -q "\"cwd\": \"$real_repo\""; then
-    ptest workspace create --isolation local --path "$real_repo" >/dev/null
+    ptest workspace create --isolation local --path "$real_repo" >/dev/null || die "cannot add a workspace for $real_repo"
     echo "Added a workspace for $real_repo"
   fi
 elif [ "$(current_agents_mode)" != "fake" ]; then
@@ -47,15 +48,15 @@ if [ $# -eq 0 ]; then
   remove_inside "$FAKE_DIR/claude-home/projects"
   remove_inside "$FAKE_DIR/codex-home/sessions"
   remove_inside "$SCREENS_DIR"
-  ptest plugin reload "$PLUGIN_ID" >/dev/null
+  ptest plugin reload "$PLUGIN_ID" >/dev/null || die "cannot reload the test plugin"
   # A new agent, so its chat holds only this run's timeline rows.
   ptest agent delete --cwd "$FIXTURE_REPO" >/dev/null 2>&1 || true
-  start_example_agent
+  start_example_agent || die "cannot start the mock agent"
   sleep 12
   echo "Reset the test plugin's settings and history, and the example agent."
 fi
 
-helper safe-mkdir "$TEST_HOME" "$SCREENS_DIR" "$RUN_DIR"
+helper safe-mkdir "$TEST_HOME" "$SCREENS_DIR" "$RUN_DIR" || die "cannot create the screenshot folders safely"
 # The driver records itself in run/capture.json (pid and start time) for stop.sh and remove.sh.
 PASEO_TEST_HOME="$TEST_HOME" PASEO_TEST_PORT="$TEST_PORT" PASEO_TEST_PLUGIN_ID="$PLUGIN_ID" \
   UI_TEST_FIXTURE_REPO="$FIXTURE_REPO" UI_TEST_SCREENS="$SCREENS_DIR" UI_TEST_ISOLATED_HOME="$ISOLATED_HOME" \

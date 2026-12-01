@@ -43,10 +43,15 @@ The test daemon never touches a regular Paseo setup or your agent folders:
   checked again right before each signal. A record that cannot be checked is kept and reported,
   and `remove.sh` refuses to delete anything while one exists.
 - The test daemon's state is one of three, each verified: running (its pid file matches a live
-  process started at that time), stopped (no live process behind the pid file, and nothing
-  answers on the port as this daemon), or unknown (the pid file, `ps` or the port could not be
-  checked). `start.sh`, `stop.sh` and `remove.sh` refuse while it is unknown and say what could
-  not be checked; `remove.sh` deletes the test home only after a verified stop.
+  process started at that time), stopped (no live process behind the pid file, and on the
+  listener the test home's config names, the connection is refused or another server answers),
+  or unknown (anything that cannot be checked: the pid file, `ps` failing or writing to stderr,
+  a config that cannot be read or names another port than the requested one, an answer that is
+  not valid JSON, has no server id or never finishes, or a test home without a server id to
+  compare an answer with). `start.sh`, `stop.sh` and `remove.sh` refuse while it is unknown and
+  say what could not be checked; `remove.sh` deletes the test home only after a verified stop.
+- Ports are read as numbers before any check, so `PASEO_TEST_PORT=06767` is refused like 6767.
+  Every safety step in the scripts fails explicitly, so none of them depends on `set -e`.
 
 ## Requirements
 

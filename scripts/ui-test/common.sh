@@ -36,6 +36,9 @@ PLUGIN_ID="${PASEO_TEST_PLUGIN_ID:-paseo-entire-ui-test}"
 case "$TEST_PORT" in
   "" | *[!0-9]*) die "PASEO_TEST_PORT must be a number" ;;
 esac
+[ "${#TEST_PORT}" -le 10 ] || die "PASEO_TEST_PORT is too long"
+# As a number, so "06767" is port 6767 (10# keeps bash from reading leading zeros as octal).
+TEST_PORT="$((10#$TEST_PORT))"
 [ "$TEST_PORT" -ge 1024 ] && [ "$TEST_PORT" -le 65535 ] || die "PASEO_TEST_PORT must be between 1024 and 65535"
 [ "$TEST_PORT" != "6767" ] || die "refusing port 6767 (the regular daemon's port)"
 [[ "$PLUGIN_ID" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || die "PASEO_TEST_PLUGIN_ID must be lowercase letters, digits and dashes"

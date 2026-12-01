@@ -99,23 +99,35 @@ function safeOps(root) {
 
 /**
  * A process's start time as `ps` prints it, in a fixed locale and time zone so the text does not
- * change between runs. `alive` with the start, `gone` when ps says there is no such process,
- * `unknown` when ps could not answer.
+ * change between runs. `alive` with the start when ps exits 0 with a start and nothing on stderr;
+ * `gone` only for ps's clean "no such process" (exit 1, no output at all); `unknown` for anything
+ * else: an error or timeout, any stderr, or another exit status. `run` is spawnSync (tests pass
+ * their own).
  */
-function processStart(pid) {
+function processStart(pid, run = spawnSync) {
   if (!/^\d+$/.test(String(pid))) return { state: "unknown" };
-  const result = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+  const result = run("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
     encoding: "utf8",
     env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
     // A ps that hangs is an answer we cannot use: unknown.
     timeout: 5_000,
     killSignal: "SIGKILL",
   });
-  if (result.error) return { state: "unknown" };
-  const out = (result.stdout || "").trim();
+  if (!result || result.error || result.signal) return { state: "unknown" };
+  const out = String(result.stdout || "").trim();
+  const err = String(result.stderr || "").trim();
+  if (err) return { state: "unknown" };
   if (result.status === 0 && out) return { state: "alive", start: out };
   if (result.status === 1 && !out) return { state: "gone" };
   return { state: "unknown" };
+}
+
+/** A TCP port from text: digits only, leading zeros dropped, 1 to 65535. Otherwise undefined. */
+function normalizePort(value) {
+  const text = String(value ?? "").trim();
+  if (!/^\d{1,10}$/.test(text)) return undefined;
+  const port = Number.parseInt(text, 10);
+  return port >= 1 && port <= 65535 ? port : undefined;
 }
 
 /** A recorded process: `alive` (same pid, same start), `gone`, or `unknown`. */
@@ -221,6 +233,7 @@ module.exports = {
   gitEnv,
   harnessContext,
   isInside,
+  normalizePort,
   processStart,
   recordState,
   safeOps,

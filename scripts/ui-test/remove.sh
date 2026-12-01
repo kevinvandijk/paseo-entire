@@ -5,7 +5,8 @@
 # marker for itself, and refuses while a screenshot capture runs.
 #
 # Usage: scripts/ui-test/remove.sh --yes
-source "$(dirname "$0")/common.sh"
+# BASH_SOURCE, not $0: the script can also be sourced.
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 [ "${1:-}" = "--yes" ] || die "this deletes $TEST_HOME; run with --yes to confirm"
 if [ ! -e "$TEST_HOME" ]; then
@@ -38,6 +39,6 @@ unknown="$(unknown_records | tr '\n' ' ')"
 [ -z "${unknown// /}" ] || die "cannot check the processes recorded in: $unknown; not deleting $TEST_HOME"
 
 require_owned_home
-rm -rf "$TEST_HOME"
+rm -rf "$TEST_HOME" || die "could not delete all of $TEST_HOME"
 echo "Deleted $TEST_HOME"
 echo "Done. The regular Paseo daemon, ~/.paseo and your agent folders were not touched."

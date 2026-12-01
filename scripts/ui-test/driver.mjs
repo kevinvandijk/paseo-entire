@@ -20,11 +20,12 @@ import path from "node:path";
 import { chromium } from "playwright";
 
 // The harness's guards: checked writes anchored to the test home, and process records.
-const { recordState, safeOps, writeRecord } = createRequire(import.meta.url)("./fake/harness.cjs");
+const { normalizePort, recordState, safeOps, writeRecord } = createRequire(import.meta.url)("./fake/harness.cjs");
 
 const env = process.env;
 const TEST_HOME = fs.realpathSync(required("PASEO_TEST_HOME"));
-const PORT = env.PASEO_TEST_PORT || "6871";
+// Normalized (no leading zeros) before any check: "06767" is port 6767.
+const PORT = String(normalizePort(env.PASEO_TEST_PORT || "6871") ?? "invalid");
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const ISOLATED_HOME = env.UI_TEST_ISOLATED_HOME || path.join(TEST_HOME, "home");
 const RUN_DIR = path.join(TEST_HOME, "run");
@@ -550,7 +551,7 @@ async function realRun(views, args) {
 
 /** Refuses anything but the test daemon of a verified test home. */
 async function verifyTestDaemon() {
-  if (PORT === "6767" || !/^\d+$/.test(PORT)) throw new Error(`refusing port ${PORT}`);
+  if (PORT === "6767" || PORT === "invalid") throw new Error(`refusing port ${env.PASEO_TEST_PORT}`);
   const marker = JSON.parse(fs.readFileSync(path.join(TEST_HOME, ".paseo-entire-ui-test"), "utf8"));
   if (marker.harness !== "paseo-entire-ui-test" || marker.home !== TEST_HOME) throw new Error(`${TEST_HOME} is not a UI test home`);
   const expected = fs.readFileSync(path.join(TEST_HOME, "server-id"), "utf8").trim();

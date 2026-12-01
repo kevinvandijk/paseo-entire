@@ -27,7 +27,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { HarnessRefusal, canonical, isInside, processStart, recordState, safeOps, writeRecord } = require("./fake/harness.cjs");
+const { HarnessRefusal, canonical, isInside, normalizePort, processStart, recordState, safeOps, writeRecord } = require("./fake/harness.cjs");
 
 const MARKER = ".paseo-entire-ui-test";
 const HARNESS = "paseo-entire-ui-test";
@@ -55,37 +55,69 @@ function checked(action) {
 }
 
 /**
- * Whether anything answers on 127.0.0.1:<port> as the test daemon of <home>. "stopped" when
- * nothing does (connection refused, another server, or the home never ran a daemon), "unknown"
- * when it answers as this daemon or the answer cannot be had.
+ * The listener the test home's config names, as { host, port }, or a reason it cannot be used.
+ * The harness writes `127.0.0.1:<port>`; anything else is not a configuration it can verify.
  */
-async function probeTestDaemon(home, port) {
-  if (!/^\d+$/.test(port ?? "") || port === "6767") return `unknown no valid test daemon port to check (${port ?? "none"})`;
+function configuredListener(home) {
+  const file = path.join(home, "config.json");
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    return { reason: `cannot read the listen address from ${file} (${(error && error.code) || "invalid JSON"})` };
+  }
+  const listen = config && config.daemon && config.daemon.listen;
+  const match = typeof listen === "string" ? /^127\.0\.0\.1:(\d+)$/.exec(listen.trim()) : null;
+  const port = match ? normalizePort(match[1]) : undefined;
+  if (!port) return { reason: `${file} does not name a 127.0.0.1 listener (${JSON.stringify(listen)})` };
+  return { host: "127.0.0.1", port };
+}
+
+/**
+ * Whether anything answers on the test home's configured listener as its daemon. Counts toward
+ * "stopped" only: a refused connection, or an answer naming another server id. Everything else is
+ * "unknown": an answer naming this daemon, an answer that cannot be read (malformed JSON, no
+ * server id, a body that times out), a test home without a readable server id when something
+ * answers, or a connection that fails in another way.
+ */
+async function probeTestDaemon(home, requestedPort) {
+  const requested = normalizePort(requestedPort);
+  if (!requested || requested === 6767) return `unknown no valid test daemon port to check (${requestedPort ?? "none"})`;
+  const listener = configuredListener(home);
+  if (listener.reason) return `unknown ${listener.reason}`;
+  if (listener.port !== requested) {
+    return `unknown the test home is configured for 127.0.0.1:${listener.port}, but port ${requested} was requested`;
+  }
   let expected;
   try {
-    expected = fs.readFileSync(path.join(home, "server-id"), "utf8").trim();
+    expected = fs.readFileSync(path.join(home, "server-id"), "utf8").trim() || undefined;
   } catch (error) {
-    if (error && error.code === "ENOENT") return "stopped";
-    return `unknown cannot read ${path.join(home, "server-id")}`;
+    if (!error || error.code !== "ENOENT") return `unknown cannot read ${path.join(home, "server-id")}`;
   }
+  const where = `127.0.0.1:${listener.port}`;
+  let status;
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(3_000) });
-    const status = await response.json().catch(() => undefined);
-    if (status && status.serverId === expected) {
-      return `unknown 127.0.0.1:${port} answers as this test daemon, but its pid file does not match a live process`;
-    }
-    return "stopped";
+    // The signal bounds the whole exchange, the body included.
+    const response = await fetch(`http://${where}/api/status`, { signal: AbortSignal.timeout(3_000) });
+    status = JSON.parse(await response.text());
   } catch (error) {
     const code = error && error.cause && error.cause.code;
     if (code === "ECONNREFUSED") return "stopped";
-    return `unknown cannot check 127.0.0.1:${port} (${code || (error && error.name) || "no answer"})`;
+    if (error instanceof SyntaxError) return `unknown ${where} answered with something that is not JSON`;
+    return `unknown cannot check ${where} (${code || (error && error.name) || "no answer"})`;
   }
+  const serverId = status && typeof status === "object" ? status.serverId : undefined;
+  if (typeof serverId !== "string" || !serverId) return `unknown ${where} answered without a server id`;
+  if (!expected) return `unknown ${where} answers as server ${serverId}, and the test home has no server id to compare with`;
+  if (serverId === expected) return `unknown ${where} answers as this test daemon, but its pid file does not match a live process`;
+  return "stopped";
 }
 
 /**
  * The test daemon's state, verified: "running <pid>", "stopped" or "unknown <reason>". Only a
  * verified state lets stop and remove go on; whatever cannot be checked (an unreadable pid file,
- * a ps that fails or hangs, start times that cannot be compared) is unknown.
+ * a ps that fails or hangs, start times that cannot be compared, a listener that cannot be
+ * verified) is unknown.
  */
 async function daemonState(home, port) {
   const pidFile = path.join(home, "paseo.pid");
@@ -116,7 +148,7 @@ async function daemonState(home, port) {
       // Another process has that pid now: the recorded daemon is gone.
     }
   }
-  // No live daemon behind the pid file: nothing may answer on the port as this daemon either.
+  // No live daemon behind the pid file: nothing may answer on the configured listener as it either.
   return probeTestDaemon(home, port);
 }
 
@@ -243,8 +275,9 @@ switch (command) {
     break;
   }
   case "identity": {
-    const [port, homeArg] = args;
-    if (!/^\d+$/.test(port ?? "") || port === "6767") fail(`refusing port ${port}`);
+    const [portArg, homeArg] = args;
+    const port = normalizePort(portArg);
+    if (!port || port === 6767) fail(`refusing port ${portArg}`);
     const home = canonical(homeArg ?? "");
     let expected;
     try {

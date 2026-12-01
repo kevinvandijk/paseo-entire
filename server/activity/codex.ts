@@ -107,9 +107,10 @@ export const CODEX_HEAD_BYTES = 1024 * 1024;
 export async function readCodexRolloutHead(
   fs: ActivityFs,
   filePath: string,
-): Promise<{ head?: CodexRolloutHead; final: boolean }> {
+): Promise<{ head?: CodexRolloutHead; final: boolean; failed?: boolean }> {
   const read = await readJsonlHead(fs, filePath, CODEX_HEAD_BYTES);
-  if (!read) return { final: false };
+  // A failed read says nothing about the file: the caller reads it again.
+  if (!read) return { final: false, failed: true };
   let head: CodexRolloutHead | undefined;
   for (const value of read.records) {
     const record = asRecord(value);
@@ -222,9 +223,10 @@ export class CodexRolloutParser implements TranscriptParser {
   private onEvent(payload: JsonRecord, time: number): void {
     switch (payload.type) {
       case "task_started":
+        // A new task: whatever the last one ended with ("Done", "Stopped") no longer holds.
         this.ended = false;
         this.endedAtMs = undefined;
-        if (this.summary === undefined) this.setSummary(SUMMARY_STARTING, time);
+        this.setSummary(SUMMARY_STARTING, time);
         break;
       case "token_count": {
         const total = asRecord(asRecord(payload.info)?.total_token_usage);

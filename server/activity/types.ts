@@ -68,6 +68,8 @@ export interface ActivityTrackerOptions {
   /** Epoch milliseconds. Defaults to `Date.now`. */
   now?: () => number;
   fs?: ActivityFs;
+  /** How to read Entire's owner start fingerprint; defaults to this process's platform. */
+  platform?: NodeJS.Platform;
   /**
    * Lists Entire's sessions (`entire session list --json` output) when the session state
    * directory is missing. `false` turns the fallback off.

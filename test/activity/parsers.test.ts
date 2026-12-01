@@ -324,6 +324,14 @@ describe("CodexRolloutParser", () => {
     expect(parser.snapshot().recognized).toBe(false);
   });
 
+  it("starts over at Starting when a new task follows a finished one", () => {
+    const parser = new CodexRolloutParser(CHECKOUT);
+    feed(parser, [...codexStart({ threadId: "t", cwd: CHECKOUT, offsetMs: 0 }), codexEvent(500, { type: "task_complete" })]);
+    expect(parser.snapshot()).toMatchObject({ summary: "Done", ended: true });
+    feed(parser, [codexEvent(1_000, { type: "task_started", turn_id: "turn-2" })]);
+    expect(parser.snapshot()).toMatchObject({ summary: "Starting", ended: false, endedAtMs: undefined, updatedAtMs: RUN_START + 1_000 });
+  });
+
   it("marks an aborted turn as stopped", () => {
     const parser = new CodexRolloutParser(CHECKOUT);
     feed(parser, [...codexStart({ threadId: "t", cwd: CHECKOUT, offsetMs: 0 }), codexEvent(500, { type: "turn_aborted", reason: "interrupted" })]);

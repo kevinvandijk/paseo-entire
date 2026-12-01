@@ -35,15 +35,43 @@ export function agentsCompatible(reviewer: string, candidate: string | undefined
 }
 
 function modelKey(model: string): string {
-  return model.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  return model
+    .toLowerCase()
+    // Claude Code's context window suffix, such as `sonnet[1m]`, names no other model.
+    .replace(/\[[^\]]*\]$/, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
 }
 
-/** 1: same model, 0: unknown, -1: different. An alias such as `opus` matches the full name. */
+/** Claude Code's model aliases, which name a family rather than one model. */
+const MODEL_ALIASES = new Set(["opus", "sonnet", "haiku"]);
+
+/**
+ * `full` is `base` with a release date or `latest` after it, such as `claude-opus-4-1-20250805`
+ * or `o3-2025-04-16`.
+ */
+function datedVariant(base: string, full: string): boolean {
+  if (!full.startsWith(`${base}-`)) return false;
+  return /^(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.test(full.slice(base.length + 1));
+}
+
+/** `alias` is one of Claude Code's family aliases and `full` a model of that family. */
+function aliasOf(alias: string, full: string): boolean {
+  return MODEL_ALIASES.has(alias) && full.split("-").includes(alias);
+}
+
+/**
+ * 1: same model, 0: unknown, -1: different. Equal names match, and so do a name and its dated
+ * release (`claude-opus-4-1` and `claude-opus-4-1-20250805`) and one of Claude Code's family
+ * aliases (`opus`) and a model of that family. A name that merely contains another one does not:
+ * `gpt-5.1-codex` and `gpt-5.1-codex-mini` are different models.
+ */
 export function compareModels(reviewer: string | undefined, candidate: string | undefined): -1 | 0 | 1 {
   if (!reviewer || !candidate) return 0;
   const a = modelKey(reviewer);
   const b = modelKey(candidate);
-  return a === b || a.includes(b) || b.includes(a) ? 1 : -1;
+  if (a === b || datedVariant(a, b) || datedVariant(b, a) || aliasOf(a, b) || aliasOf(b, a)) return 1;
+  return -1;
 }
 
 /** Start times closer than this cannot tell two candidates (or two reviewers) apart. */
@@ -141,12 +169,16 @@ export class CheckoutMatcher {
       this.resolved.set(normalized, real);
     }
     const resolved = await real;
+    // Only a resolution is kept: a path that could not be resolved is tried again next time.
+    if (resolved === undefined) this.resolved.delete(normalized);
     return resolved !== undefined && this.targets.has(path.resolve(resolved));
   }
 
   private init(): Promise<void> {
     this.ready ??= this.fs.realpath(this.checkout).then((real) => {
       if (real) this.targets.add(path.resolve(real));
+      // The checkout could not be resolved: try again on the next call.
+      else this.ready = undefined;
     });
     return this.ready;
   }

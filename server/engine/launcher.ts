@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync } from "node:fs";
-import { mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
+import { closeSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, open, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { StringDecoder } from "node:string_decoder";
 import { type ProcessIdentity, type ProcessInfo, ProcessTree } from "./processes";
 
 /**
@@ -64,6 +66,8 @@ export class LogTail {
   private offset = 0;
   private partial = "";
   private skipToNewline = false;
+  /** Keeps a UTF-8 character that is split across two reads intact. */
+  private decoder = new StringDecoder("utf8");
 
   constructor(private readonly file: string) {}
 
@@ -77,6 +81,7 @@ export class LogTail {
           this.offset = size - TAIL_BYTES;
           this.partial = "";
           this.skipToNewline = true;
+          this.decoder = new StringDecoder("utf8");
         }
         const budget = final ? Number.POSITIVE_INFINITY : MAX_READ_BYTES;
         let read = 0;
@@ -87,13 +92,14 @@ export class LogTail {
           if (bytesRead === 0) break;
           this.offset += bytesRead;
           read += bytesRead;
-          text += buffer.subarray(0, bytesRead).toString("utf8");
+          text += this.decoder.write(buffer.subarray(0, bytesRead));
           if (bytesRead < room) break;
         }
       } finally {
         await handle.close();
       }
     }
+    if (final) text += this.decoder.end();
     let combined = this.partial + text;
     if (this.skipToNewline) {
       const newline = combined.indexOf("\n");
@@ -123,11 +129,20 @@ export class LogTail {
 export const RUN_DIRECTORY_PREFIX = "paseo-entire-run-";
 const ABANDONED_AFTER_MS = 24 * 60 * 60 * 1000;
 
+/** Written next to a run's output: the review process that writes it. */
+const OWNER_FILE = "owner.json";
+
+/** Whether the process that started at about `launchedAtMs` with this pid still runs. */
+export type OwnerCheck = (pid: number, launchedAtMs: number) => Promise<boolean>;
+
 /**
  * Removes output directories of runs that ended without cleaning up (for example when the plugin
- * reloaded during a run): those whose files have not changed for a day.
+ * reloaded during a run): those whose files have not changed for a day and whose review process
+ * is gone. A review that is still running (quiet for a day) keeps its output.
  */
-export async function sweepRunDirectories(options: { root?: string; nowMs?: number } = {}): Promise<string[]> {
+export async function sweepRunDirectories(
+  options: { root?: string; nowMs?: number; isOwnerRunning?: OwnerCheck } = {},
+): Promise<string[]> {
   const root = options.root ?? tmpdir();
   const nowMs = options.nowMs ?? Date.now();
   const removed: string[] = [];
@@ -146,6 +161,16 @@ export async function sweepRunDirectories(options: { root?: string; nowMs?: numb
         newest = Math.max(newest, (await stat(path.join(directory, file))).mtimeMs);
       }
       if (nowMs - newest < ABANDONED_AFTER_MS) continue;
+      if (options.isOwnerRunning) {
+        const owner = await readFile(path.join(directory, OWNER_FILE), "utf8")
+          .then((text) => JSON.parse(text) as { pid?: unknown; launchedAtMs?: unknown })
+          .catch(() => undefined);
+        if (owner && typeof owner.pid === "number" && typeof owner.launchedAtMs === "number") {
+          // When the check fails, keep the output rather than delete a live review's files.
+          const running = await options.isOwnerRunning(owner.pid, owner.launchedAtMs).catch(() => true);
+          if (running) continue;
+        }
+      }
       await rm(directory, { recursive: true, force: true });
       removed.push(directory);
     } catch {
@@ -161,20 +186,34 @@ export const launchReview: Launcher = async (spec) => {
   const directory = await mkdtemp(path.join(tmpdir(), RUN_DIRECTORY_PREFIX));
   const stdoutFile = path.join(directory, "stdout.log");
   const stderrFile = path.join(directory, "stderr.log");
-  const stdoutFd = openSync(stdoutFile, "a");
-  const stderrFd = openSync(stderrFile, "a");
+  const descriptors: number[] = [];
+  const launchedAtMs = Date.now();
 
   let child;
   try {
+    const stdoutFd = openSync(stdoutFile, "a");
+    descriptors.push(stdoutFd);
+    const stderrFd = openSync(stderrFile, "a");
+    descriptors.push(stderrFd);
     child = spawn(program, args, {
       cwd: spec.cwd,
       env: spec.env,
       stdio: ["ignore", stdoutFd, stderrFd],
       detached: true,
     });
+  } catch (error) {
+    for (const fd of descriptors.splice(0)) closeSync(fd);
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
   } finally {
-    closeSync(stdoutFd);
-    closeSync(stderrFd);
+    for (const fd of descriptors) closeSync(fd);
+  }
+  if (child.pid !== undefined) {
+    try {
+      writeFileSync(path.join(directory, OWNER_FILE), JSON.stringify({ pid: child.pid, launchedAtMs }));
+    } catch {
+      // Without it the sweep falls back to the age check.
+    }
   }
   // Do not keep the plugin process alive for the review.
   child.unref();
@@ -241,7 +280,14 @@ export interface StopOptions {
   graceMs: number;
   pollMs?: number;
   sleep: (ms: number) => Promise<void>;
+  /** A monotonic clock in ms; every wait and process check counts against its deadlines. */
+  now?: () => number;
+  /** Most time one signalling pass may take (default `SIGNAL_PASS_MS`). */
+  signalPassMs?: number;
 }
+
+/** Most time one signalling pass (checking each pid before signalling it) may take. */
+export const SIGNAL_PASS_MS = 5_000;
 
 export interface StopResult {
   /** Processes of the run still running at the end. */
@@ -268,6 +314,7 @@ export interface StopResult {
  */
 export async function stopProcessTree(options: StopOptions): Promise<StopResult> {
   const poll = options.pollMs ?? 250;
+  const now = options.now ?? (() => performance.now());
   const targets = new Map<number, number>();
   const unconfirmed = new Set<number>();
   let discoveryFailed = false;
@@ -283,8 +330,12 @@ export async function stopProcessTree(options: StopOptions): Promise<StopResult>
       discoveryFailed = true;
       return;
     }
-    // If the root was reaped while listing, its pid may already describe another process.
-    if (!options.ownsRoot()) return;
+    // If the root was reaped while listing, its pid may already describe another process: the
+    // listing is unusable, and unobserved descendants may still run.
+    if (!options.ownsRoot()) {
+      discoveryFailed = true;
+      return;
+    }
     const tree = new ProcessTree(processes);
     const root = tree.get(rootPid);
     if (!root || (options.rootStartedAtMs !== undefined && root.startedAtMs !== options.rootStartedAtMs)) {
@@ -297,13 +348,26 @@ export async function stopProcessTree(options: StopOptions): Promise<StopResult>
     }
   };
 
+  /** One process check, bounded by the deadline; "unknown" when it failed or ran out of time. */
+  const check = async (pid: number, deadline: number): Promise<number | null | "unknown"> => {
+    const remaining = deadline - now();
+    if (remaining <= 0) return "unknown";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"unknown">((resolve) => {
+      timer = setTimeout(() => resolve("unknown"), remaining);
+    });
+    try {
+      return await Promise.race([options.processStart(pid).catch(() => "unknown" as const), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   /** Rechecks each target; signals it right after a successful check when `signal` is given. */
-  const sweep = async (signal?: NodeJS.Signals) => {
+  const sweep = async (deadline: number, signal?: NodeJS.Signals) => {
     for (const [pid, startedAtMs] of [...targets]) {
-      let current: number | null;
-      try {
-        current = await options.processStart(pid);
-      } catch {
+      const current = await check(pid, deadline);
+      if (current === "unknown") {
         unconfirmed.add(pid);
         continue;
       }
@@ -320,13 +384,14 @@ export async function stopProcessTree(options: StopOptions): Promise<StopResult>
   const signalAll = async (signal: NodeJS.Signals) => {
     await discover();
     if (options.rootPid !== undefined && options.ownsRoot()) options.signal(-options.rootPid, signal);
-    await sweep(signal);
+    await sweep(now() + (options.signalPassMs ?? SIGNAL_PASS_MS), signal);
   };
 
   const waitForEnd = async (budgetMs: number): Promise<boolean> => {
-    for (let waited = 0; waited < budgetMs; waited += poll) {
-      await options.sleep(poll);
-      await sweep();
+    const deadline = now() + budgetMs;
+    for (let waited = 0; waited < budgetMs && now() < deadline; waited += poll) {
+      await options.sleep(Math.min(poll, Math.max(0, deadline - now())));
+      await sweep(deadline);
       if (targets.size === 0 && unconfirmed.size === 0 && !options.ownsRoot()) return true;
     }
     return false;

@@ -13,6 +13,11 @@ export interface CommandResult {
   /** True when output beyond `maxOutputBytes` was dropped. */
   truncated: boolean;
   /**
+   * True when an output stream was still open when the result had to settle (a descendant kept
+   * it open), so the output may be incomplete.
+   */
+  outputIncomplete?: boolean;
+  /**
    * Descendants outside the command's process group that cleanup could not confirm it ended
    * (its time budget ran out, or they could not be checked).
    */
@@ -61,6 +66,11 @@ export const runCommand: CommandRunner = (argv, options) =>
       });
       return;
     }
+    if (options.signal?.aborted) {
+      // Cancelled before it started: never run the program.
+      resolve({ exitCode: null, signal: null, stdout: "", stderr: "", timedOut: false, aborted: true, truncated: false });
+      return;
+    }
     const limit = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -90,6 +100,13 @@ export const runCommand: CommandRunner = (argv, options) =>
     };
     child.stdout?.on("data", collect("stdout", stdout));
     child.stderr?.on("data", collect("stderr", stderr));
+    const ended = { stdout: child.stdout === null, stderr: child.stderr === null };
+    child.stdout?.on("end", () => {
+      ended.stdout = true;
+    });
+    child.stderr?.on("end", () => {
+      ended.stderr = true;
+    });
 
     let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
     let unconfirmedDescendants: number[] | undefined;
@@ -97,11 +114,13 @@ export const runCommand: CommandRunner = (argv, options) =>
     const settleWithin = (ms: number) => {
       if (settleTimer || settled) return;
       settleTimer = setTimeout(() => {
+        const outputIncomplete = !ended.stdout || !ended.stderr;
         child.stdout?.destroy();
         child.stderr?.destroy();
         finish({
           exitCode: timedOut || aborted ? null : (exitInfo?.code ?? null),
           signal: exitInfo?.signal ?? null,
+          ...(outputIncomplete ? { outputIncomplete } : {}),
         });
       }, ms);
     };
@@ -152,6 +171,10 @@ export const runCommand: CommandRunner = (argv, options) =>
     child.on("error", (error) => finish({ startError: error.message }));
     child.on("exit", (code, signal) => {
       exitInfo = { code, signal };
+      // The command ended: only draining its output remains, so a later timeout or abort must not
+      // turn its exit code into a timeout.
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", abort);
       settleWithin(SETTLE_AFTER_EXIT_MS);
     });
     child.on("close", (code, signal) =>
@@ -161,10 +184,13 @@ export const runCommand: CommandRunner = (argv, options) =>
 
 const PS_ENV = { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" };
 
-export type SyncPs = (args: string[], timeoutMs: number) => string | null;
+/**
+ * A synchronous `ps` call; null when it fails. `allowMissing` accepts the output of `ps -p` that
+ * exits 1 because some of the selected pids do not exist.
+ */
+export type SyncPs = (args: string[], timeoutMs: number, allowMissing?: boolean) => string | null;
 
-/** Synchronous `ps` call; null when it fails. */
-const psSync: SyncPs = (args, timeoutMs) => {
+const psSync: SyncPs = (args, timeoutMs, allowMissing = false) => {
   try {
     return execFileSync("ps", args, {
       env: PS_ENV,
@@ -174,32 +200,45 @@ const psSync: SyncPs = (args, timeoutMs) => {
       stdio: ["ignore", "pipe", "ignore"],
     });
   } catch (error) {
-    // ps exits 1 when some -p pids do not exist; its output for the others is still meaningful.
-    const stdout = (error as { stdout?: unknown }).stdout;
-    return typeof stdout === "string" ? stdout : null;
+    return psOutputFromFailure(error, allowMissing);
   }
 };
+
+/**
+ * What a failed synchronous `ps` call still tells: only a completed `ps -p` that exited 1 because
+ * some selected pids are gone has meaningful output. A timeout, a signal or a full buffer leaves
+ * partial output, which would make missing pids look gone, so it is null.
+ */
+export function psOutputFromFailure(error: unknown, allowMissing: boolean): string | null {
+  const failure = error as { stdout?: unknown; status?: number | null; signal?: string | null; code?: string };
+  const completedWithMissing =
+    allowMissing && failure.status === 1 && !failure.signal && failure.code !== "ETIMEDOUT" && failure.code !== "ENOBUFS";
+  return completedWithMissing && typeof failure.stdout === "string" ? failure.stdout : null;
+}
 
 /** Total time the synchronous cleanup may take. */
 export const CLEANUP_BUDGET_MS = 1_000;
 
 /** Descendants of `pid` outside its process group, with their lstart text, from one listing. */
 function descendantsOutsideGroup(output: string, pid: number): { pid: number; lstart: string }[] {
-  const rows = new Map<number, { ppid: number; pgid: number; lstart: string }>();
+  const childrenOf = new Map<number, { pid: number; pgid: number; lstart: string }[]>();
   for (const line of output.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
-    if (match) rows.set(Number(match[1]), { ppid: Number(match[2]), pgid: Number(match[3]), lstart: match[4] as string });
+    if (!match) continue;
+    const parent = Number(match[2]);
+    const siblings = childrenOf.get(parent) ?? [];
+    siblings.push({ pid: Number(match[1]), pgid: Number(match[3]), lstart: match[4] as string });
+    childrenOf.set(parent, siblings);
   }
   const found: { pid: number; lstart: string }[] = [];
   const queue = [pid];
   const seen = new Set(queue);
-  while (queue.length > 0) {
-    const parent = queue.shift() as number;
-    for (const [candidate, row] of rows) {
-      if (row.ppid !== parent || seen.has(candidate)) continue;
-      seen.add(candidate);
-      queue.push(candidate);
-      if (row.pgid !== pid) found.push({ pid: candidate, lstart: row.lstart });
+  for (let index = 0; index < queue.length; index += 1) {
+    for (const child of childrenOf.get(queue[index] as number) ?? []) {
+      if (seen.has(child.pid)) continue;
+      seen.add(child.pid);
+      queue.push(child.pid);
+      if (child.pgid !== pid) found.push({ pid: child.pid, lstart: child.lstart });
     }
   }
   return found;
@@ -246,7 +285,10 @@ export function killCommandTree(
 
   let current: Map<number, string> | null = null;
   try {
-    const output = remaining() > 0 ? ps(["-o", "pid=,lstart=", "-p", detached.map((entry) => entry.pid).join(",")], remaining()) : null;
+    const output =
+      remaining() > 0
+        ? ps(["-o", "pid=,lstart=", "-p", detached.map((entry) => entry.pid).join(",")], remaining(), true)
+        : null;
     if (output !== null) {
       current = new Map();
       for (const line of output.split("\n")) {

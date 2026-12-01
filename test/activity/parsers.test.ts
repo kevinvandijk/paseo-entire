@@ -240,7 +240,7 @@ describe("ClaudeTranscriptParser", () => {
       { type: "system", subtype: "stop_hook_summary", timestamp: at(4_100) },
     ]);
     const done = parser.snapshot();
-    expect(done).toMatchObject({ summary: "Writing review", turns: 3, ended: true, endedAtMs: RUN_START + 4_000, model: "claude-model-a" });
+    expect(done).toMatchObject({ summary: "Writing review", turns: 3, ended: true, endedAtMs: RUN_START + 4_000, model: "claude-model-1" });
     expect(JSON.stringify(done)).not.toMatch(/SECRET|MUST NOT SHOW/);
   });
 
@@ -275,8 +275,8 @@ describe("ClaudeTranscriptParser", () => {
 describe("CodexRolloutParser", () => {
   it("follows a review from session start to completion", () => {
     const parser = new CodexRolloutParser(CHECKOUT);
-    feed(parser, codexStart({ threadId: "thread-1", cwd: CHECKOUT, offsetMs: 1_000, model: "codex-model-b" }));
-    expect(parser.snapshot()).toMatchObject({ recognized: true, summary: "Starting", model: "codex-model-b", turns: 0 });
+    feed(parser, codexStart({ threadId: "thread-1", cwd: CHECKOUT, offsetMs: 1_000, model: "codex-model-2" }));
+    expect(parser.snapshot()).toMatchObject({ recognized: true, summary: "Starting", model: "codex-model-2", turns: 0 });
 
     feed(parser, [
       { timestamp: at(1_200), type: "world_state", payload: { full: true } },
@@ -322,6 +322,14 @@ describe("CodexRolloutParser", () => {
     const parser = new CodexRolloutParser(CHECKOUT);
     feed(parser, [{ id: "x", instructions: "y" }, { type: "message", role: "assistant" }]);
     expect(parser.snapshot().recognized).toBe(false);
+  });
+
+  it("starts over at Starting when a new task follows a finished one", () => {
+    const parser = new CodexRolloutParser(CHECKOUT);
+    feed(parser, [...codexStart({ threadId: "t", cwd: CHECKOUT, offsetMs: 0 }), codexEvent(500, { type: "task_complete" })]);
+    expect(parser.snapshot()).toMatchObject({ summary: "Done", ended: true });
+    feed(parser, [codexEvent(1_000, { type: "task_started", turn_id: "turn-2" })]);
+    expect(parser.snapshot()).toMatchObject({ summary: "Starting", ended: false, endedAtMs: undefined, updatedAtMs: RUN_START + 1_000 });
   });
 
   it("marks an aborted turn as stopped", () => {

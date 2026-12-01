@@ -25,7 +25,7 @@ import {
   sameOwnerProcess,
 } from "./entire-files";
 import { reviewEnvironment } from "./environment";
-import { GateStatusCache } from "./gate";
+import { GateStatusCache, runStatusCommand } from "./gate";
 import { type ExitInfo, type LaunchedReview, type Launcher, type Signaller, stopProcessTree } from "./launcher";
 import { ReviewOutputParser } from "./output";
 import type { ProcessCwdReader } from "./process-cwd";
@@ -69,7 +69,8 @@ export interface EngineDependencies {
   readFile: CheckDependencies["readFile"];
   resolveExecutable: CheckDependencies["resolveExecutable"];
   markerExists(gitDir: string, markerFile: string): Promise<boolean>;
-  snapshotCheckout(cwd: string): Promise<CheckoutState>;
+  /** Bounded in time and bytes; `signal` ends it early. */
+  snapshotCheckout(cwd: string, signal?: AbortSignal): Promise<CheckoutState>;
   signal: Signaller;
   sleep(ms: number): Promise<void>;
   createActivityTracker?: ActivityTrackerFactory;
@@ -109,13 +110,19 @@ interface RunRecord {
    * Set when Stop came after Entire produced its result: what it ended. The run still ends as
    * done.
    */
-  stoppedWhileFinishing?: "command" | "status-command";
+  stoppedWhileFinishing?: FinishingStep | "command";
+  /** The step after the command exited that is running now, so Stop can name what it ends. */
+  finishingStep?: FinishingStep;
   /** Ends the status command when the run is stopped while finishing. */
   abort: AbortController;
   /** Ending the process tree; the run stays stopping until it completes. */
   termination?: Promise<void>;
+  /** Settles when a termination has finished (whether or not it ended everything). */
+  terminationDone: { promise: Promise<void>; resolve: () => void };
   /** Set when the shutdown could not be confirmed: processes may still run. */
   shutdownProblem?: string;
+  /** The root did not exit after Stop's escalation ended; the run was finalized without its exit. */
+  rootSurvived?: boolean;
   finalizing: boolean;
   sawEntire: boolean;
   /**
@@ -140,6 +147,15 @@ interface RunRecord {
   codexTrustPath?: string;
 }
 
+/** Steps after the review command exited: Entire's records, the status command, the checkout comparison. */
+type FinishingStep = "records" | "status-command" | "checkout";
+
+const FINISHING_STEP_NAMES: Record<FinishingStep, { ending: string; stopped: string }> = {
+  records: { ending: "Ending the final checks", stopped: "The final checks were" },
+  "status-command": { ending: "Ending the status command", stopped: "The status command was" },
+  checkout: { ending: "Ending the checkout comparison", stopped: "The checkout comparison was" },
+};
+
 type ContextResult = { ok: true; context: WorkspaceContext } | { ok: false; failure: RpcFailure };
 
 const LOCATION_CACHE_MS = 30_000;
@@ -158,7 +174,17 @@ function describe(error: unknown): string {
 
 function within(directory: string, candidate: string): boolean {
   const relative = path.relative(directory, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  if (relative === "") return true;
+  // A `..` component leaves the directory; a name such as `..drafts` does not.
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 function notConfigured(context: WorkspaceContext): RpcFailure {
@@ -175,6 +201,12 @@ export class ReviewEngine {
   private readonly lastDetection = new Map<string, number>();
   private discovery?: { atMs: number; snapshot: Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> };
   private readonly checkoutOfCwd = new Map<string, { atMs: number; toplevel: string | null }>();
+  /**
+   * Roots that survived Stop's escalation. The engine still holds each as an unreaped child, so
+   * `hasExited()` tells exactly when that process (not a later one with its pid) is gone. Until
+   * then its checkout stays taken, whatever phase the run shows.
+   */
+  private readonly survivingRoots: { cwd: string; launched: LaunchedReview }[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private ticking = false;
   private disposed = false;
@@ -208,7 +240,16 @@ export class ReviewEngine {
     await this.detectExternal(context, true).catch((error) =>
       console.error("Looking for reviews started outside Paseo failed", error),
     );
-    const active = this.store.activeFor(input.workspaceId)[0];
+    if (this.hasSurvivingRoot(context.cwd)) {
+      return rpcFailure(
+        "run_active",
+        "A process from an earlier review in this checkout did not stop and is still running. End it before starting a new review.",
+      );
+    }
+    // Another workspace on the same checkout counts too: two reviews must not share a checkout.
+    const active =
+      this.store.activeFor(input.workspaceId)[0] ??
+      this.store.active().find((record) => record.state.cwd === context.cwd);
     if (active) {
       return rpcFailure(
         "run_active",
@@ -267,9 +308,12 @@ export class ReviewEngine {
     );
     const command = formatCommandLine(state.command);
     const rootRunning = record.launched !== undefined && !record.launched.hasExited();
-    if (state.phase === "finishing") {
-      record.stoppedWhileFinishing = rootRunning ? "command" : "status-command";
-      state.subStep = rootRunning ? `Ending ${command}` : "Ending the status command";
+    // Entire's result already exists when the run is finishing, or when its completion was parsed
+    // before the phase caught up.
+    if (state.phase === "finishing" || record.parser?.complete === true) {
+      const step = record.finishingStep ?? "status-command";
+      record.stoppedWhileFinishing = rootRunning ? "command" : step;
+      state.subStep = rootRunning ? `Ending ${command}` : FINISHING_STEP_NAMES[step].ending;
     } else if (state.phase === "checking") {
       state.subStep = "Stopping before the review starts";
     } else {
@@ -419,6 +463,7 @@ export class ReviewEngine {
       context,
       stopRequested: false,
       abort: new AbortController(),
+      terminationDone: deferred(),
       finalizing: false,
       sawEntire: false,
       identities: new Map(),
@@ -446,7 +491,8 @@ export class ReviewEngine {
         state.failure = `The review did not start: ${blocker.title}.`;
         return this.finish(record, "failed");
       }
-      record.checkoutBefore = await this.deps.snapshotCheckout(context.cwd);
+      // Stop during the checks ends this snapshot early.
+      record.checkoutBefore = await this.deps.snapshotCheckout(context.cwd, record.abort.signal);
       if (record.stopRequested) return this.finish(record, "stopped");
 
       state.phase = "starting";
@@ -467,7 +513,7 @@ export class ReviewEngine {
       }
       if (record.stopRequested) void this.terminate(record);
       this.schedulePoll();
-      record.exit = await launched.exited;
+      record.exit = await this.exitOrAbandon(record, launched);
       record.exitedAtMs = this.deps.now().getTime();
       await this.completePluginRun(record);
     } catch (error) {
@@ -476,6 +522,25 @@ export class ReviewEngine {
       if (record.termination) await record.termination;
       this.finish(record, record.stopRequested ? "stopped" : "failed");
     }
+  }
+
+  /**
+   * Waits for the review command to exit. When Stop's escalation has ended and the root still
+   * has not exited (it survived SIGKILL), the run is finalized anyway with what is known, so it
+   * cannot stay stopping forever; the survivor is reported, and as a live `entire review` in the
+   * checkout it still blocks a new Start through outside-run detection.
+   */
+  private async exitOrAbandon(record: RunRecord, launched: LaunchedReview): Promise<ExitInfo> {
+    const outcome = await Promise.race([
+      launched.exited.then((exit) => ({ exit })),
+      record.terminationDone.promise.then(() => ({ terminated: true as const })),
+    ]);
+    if ("exit" in outcome) return outcome.exit;
+    if (!launched.hasExited()) {
+      record.rootSurvived = true;
+      return { exitCode: null, signal: null };
+    }
+    return launched.exited;
   }
 
   private async readOutput(record: RunRecord, final: boolean): Promise<void> {
@@ -506,6 +571,7 @@ export class ReviewEngine {
     this.touch(record);
 
     const manifestExpected = record.sawEntire;
+    record.finishingStep = "records";
     const manifestFound = exit.startError ? false : await this.applyRunManifest(record).catch(() => false);
     const parser = record.parser;
     const hasResult = Boolean(parser?.counts || parser?.complete) || manifestFound;
@@ -513,6 +579,7 @@ export class ReviewEngine {
     // The status command runs once after every run, unless the user stopped the run.
     let statusStopped = false;
     if (!exit.startError && !record.stopRequested && context.settings?.statusCommand) {
+      record.finishingStep = "status-command";
       state.subStep = `Running ${formatCommandLine(context.settings.statusCommand)}`;
       this.touch(record);
       statusStopped = await this.refreshGate(record);
@@ -520,8 +587,16 @@ export class ReviewEngine {
 
     let checkoutChange: CheckoutChange | null = null;
     if (record.checkoutBefore && !exit.startError) {
-      const after = await this.deps.snapshotCheckout(context.cwd).catch(() => undefined);
-      if (after) checkoutChange = compareCheckouts(record.checkoutBefore, after);
+      record.finishingStep = "checkout";
+      if (state.phase === "finishing") {
+        state.subStep = "Comparing the checkout";
+        this.touch(record);
+      }
+      // Stop ends the comparison at once; the result then says the checkout could not be compared.
+      const after = await this.deps.snapshotCheckout(context.cwd, record.abort.signal).catch(() => undefined);
+      checkoutChange = after
+        ? compareCheckouts(record.checkoutBefore, after)
+        : { changedPaths: [], incomplete: true };
     }
     if (checkoutChange) record.changedPaths = checkoutChange.changedPaths;
     if (statusStopped) record.stoppedWhileFinishing ??= "status-command";
@@ -561,7 +636,10 @@ export class ReviewEngine {
           code: "stopped-while-finishing",
           severity: "warning",
           title: "Stopped while finishing",
-          detail: `${stoppedWhileFinishing === "command" ? command : "The status command"} was stopped before it finished. Entire's results are shown; the gate status may be out of date.`,
+          detail:
+            stoppedWhileFinishing === "command"
+              ? `${command} was stopped before it finished. Entire's results are shown; the gate status may be out of date.`
+              : `${FINISHING_STEP_NAMES[stoppedWhileFinishing].stopped} stopped before finishing. Entire's results are shown${stoppedWhileFinishing === "status-command" ? "; the gate status may be out of date" : ""}.`,
         });
       } else if (ended) {
         state.problems.push({
@@ -588,7 +666,22 @@ export class ReviewEngine {
           : `${command} ended before Entire produced a result.`;
       this.finish(record, "failed");
     }
-    await record.launched?.dispose().catch(() => {});
+    // A surviving root still writes its output files; leave them for the sweep, and keep the
+    // checkout taken until it is gone.
+    if (record.rootSurvived && record.launched) {
+      this.survivingRoots.push({ cwd: context.cwd, launched: record.launched });
+    } else {
+      await record.launched?.dispose().catch(() => {});
+    }
+  }
+
+  private hasSurvivingRoot(cwd: string): boolean {
+    for (let index = this.survivingRoots.length - 1; index >= 0; index -= 1) {
+      if ((this.survivingRoots[index] as { launched: LaunchedReview }).launched.hasExited()) {
+        this.survivingRoots.splice(index, 1);
+      }
+    }
+    return this.survivingRoots.some((entry) => entry.cwd === cwd);
   }
 
   private reportShutdown(record: RunRecord): void {
@@ -657,13 +750,15 @@ export class ReviewEngine {
     const { state, context } = record;
     const repo = context.settings;
     if (!repo?.statusCommand) return false;
-    const result = await this.gateCache.get(context.cwd, repo.statusCommand, {
+    // Runs privately: Stop may cancel it, and a cancelled result must never reach another caller.
+    const result = await runStatusCommand(this.deps.run, repo.statusCommand, {
       cwd: context.cwd,
       env: context.env,
-      refresh: true,
+      now: this.deps.now,
       signal: record.abort.signal,
     });
     if (result.aborted) return true;
+    this.gateCache.store(context.cwd, repo.statusCommand, { env: context.env }, result);
     state.gate = { ...state.gate, ...result.gate };
     return false;
   }
@@ -695,7 +790,8 @@ export class ReviewEngine {
       .catch((error) => {
         console.error("Stopping a review failed", error);
         record.shutdownProblem = `Stopping the review failed: ${describe(error)}`;
-      });
+      })
+      .finally(() => record.terminationDone.resolve());
     return record.termination;
   }
 
@@ -780,7 +876,9 @@ export class ReviewEngine {
       }
       applyObservedProcesses(state, observation, this.deps.now().toISOString());
       for (const process of observation.reviewers) {
-        const reviewer = state.reviewers.find((entry) => entry.pid === process.pid);
+        // The same process the reviewer row was made for: a reused pid belongs to another row.
+        const startedAt = new Date(process.startedAtMs).toISOString();
+        const reviewer = state.reviewers.find((entry) => entry.pid === process.pid && entry.startedAt === startedAt);
         if (reviewer) record.reviewerPids.set(reviewer.key, process.descendantPids);
       }
     }
@@ -841,8 +939,8 @@ export class ReviewEngine {
     record.trackerBusy = true;
     try {
       const results = await record.tracker.poll();
-      // A reply that arrives once the run is being finalized is out of date: the manifest and
-      // Entire's output own the reviewers from here on.
+      // A reply that arrives once the run is being finalized or has ended is out of date: the
+      // manifest and Entire's output own the reviewers from here on.
       if (record.finalizing || isTerminalPhase(state.phase)) return;
       for (const [key, result] of results) {
         const reviewer = state.reviewers.find((entry) => entry.key === key);
@@ -862,9 +960,9 @@ export class ReviewEngine {
    * One process snapshot (and the working directories read from it) shared by all queries,
    * including ones that arrive while it is still being taken.
    */
-  private discoverySnapshot(): Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> {
+  private discoverySnapshot(fresh = false): Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> {
     const nowMs = this.deps.now().getTime();
-    if (this.discovery && nowMs - this.discovery.atMs < DISCOVERY_SNAPSHOT_MS) return this.discovery.snapshot;
+    if (!fresh && this.discovery && nowMs - this.discovery.atMs < DISCOVERY_SNAPSHOT_MS) return this.discovery.snapshot;
     const snapshot = this.deps.listProcesses().then((processes) => ({ tree: new ProcessTree(processes), cwds: new Map<number, string | null>() }));
     const entry = { atMs: nowMs, snapshot };
     this.discovery = entry;
@@ -901,7 +999,8 @@ export class ReviewEngine {
     if (!force && last !== undefined && nowMs - last < interval) return;
     this.lastDetection.set(context.workspaceId, nowMs);
 
-    const { tree, cwds } = await this.discoverySnapshot();
+    // Start's check takes its own snapshot: a shared one may predate a review that just began.
+    const { tree, cwds } = await this.discoverySnapshot(force);
     const owned = new Set<number>();
     for (const record of this.store.active()) {
       if (record.state.origin !== "plugin") continue;
@@ -949,7 +1048,8 @@ export class ReviewEngine {
         this.attachExternalProcess(waiting, info);
         continue;
       }
-      const id = `outside-${info.pid}-${Math.floor(info.startedAtMs / 1000)}`;
+      // Scoped to the workspace, so another workspace on the same checkout lists it too.
+      const id = `outside-${context.workspaceId}-${info.pid}-${Math.floor(info.startedAtMs / 1000)}`;
       if (this.store.get(id)) continue;
       const record = this.createExternalRecord(context, id, info.startedAtMs);
       this.attachExternalProcess(record, info);
@@ -958,9 +1058,15 @@ export class ReviewEngine {
     }
 
     const markerFile = context.settings?.markerFile;
-    const hasActive = this.store.activeFor(context.workspaceId).length > 0;
-    if (markerFile && !hasActive && (await this.deps.markerExists(context.repo.gitDir, markerFile))) {
-      const record = this.createExternalRecord(context, `outside-round-${nowMs}`, nowMs);
+    const hasActive = () => this.store.activeFor(context.workspaceId).length > 0;
+    if (
+      markerFile &&
+      !hasActive() &&
+      (await this.deps.markerExists(context.repo.gitDir, markerFile)) &&
+      // Another query may have added a run while the marker was being checked.
+      !hasActive()
+    ) {
+      const record = this.createExternalRecord(context, `outside-round-${context.workspaceId}-${randomUUID()}`, nowMs);
       record.state.gate = { roundRunning: true };
       this.store.add(record);
     }

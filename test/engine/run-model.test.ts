@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { RunState } from "../../shared/run-state";
-import { applyManifest, applyObservedProcesses, nextPhase, reviewerKey, reviewerName } from "../../server/engine/run-model";
+import { ReviewOutputParser } from "../../server/engine/output";
+import {
+  applyManifest,
+  applyObservedProcesses,
+  applyOutput,
+  nextPhase,
+  postRunProblems,
+  reviewerKey,
+  reviewerName,
+} from "../../server/engine/run-model";
 import { CHECKOUT } from "../fixtures/entire";
 
 const NOW = "2026-01-02T03:05:00.000Z";
@@ -85,5 +94,55 @@ describe("reviewers", () => {
     ]);
     expect(state.findingsHandle).toBe("20260102T030405");
     expect(state.findings).toEqual({ total: 1, bySeverity: { high: 1 } });
+  });
+
+  it("matches exact models before a reviewer whose model is unknown", () => {
+    const state = emptyRun();
+    applyObservedProcesses(
+      state,
+      {
+        reviewers: [
+          { pid: 1, startedAtMs: Date.parse(NOW), agent: "codex", descendantPids: [1] },
+          { pid: 2, startedAtMs: Date.parse(NOW), agent: "codex", model: "m", descendantPids: [2] },
+        ],
+      },
+      NOW,
+    );
+    const parser = new ReviewOutputParser();
+    for (const line of [
+      "# codex:m  (codex, model m) review",
+      "approve — fine",
+      "# codex:n  (codex, model n) review",
+      "reject — broken",
+    ]) {
+      parser.stdout(line);
+    }
+    applyOutput(state, parser, NOW);
+    expect(state.reviewers.map((reviewer) => [reviewer.pid, reviewer.label, reviewer.verdict])).toEqual([
+      [1, "codex:n", "reject"],
+      [2, "codex:m", "approve"],
+    ]);
+  });
+
+  it("treats a reused pid as a different reviewer", () => {
+    const state = emptyRun();
+    const at = (seconds: number) => Date.parse(NOW) + seconds * 1000;
+    applyObservedProcesses(state, { reviewers: [{ pid: 7, startedAtMs: at(0), agent: "codex", model: "m", descendantPids: [7] }] }, NOW);
+    applyObservedProcesses(state, { reviewers: [] }, NOW);
+    applyObservedProcesses(state, { reviewers: [{ pid: 7, startedAtMs: at(30), agent: "codex", model: "m", descendantPids: [7] }] }, NOW);
+    expect(state.reviewers.map((reviewer) => [reviewer.key, reviewer.status, reviewer.startedAt])).toEqual([
+      ["codex:m", "finished", new Date(at(0)).toISOString()],
+      ["codex:m#2", "running", new Date(at(30)).toISOString()],
+    ]);
+  });
+
+  it("reports a checkout that could not be fully compared", () => {
+    const problems = postRunProblems({
+      state: emptyRun(),
+      manifestExpected: false,
+      manifestFound: false,
+      checkoutChange: { changedPaths: [], incomplete: true },
+    });
+    expect(problems).toEqual([expect.objectContaining({ code: "checkout-unverified", severity: "info" })]);
   });
 });

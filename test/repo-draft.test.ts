@@ -17,8 +17,12 @@ const emptyDraft: RepoDraft = {
 };
 
 describe("repository drafts", () => {
-  it("turns an empty draft into default settings", () => {
-    expect(repoFromDraft(emptyDraft)).toEqual({ ok: true, repo: { mode: "profile", extraPath: [] } });
+  it("asks for a profile in profile mode", () => {
+    expect(repoFromDraft(emptyDraft)).toEqual({ ok: false, errors: { profile: "Enter the Entire review profile to run." } });
+    expect(repoFromDraft({ ...emptyDraft, profile: " quick " })).toEqual({
+      ok: true,
+      repo: { mode: "profile", profile: "quick", extraPath: [] },
+    });
   });
 
   it("parses typed commands and PATH lists", () => {

@@ -101,6 +101,15 @@ function budgetSpent(budget: Budget): boolean {
 
 const CUT_SHORT = Symbol("cut short");
 
+/** The longest delay `setTimeout` honours; larger values (and Infinity) fire after 1 ms. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** A timer for the budget's deadline, or none when the deadline is infinite. */
+function deadlineTimer(budget: Budget, onDeadline: () => void): ReturnType<typeof setTimeout> | undefined {
+  if (!Number.isFinite(budget.deadline)) return undefined;
+  return setTimeout(onDeadline, Math.min(MAX_TIMER_DELAY_MS, Math.max(0, budget.deadline - performance.now())));
+}
+
 /**
  * Waits for one step, but no longer than the budget's deadline and not past its abort signal. The
  * listener and timer are in place before the wait, so a cancellation during the step ends it.
@@ -120,7 +129,7 @@ function withinBudget<T>(step: Promise<T>, budget: Budget): Promise<T | typeof C
       settle();
     };
     const stop = () => finish(() => resolve(CUT_SHORT));
-    const timer = setTimeout(stop, Math.max(0, budget.deadline - performance.now()));
+    const timer = deadlineTimer(budget, stop);
     budget.signal?.addEventListener("abort", stop, { once: true });
     step.then(
       (value) => finish(() => resolve(value)),
@@ -149,7 +158,7 @@ function hashFile(file: string, size: number, budget: Budget, fs: SnapshotFs): P
       resolve(value);
     };
     const stop = () => done(null);
-    const timer = setTimeout(stop, Math.max(0, budget.deadline - performance.now()));
+    const timer = deadlineTimer(budget, stop);
     budget.signal?.addEventListener("abort", stop, { once: true });
     stream.on("data", (chunk) => {
       budget.bytesLeft -= chunk.length;
@@ -261,6 +270,9 @@ export function compareCheckouts(before: CheckoutState, after: CheckoutState): C
   const headMoved = before.head !== null && after.head !== null && before.head !== after.head;
   const changedPaths: string[] = [];
   let incomplete = before.incomplete || after.incomplete || !before.entries || !after.entries;
+  // HEAD read in only one snapshot (a failed read, or a branch left unborn): whether it moved is
+  // unknown. Unreadable in both (no commits yet) compares as equal.
+  if ((before.head === null) !== (after.head === null)) incomplete = true;
   const cutShort = before.interrupted === true || after.interrupted === true;
   if (before.entries && after.entries) {
     for (const [file, value] of after.entries) {

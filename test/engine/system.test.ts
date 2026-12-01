@@ -617,6 +617,19 @@ describe("checkout snapshots", () => {
   });
   afterAll(() => rmSync(repo, { recursive: true, force: true }));
 
+  it("cannot tell whether HEAD moved when only one snapshot could read it", () => {
+    const state = (head: string | null) => ({ head, entries: new Map<string, string>(), incomplete: false });
+    expect(compareCheckouts(state("a".repeat(40)), state(null))).toEqual({ changedPaths: [], incomplete: true });
+    expect(compareCheckouts(state(null), state("a".repeat(40)))).toEqual({ changedPaths: [], incomplete: true });
+    // No commits in either snapshot, or the same HEAD in both: nothing changed.
+    expect(compareCheckouts(state(null), state(null))).toBeNull();
+    expect(compareCheckouts(state("a".repeat(40)), state("a".repeat(40)))).toBeNull();
+    expect(compareCheckouts(state("a".repeat(40)), state("b".repeat(40)))).toMatchObject({
+      headBefore: "a".repeat(40),
+      headAfter: "b".repeat(40),
+    });
+  });
+
   it("parses porcelain records with renames", () => {
     expect(porcelainEntries(" M a.ts\0R  new.ts\0old.ts\0?? c.ts\0")).toEqual([
       { status: " M", path: "a.ts" },
@@ -732,15 +745,24 @@ describe("checkout snapshots", () => {
     try {
       const { fs, counts } = slowFs(500);
       const controller = new AbortController();
-      setTimeout(() => controller.abort(), 10);
-      const started = Date.now();
-      const fingerprint = await diskFingerprint(
+      let settledAt: number | undefined;
+      // No deadline: only the abort can end the pending lstat early.
+      const pending = diskFingerprint(
         path.join(repo, "probe.txt"),
         { deadline: Number.POSITIVE_INFINITY, bytesLeft: Number.POSITIVE_INFINITY, signal: controller.signal },
         fs,
-      );
-      expect(fingerprint).toBe("?");
-      expect(Date.now() - started).toBeLessThan(300);
+      ).then((fingerprint) => {
+        settledAt = Date.now();
+        return fingerprint;
+      });
+      await waitFor(() => counts.lstat > 0);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(settledAt).toBeUndefined();
+      const abortedAt = Date.now();
+      controller.abort();
+      expect(await pending).toBe("?");
+      expect(settledAt as number).toBeGreaterThanOrEqual(abortedAt);
+      expect((settledAt as number) - abortedAt).toBeLessThan(200);
       // After the lstat would have finished, nothing was hashed.
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(counts.streams).toBe(0);

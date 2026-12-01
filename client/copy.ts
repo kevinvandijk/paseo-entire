@@ -25,6 +25,11 @@ export const copy = {
   checkAgain: "Check setup again",
   checksTitle: "Checks",
   checksFailed: (message: string) => `Could not check the setup: ${message}`,
+  checksRefreshFailed: (message: string) => `Could not check the setup again: ${message}`,
+  tryAgainChecks: "Try again to check the setup",
+  /** After a failed refresh that keeps the last result: `5m ago`, `just now`, or a clock time. */
+  showingResultFrom: (when: string) => `Showing the result from ${when}.`,
+  showingLastResult: "Showing the last result.",
   installEntire: "Install Entire",
 
   startReview: "Start review",
@@ -116,6 +121,8 @@ export const copy = {
   stoppedOutside: "The review was stopped. Entire did not finish, so there are no results.",
   loadingResults: "Loading results…",
   resultsFailed: (message: string) => `Could not load the results: ${message}`,
+  resultsGone: "The results of this run are no longer available.",
+  tryAgainResults: "Try again to load the results",
   showMore: "Show more",
   showAll: "Show all",
   showAllLines: (count: number) => `Show all ${count} lines`,
@@ -140,6 +147,8 @@ export const copy = {
   gateNotJson: "The status command did not print JSON.",
   gateTimeout: "The status command did not finish within 60 s.",
   gateUnavailable: (message: string) => `Could not get the gate status: ${message}`,
+  gateRefreshFailed: (message: string) => `Could not refresh the gate status: ${message}`,
+  tryAgainGate: "Try again to get the gate status",
   gateDuringRun: "Updates when the review finishes.",
   gateDetails: "Details",
   gateRawJson: "Raw JSON",
@@ -197,6 +206,7 @@ export const copy = {
     partialEmpty: "No agents of this workspace were found among the first ones listed. This host has more agents than could be listed; copy the message to send it yourself.",
     loadingPreview: "Composing the message…",
     previewFailed: (message: string) => `Could not compose the message: ${message}`,
+    tryAgainPreview: "Try again to compose the message",
     status: { idle: "Idle", running: "Working", attention: "Needs input" },
   },
 

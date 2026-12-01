@@ -5,6 +5,7 @@ import { previewFindingsRpc, sendFindingsRpc } from "../shared/rpc";
 import { type AgentChoice, type AgentLike, agentChoices, keptSelection, loadWorkspaceAgents } from "./agents";
 import { copy } from "./copy";
 import { settleRpc } from "./rpc-outcome";
+import { type ComposedPreview, composedNote, previewIsCurrent } from "./send-view";
 import { getClient } from "./store";
 import { requiredConsent } from "../shared/send-consent";
 import { Button, CheckRow, Dialog, ErrorLine, RadioRow, TextButton, useCopy, useText, useUi } from "./ui-kit";
@@ -16,6 +17,7 @@ const OPEN_STATUSES = ["initializing", "idle", "running", "error"] as const;
 
 type MaybeText = string | null;
 type AgentList = AgentChoice[] | { error: string } | null;
+type MaybePreview = ComposedPreview | null;
 
 export function SendFindingsModal({
   open,
@@ -39,7 +41,7 @@ export function SendFindingsModal({
   const [agents, setAgents] = useState<AgentList>(null);
   const [selected, setSelected] = useState<MaybeText>(null);
   const [note, setNote] = useState("");
-  const [preview, setPreview] = useState<MaybeText>(null);
+  const [preview, setPreview] = useState<MaybePreview>(null);
   // Why the preview could not be composed; cleared when it is composed again (note change, retry).
   const [previewError, setPreviewError] = useState<MaybeText>(null);
   const [previewAttempt, setPreviewAttempt] = useState(0);
@@ -105,11 +107,12 @@ export function SendFindingsModal({
       setPreviewError(copy.send.previewFailed(copy.send.agentsUnavailable));
       return undefined;
     }
+    const forNote = composedNote(note);
     const timer = setTimeout(() => {
-      void settleRpc(() => client.rpc(previewFindingsRpc, { runId, ...(note.trim() ? { note } : {}) })).then((outcome) => {
+      void settleRpc(() => client.rpc(previewFindingsRpc, { runId, ...(forNote ? { note: forNote } : {}) })).then((outcome) => {
         if (cancelled) return;
         if (outcome.ok) {
-          setPreview(outcome.value.text);
+          setPreview({ text: outcome.value.text, note: forNote });
           return;
         }
         // An older preview would not match the note any more.
@@ -132,6 +135,8 @@ export function SendFindingsModal({
       })
     : undefined;
   const interrupting = consent === "interrupt";
+  // The preview promises exactly what is sent: Send waits for the one for the current note.
+  const previewShown = previewIsCurrent(preview, note, previewError !== null);
   const needsConfirmation = consent === "may-interrupt";
   useEffect(() => setConfirmed(false), [selected]);
 
@@ -181,7 +186,7 @@ export function SendFindingsModal({
           icon="Send"
           variant="primary"
           busy={busy}
-          disabled={!target || (needsConfirmation && !confirmed)}
+          disabled={!target || !previewShown || (needsConfirmation && !confirmed)}
           onPress={() => void send()}
           style={compact ? { flex: 1 } : undefined}
         />
@@ -240,12 +245,17 @@ export function SendFindingsModal({
 
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           <Text style={[text.cardTitle, { flex: 1 }]}>{copy.send.preview}</Text>
-          {preview ? <Button label={copy.copy} onPress={() => doCopy(preview)} /> : null}
+          {preview ? <Button label={copy.copy} onPress={() => doCopy(preview.text)} /> : null}
         </View>
         {previewError ? (
           <View style={{ gap: 6 }}>
             <ErrorLine message={previewError} />
-            <Button label={copy.tryAgain} icon="RefreshCw" onPress={() => setPreviewAttempt((attempt) => attempt + 1)} />
+            <Button
+              label={copy.tryAgain}
+              accessibilityLabel={copy.send.tryAgainPreview}
+              icon="RefreshCw"
+              onPress={() => setPreviewAttempt((attempt) => attempt + 1)}
+            />
           </View>
         ) : null}
         {previewError ? null : (
@@ -257,7 +267,7 @@ export function SendFindingsModal({
                 style={text.mono}
                 onLayout={(event) => setPreviewHeight(event.nativeEvent.layout.height)}
               >
-                {preview ?? copy.send.loadingPreview}
+                {preview?.text ?? copy.send.loadingPreview}
               </Text>
             </View>
             {overflowing ? (
@@ -265,7 +275,7 @@ export function SendFindingsModal({
             ) : null}
           </View>
         )}
-        {preview !== null ? <Text style={text.secondary}>{copy.send.characters(preview.length)}</Text> : null}
+        {preview !== null ? <Text style={text.secondary}>{copy.send.characters(preview.text.length)}</Text> : null}
     </Dialog>
   );
 }

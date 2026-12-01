@@ -20,6 +20,7 @@ import {
   judgeLine,
   judgeName,
   liveTitle,
+  detailLoadProblem,
   originText,
   outputArea,
   reviewerLines,
@@ -298,19 +299,21 @@ export function RunBody({ run, context }: { run: PanelRun; context: RunContext }
     queryKey: [QUERY_ROOT, "detail", run.id],
     queryFn: async () => {
       const result = await rpcDetail({ runId: run.id });
-      if (!result.ok) throw new Error(result.error.message);
+      // The code tells a run the daemon no longer has (no retry helps) from a failed request.
+      if (!result.ok) throw Object.assign(new Error(result.error.message), { code: result.error.code });
       return result.detail;
     },
+    retry: (failures, error) => detailLoadProblem(error).retryable && failures < 3,
     enabled: run.phase === "done" || run.phase === "failed",
     staleTime: Infinity,
     gcTime: Infinity,
   });
-  // A failed load says so where the output would be, with "Try again"; a missing output says nothing.
+  // A failed load says so once, where the output would be, with "Try again" when that can help; a
+  // missing output says nothing.
+  const problem = detail.isError && !detail.data ? detailLoadProblem(detail.error) : undefined;
   const load: OutputLoad = {
     loading: detail.isLoading,
-    ...(detail.isError && !detail.data
-      ? { error: detail.error instanceof Error ? detail.error.message : String(detail.error), retrying: detail.isFetching }
-      : {}),
+    ...(problem ? { error: problem.text, retryable: problem.retryable, retrying: detail.isFetching } : {}),
     retry: () => void detail.refetch(),
   };
   if (run.phase === "failed") return <FailedBody run={run} context={context} outputTail={detail.data?.outputTail} load={load} />;
@@ -321,16 +324,27 @@ export function RunBody({ run, context }: { run: PanelRun; context: RunContext }
 /** How a finished run's details (reviewer outputs, output tail) are loading. */
 interface OutputLoad {
   loading: boolean;
+  /** The sentence to show when the load failed. */
   error?: string;
+  retryable?: boolean;
   retrying?: boolean;
   retry(): void;
 }
 
 function LoadFailed({ load }: { load: OutputLoad }) {
+  const text = useText();
+  // Gone for good: a plain statement, nothing to retry.
+  if (!load.retryable) return <Text style={text.secondary}>{load.error}</Text>;
   return (
     <View style={{ gap: 6 }}>
-      <ErrorLine message={copy.resultsFailed(load.error ?? "")} />
-      <Button label={copy.tryAgain} icon="RefreshCw" busy={load.retrying === true} onPress={load.retry} />
+      <ErrorLine message={load.error ?? ""} />
+      <Button
+        label={copy.tryAgain}
+        accessibilityLabel={copy.tryAgainResults}
+        icon="RefreshCw"
+        busy={load.retrying === true}
+        onPress={load.retry}
+      />
     </View>
   );
 }
@@ -396,6 +410,12 @@ function DoneBody({
       {lines.length > 0 ? (
         <>
           <SectionTitle icon="Users" title={copy.reviewersTitle} />
+          {/* One results error for the run, not one per expanded reviewer. */}
+          {load.error && !load.loading ? (
+            <CardRow first>
+              <LoadFailed load={load} />
+            </CardRow>
+          ) : null}
           {lines.map((line) => (
             <ReviewerOutputRow
               key={line.key}
@@ -475,12 +495,11 @@ function ReviewerOutputRow({
           {line.text ? <Text style={text.secondary}>{line.text}</Text> : null}
         </View>
       </Pressable>
-      {expanded ? (
+      {/* A failed load shows once under "Reviewers", so an expanded row has nothing to add. */}
+      {expanded && (area === "loading" || area === "output") ? (
         <View style={{ marginLeft: 20, borderLeftWidth: 2, borderLeftColor: theme.colors.border, paddingLeft: 10, marginTop: 6 }}>
           {area === "loading" ? (
             <Text style={text.secondary}>{copy.loadingResults}</Text>
-          ) : area === "error" ? (
-            <LoadFailed load={load} />
           ) : output ? (
             <>
               <View

@@ -16,7 +16,7 @@ import {
 } from "../shared/review-format";
 import { isTerminalPhase } from "../shared/run-state";
 import { copy } from "./copy";
-import { elapsedMs, endWithin, formatClock, startWithin } from "./format";
+import { elapsedMs, endWithin, formatClock, formatRelative, startWithin } from "./format";
 
 /**
  * Pure mapping from the daemon's run state to what the panel and timeline row show. Kept free of
@@ -327,6 +327,56 @@ export function setupLine(
   const warnings = checks.items.filter((item) => item.level === "warning").length;
   if (warnings > 0) return { kind: "warnings", text: copy.readyWithWarnings(warnings, checks.entireVersion), tone: "warning" };
   return { kind: "ok", text: copy.ready(checks.entireVersion), tone: "success" };
+}
+
+/** A manual refresh that failed, and what the panel showed when it did. */
+export interface RefreshFailure {
+  message: string;
+  /** The query's data time when the refresh failed (0 without data). */
+  dataUpdatedAt: number;
+  signature?: string;
+}
+
+/**
+ * A manual refresh's failure while it still applies: newer data (an automatic refetch that
+ * worked) or a settings change ends it.
+ */
+export function activeRefreshFailure(
+  failure: RefreshFailure | undefined,
+  current: { dataUpdatedAt: number; signature?: string },
+): string | undefined {
+  if (!failure) return undefined;
+  return failure.dataUpdatedAt === current.dataUpdatedAt && failure.signature === current.signature ? failure.message : undefined;
+}
+
+/**
+ * The line for a failed check or gate refresh. Red only when nothing can be shown; when the last
+ * result stays on screen, a warning that says how old it is.
+ */
+export function refreshProblemLine(input: {
+  subject: "checks" | "gate";
+  message: string;
+  /** Whether a result is still shown, and when it was checked. */
+  kept: boolean;
+  checkedAt?: string;
+  now: number;
+}): { tone: "danger" | "warning"; text: string } {
+  const message = input.message.trim().replace(/\.+$/, "");
+  if (!input.kept) {
+    return { tone: "danger", text: input.subject === "checks" ? copy.checksFailed(message) : copy.gateUnavailable(message) };
+  }
+  const failed = input.subject === "checks" ? copy.checksRefreshFailed(message) : copy.gateRefreshFailed(message);
+  const when = input.checkedAt ? formatRelative(input.checkedAt, input.now) : "";
+  return { tone: "warning", text: `${failed}. ${when ? copy.showingResultFrom(when) : copy.showingLastResult}` };
+}
+
+/**
+ * A failed load of a finished run's details. A run the daemon no longer has will not come back,
+ * so it offers no retry.
+ */
+export function detailLoadProblem(error: unknown): { text: string; retryable: boolean } {
+  if ((error as { code?: unknown } | null)?.code === "run_not_found") return { text: copy.resultsGone, retryable: false };
+  return { text: copy.resultsFailed(error instanceof Error ? error.message : String(error)), retryable: true };
 }
 
 /**

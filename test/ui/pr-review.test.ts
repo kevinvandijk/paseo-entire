@@ -4,7 +4,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { keptSelection } from "../../client/agents";
 import { formatClock } from "../../client/format";
 import { settleRpc } from "../../client/rpc-outcome";
-import { gateCardBody, historyFocusTarget, outputArea, setupLine } from "../../client/run-view";
+import {
+  activeRefreshFailure,
+  detailLoadProblem,
+  gateCardBody,
+  historyFocusTarget,
+  outputArea,
+  refreshProblemLine,
+  setupLine,
+} from "../../client/run-view";
+import { previewIsCurrent } from "../../client/send-view";
 import { rowJudgeText } from "../../client/timeline-view";
 import { FindingsService } from "../../server/findings";
 import { APPEND_TIMEOUT_MS, RETRY_WINDOW_MS, TimelinePublisher } from "../../server/timeline";
@@ -68,8 +77,8 @@ describe("manual refreshes and RPC failures", () => {
     const panel = source("client/panel/reviews-panel.tsx");
     expect(panel).toContain("settleRpc(() => runChecks({ workspaceId, refresh: true }))");
     expect(panel).toContain("settleRpc(() => gateStatus({ workspaceId, refresh: true }))");
-    expect(panel).toContain("setChecksRefreshError(outcome.message)");
-    expect(panel).toContain("setGateRefreshError(outcome.message)");
+    expect(panel).toContain("setChecksRefreshFailure({ message: outcome.message");
+    expect(panel).toContain("setGateRefreshFailure({ message: outcome.message");
     expect(panel).toMatch(/\{\.\.\.\(gateError \? \{ error: gateError \} : \{\}\)\}/);
   });
 });
@@ -92,7 +101,6 @@ describe("finished run details that fail to load", () => {
     expect(outputArea({ loading: false, output: "Verdict: approve." })).toBe("output");
     expect(outputArea({ loading: false })).toBe("none");
     const card = source("client/panel/run-card.tsx");
-    expect(card.match(/area === "error"/g)).toHaveLength(2);
     expect(card).toContain("retry: () => void detail.refetch()");
   });
 });
@@ -197,6 +205,89 @@ describe("sending findings when Paseo cannot read the agent", () => {
   });
 });
 
+describe("manual refresh errors", () => {
+  it("last until newer data arrives or the settings change", () => {
+    const failure = { message: "The daemon is busy.", dataUpdatedAt: 1_000, signature: "s1" };
+    expect(activeRefreshFailure(failure, { dataUpdatedAt: 1_000, signature: "s1" })).toBe("The daemon is busy.");
+    // An automatic refetch that worked.
+    expect(activeRefreshFailure(failure, { dataUpdatedAt: 2_000, signature: "s1" })).toBeUndefined();
+    // The settings changed.
+    expect(activeRefreshFailure(failure, { dataUpdatedAt: 1_000, signature: "s2" })).toBeUndefined();
+    expect(activeRefreshFailure(undefined, { dataUpdatedAt: 0 })).toBeUndefined();
+    expect(source("client/panel/reviews-panel.tsx")).toContain("activeRefreshFailure(checksRefreshFailure, current(checks.dataUpdatedAt))");
+    expect(source("client/panel/reviews-panel.tsx")).toContain("activeRefreshFailure(gateRefreshFailure, current(gate.dataUpdatedAt))");
+  });
+});
+
+describe("refresh problems next to a kept result", () => {
+  const now = T0 + 5 * 60_000;
+  it("are a warning that says how old the result is; red only when nothing can be shown", () => {
+    expect(refreshProblemLine({ subject: "gate", message: "The daemon is busy.", kept: true, checkedAt: new Date(T0).toISOString(), now })).toEqual({
+      tone: "warning",
+      text: "Could not refresh the gate status: The daemon is busy. Showing the result from 5m ago.",
+    });
+    expect(refreshProblemLine({ subject: "checks", message: "socket closed", kept: true, checkedAt: new Date(T0).toISOString(), now })).toEqual({
+      tone: "warning",
+      text: "Could not check the setup again: socket closed. Showing the result from 5m ago.",
+    });
+    expect(refreshProblemLine({ subject: "gate", message: "socket closed", kept: true, now }).text).toBe(
+      "Could not refresh the gate status: socket closed. Showing the last result.",
+    );
+    expect(refreshProblemLine({ subject: "gate", message: "socket closed", kept: false, now })).toEqual({
+      tone: "danger",
+      text: "Could not get the gate status: socket closed",
+    });
+    expect(refreshProblemLine({ subject: "checks", message: "socket closed", kept: false, now })).toEqual({
+      tone: "danger",
+      text: "Could not check the setup: socket closed",
+    });
+  });
+
+  it("offer Try again after a first check that failed, with names that say what is retried", () => {
+    const setup = source("client/panel/setup.tsx");
+    expect(setup).toContain('problem?.tone === "danger"');
+    expect(setup).toContain("accessibilityLabel={copy.tryAgainChecks}");
+    expect(setup).toContain('problem?.tone === "warning" ? <WarningLine');
+    expect(source("client/panel/gate-card.tsx")).toContain("accessibilityLabel={copy.tryAgainGate}");
+    expect(source("client/panel/gate-card.tsx")).toContain('body === "gate" && problem ? <WarningLine');
+    expect(source("client/panel/run-card.tsx")).toContain("accessibilityLabel={copy.tryAgainResults}");
+    expect(source("client/send-findings.tsx")).toContain("accessibilityLabel={copy.send.tryAgainPreview}");
+  });
+});
+
+describe("sending only what the preview shows", () => {
+  it("waits for the preview composed for the current note", () => {
+    expect(previewIsCurrent(null, "", false)).toBe(false);
+    expect(previewIsCurrent({ text: "message", note: "" }, "", false)).toBe(true);
+    // A blank note composes as no note.
+    expect(previewIsCurrent({ text: "message", note: "" }, "   ", false)).toBe(true);
+    // The note changed since: the preview on screen is not what would be sent.
+    expect(previewIsCurrent({ text: "message", note: "" }, "Fix it.", false)).toBe(false);
+    expect(previewIsCurrent({ text: "Fix it.\n\nmessage", note: "Fix it." }, "Fix it.", false)).toBe(true);
+    expect(previewIsCurrent({ text: "message", note: "" }, "", true)).toBe(false);
+    expect(source("client/send-findings.tsx")).toContain("disabled={!target || !previewShown || (needsConfirmation && !confirmed)}");
+  });
+});
+
+describe("results of a run the daemon no longer has", () => {
+  it("say so without a retry that cannot help, and other failures keep theirs", () => {
+    expect(detailLoadProblem(Object.assign(new Error("Run run-0001 was not found."), { code: "run_not_found" }))).toEqual({
+      text: "The results of this run are no longer available.",
+      retryable: false,
+    });
+    expect(detailLoadProblem(Object.assign(new Error("socket closed"), { code: "internal" }))).toEqual({
+      text: "Could not load the results: socket closed",
+      retryable: true,
+    });
+    expect(detailLoadProblem(new Error("socket closed")).retryable).toBe(true);
+    const card = source("client/panel/run-card.tsx");
+    expect(card).toContain("retry: (failures, error) => detailLoadProblem(error).retryable && failures < 3");
+    expect(card).toContain("if (!load.retryable) return");
+    // Once per run: under "Reviewers" in a finished run, in the Output section of a failed one.
+    expect(card.match(/<LoadFailed load=\{load\} \/>/g)).toHaveLength(2);
+  });
+});
+
 describe("TimelinePublisher when the host fails or stalls", () => {
   function setup(append: (phase: string) => Promise<void>, appendTimeoutMs?: number) {
     let current = run();
@@ -294,6 +385,101 @@ describe("TimelinePublisher when the host fails or stalls", () => {
       await t.publisher.tick();
       expect(published.at(-1)).toBe("done");
       expect(t.publisher.size).toBe(0);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  /**
+   * A host that records a row before it persists it (as Paseo 0.15 does): a stalled append can
+   * still apply its row when it finally runs, and then succeed or fail.
+   */
+  function recordingHost() {
+    const shown: string[] = [];
+    let stallNext = false;
+    let land: ((outcome: "ok" | "fail") => void) | undefined;
+    let current = run();
+    let evicted = false;
+    let clock = T0;
+    const publisher = new TimelinePublisher({
+      getRun: () => (evicted ? undefined : current),
+      append: (_agentId, item) => {
+        const phase = item.data.phase;
+        if (!stallNext) {
+          shown.push(phase);
+          return Promise.resolve();
+        }
+        stallNext = false;
+        return new Promise<void>((resolve, reject) => {
+          land = (outcome) => {
+            shown.push(phase);
+            if (outcome === "ok") resolve();
+            else reject(new Error("persisting the row failed"));
+          };
+        });
+      },
+      now: () => clock,
+      intervalMs: 0,
+      appendTimeoutMs: 20,
+    });
+    return {
+      publisher,
+      shown,
+      stall: () => (stallNext = true),
+      land: (outcome: "ok" | "fail") => land?.(outcome),
+      set: (next: typeof current) => (current = next),
+      evict: () => (evicted = true),
+      advance: (ms: number) => (clock += ms),
+    };
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it.each(["ok", "fail"] as const)("repairs a timed-out append that lands late and then reports %s", async (outcome) => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const host = recordingHost();
+      await host.publisher.track(run());
+      host.stall();
+      host.set(run({ phase: "judging" }));
+      await host.publisher.tick();
+      host.set(doneRun());
+      host.advance(1_000);
+      await host.publisher.tick();
+      expect(host.shown.at(-1)).toBe("done");
+      expect(host.publisher.size).toBe(0);
+      // The stalled "judging" applies now, over "done".
+      host.land(outcome);
+      await settle();
+      expect(host.shown.at(-1)).toBe("judging");
+      await host.publisher.tick();
+      expect(host.shown.at(-1)).toBe("done");
+      expect(host.publisher.size).toBe(0);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it.each(["ok", "fail"] as const)("repairs a late append (%s) after the engine evicted the run", async (outcome) => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const host = recordingHost();
+      await host.publisher.track(run());
+      host.stall();
+      host.set(run({ phase: "judging" }));
+      await host.publisher.tick();
+      host.set(doneRun());
+      host.advance(1_000);
+      await host.publisher.tick();
+      // Beyond the engine's history: the run is gone, but its newest row was kept for the repair.
+      host.evict();
+      host.land(outcome);
+      await settle();
+      expect(host.shown.at(-1)).toBe("judging");
+      await host.publisher.tick();
+      expect(host.shown.at(-1)).toBe("done");
+      expect(host.publisher.size).toBe(0);
+      // Nothing is kept once repaired.
+      expect((host.publisher as unknown as { unsettled: Map<string, unknown> }).unsettled.size).toBe(0);
     } finally {
       logged.mockRestore();
     }

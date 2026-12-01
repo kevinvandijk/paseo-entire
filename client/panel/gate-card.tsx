@@ -4,8 +4,8 @@ import { describeGateValue, humanizeKey, itemLabel, summarizeGate } from "../../
 import type { GateState } from "../../shared/run-state";
 import { copy } from "../copy";
 import { formatClock, formatRelative } from "../format";
-import { gateCardBody } from "../run-view";
-import { Badge, Button, Card, CardRow, CardTitle, CodeBlock, Disclosure, ErrorLine, IconButton, TextButton, useText, useUi } from "../ui-kit";
+import { gateCardBody, refreshProblemLine } from "../run-view";
+import { Badge, Button, Card, CardRow, CardTitle, CodeBlock, Disclosure, ErrorLine, IconButton, TextButton, WarningLine, useText, useUi } from "../ui-kit";
 
 const MAX_DEPTH = 4;
 
@@ -39,6 +39,10 @@ export function GateCard({
   const [detailsOpen, setDetailsOpen] = useState<MaybeOpen>(undefined);
   const showDetails = detailsOpen ?? !summary?.recognized;
   const body = gateCardBody({ loading, refreshing, hasGate: Boolean(gate), ...(error ? { error } : {}) });
+  const problem =
+    error !== undefined && !refreshing && (body === "error" || body === "gate")
+      ? refreshProblemLine({ subject: "gate", message: error, kept: body === "gate", ...(gate?.checkedAt ? { checkedAt: gate.checkedAt } : {}), now })
+      : undefined;
   const trailing = (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       {gate?.checkedAt ? <Text style={text.meta}>{formatRelative(gate.checkedAt, now)}</Text> : null}
@@ -56,8 +60,8 @@ export function GateCard({
           </View>
         ) : body === "error" ? (
           <View style={{ gap: 6 }}>
-            <ErrorLine message={copy.gateUnavailable(error ?? "")} />
-            <Button label={copy.tryAgain} icon="RefreshCw" onPress={onRefresh} />
+            <ErrorLine message={problem?.text ?? copy.gateUnavailable(error ?? "")} />
+            <Button label={copy.tryAgain} accessibilityLabel={copy.tryAgainGate} icon="RefreshCw" onPress={onRefresh} />
           </View>
         ) : !gate ? null : gate.state === "timeout" ? (
           <Text style={text.warning}>{copy.gateTimeout}</Text>
@@ -89,7 +93,7 @@ export function GateCard({
             {rawOpen ? <CodeBlock text={JSON.stringify(gate.json, null, 2) ?? ""} copyLabel={copy.copyGateJson} /> : null}
           </View>
         )}
-        {body === "gate" && error && !refreshing ? <ErrorLine message={copy.gateUnavailable(error)} /> : null}
+        {body === "gate" && problem ? <WarningLine message={problem.text} /> : null}
         {duringRun && gate ? <Text style={text.secondary}>{copy.gateDuringRun}</Text> : null}
       </CardRow>
     </Card>

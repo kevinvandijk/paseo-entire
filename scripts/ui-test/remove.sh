@@ -4,8 +4,7 @@
 # repository and screenshots). It deletes only a folder that carries the harness's ownership
 # marker for itself, and refuses while a screenshot capture runs.
 #
-# Usage: scripts/ui-test/remove.sh --yes
-# BASH_SOURCE, not $0: the script can also be sourced.
+# Usage: scripts/ui-test/remove.sh --yes   (run it directly; sourcing it is not supported)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 [ "${1:-}" = "--yes" ] || die "this deletes $TEST_HOME; run with --yes to confirm"

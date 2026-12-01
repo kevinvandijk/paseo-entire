@@ -5,6 +5,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -116,13 +117,13 @@ describe("process records", () => {
   it("are alive only while the recorded start time matches, gone after, and unknown when unreadable", () => {
     const record = path.join(root, "run", "procs", "self.json");
     expect(helper("proc-write", root, record, String(process.pid), "test").status).toBe(0);
-    expect(helper("proc-state", record).stdout.trim()).toBe(`alive ${process.pid}`);
+    expect(helper("proc-state", root, record).stdout.trim()).toBe(`alive ${process.pid}`);
     const stale = JSON.parse(readFileSync(record, "utf8"));
     writeFileSync(record, JSON.stringify({ ...stale, lstart: "Thu Jan  1 00:00:00 1970" }));
-    expect(helper("proc-state", record).stdout.trim()).toBe("gone");
+    expect(helper("proc-state", root, record).stdout.trim()).toBe("gone");
     writeFileSync(record, "{ not json");
-    expect(helper("proc-state", record).stdout.trim()).toBe("unknown");
-    expect(helper("proc-state", path.join(root, "missing.json")).stdout.trim()).toBe("gone");
+    expect(helper("proc-state", root, record).stdout.trim()).toBe("unknown");
+    expect(helper("proc-state", root, path.join(root, "missing.json")).stdout.trim()).toBe("gone");
   });
 
   it("refuse to record a process whose start time cannot be read", () => {
@@ -140,10 +141,10 @@ describe("process records", () => {
       const kept = JSON.parse(readFileSync(record, "utf8"));
       // Same pid, another start time: not the recorded process, so no signal.
       writeFileSync(record, JSON.stringify({ ...kept, lstart: "Thu Jan  1 00:00:00 1970" }));
-      expect(helper("proc-signal", record, "TERM").status).toBe(1);
+      expect(helper("proc-signal", root, record, "TERM").status).toBe(1);
       expect(child.exitCode).toBeNull();
       writeFileSync(record, JSON.stringify(kept));
-      expect(helper("proc-signal", record, "TERM").stdout.trim()).toBe(`signalled ${child.pid}`);
+      expect(helper("proc-signal", root, record, "TERM").stdout.trim()).toBe(`signalled ${child.pid}`);
     } finally {
       child.kill("SIGKILL");
     }
@@ -301,6 +302,43 @@ describe("the fakes", () => {
     const registration = run(agent, ["-p", "--model", "m"], checkout, env);
     expect(registration.status).toBe(3);
     expect(readdirSync(outside)).toEqual([]);
+  });
+
+  describe("the review gate", () => {
+    function gateHome() {
+      const testHome = path.join(root, "test-home");
+      installFakes(testHome);
+      const checkout = path.join(testHome, "fixtures", "acme-api");
+      gitRepo(checkout);
+      const gate = (command: string) => run(path.join(testHome, "fake", "bin", "review-gate"), [command], checkout);
+      return { testHome, checkout, gate, lock: path.join(checkout, ".git", "review-gate", "lock") };
+    }
+
+    it("reports no result before the first round", () => {
+      const { gate } = gateHome();
+      const status = JSON.parse(gate("status").stdout);
+      expect(status).toMatchObject({ state: "no rounds yet", rounds: 0, open_findings: 0, checks: { review: "not run" } });
+    });
+
+    it("refuses a second round while one runs, keeping its marker", () => {
+      const { gate, lock } = gateHome();
+      mkdirSync(path.dirname(lock), { recursive: true });
+      // A round held by a live process (this test).
+      writeFileSync(lock, String(process.pid));
+      const second = gate("run");
+      expect(second.status).toBe(1);
+      expect(second.stderr).toMatch(/already running/);
+      expect(readFileSync(lock, "utf8")).toBe(String(process.pid));
+    });
+
+    it("ends a round whose fake Entire cannot start as failed, with its marker cleared", () => {
+      const { testHome, gate, lock } = gateHome();
+      rmSync(path.join(testHome, "fake", "bin", "entire"));
+      const result = gate("run");
+      expect(result.status).not.toBe(0);
+      expect(existsSync(lock)).toBe(false);
+      expect(JSON.parse(gate("status").stdout)).toMatchObject({ state: "blocked", rounds: 1, open_findings: 1 });
+    });
   });
 });
 
@@ -526,6 +564,15 @@ describe("safety checks in a sourced && context", () => {
     return { testHome, env, log, outside };
   }
 
+  /** The fake tools start.sh requires in fake mode (stubs: start.sh only checks they are there). */
+  function installFakeTools(testHome: string) {
+    for (const tool of ["bin/entire", "bin/review-gate", "agents/claude", "agents/codex", "lib/harness.cjs"]) {
+      mkdirSync(path.dirname(path.join(testHome, "fake", tool)), { recursive: true });
+      writeFileSync(path.join(testHome, "fake", tool), "#!/bin/sh\nexit 0\n");
+      chmodSync(path.join(testHome, "fake", tool), 0o755);
+    }
+  }
+
   /** Sources the script inside `&&`, where bash ignores `set -e`. */
   function sourced(script: string, env: Record<string, string>) {
     return spawnSync("/bin/bash", ["-c", `source "${path.join(HARNESS, script)}" && echo "continued after ${script}"`], {
@@ -539,6 +586,7 @@ describe("safety checks in a sourced && context", () => {
 
   it("never starts the daemon after a refused safe-mkdir (a symlinked isolated HOME)", async () => {
     const { testHome, env, log, outside } = await startable();
+    installFakeTools(testHome);
     symlinkSync(outside, path.join(testHome, "home"));
     const result = sourced("start.sh", env);
     expect(result.status).not.toBe(0);
@@ -550,6 +598,7 @@ describe("safety checks in a sourced && context", () => {
 
   it("never starts the daemon after a refused safe-write (a symlinked mode file)", async () => {
     const { testHome, env, log, outside } = await startable();
+    installFakeTools(testHome);
     const target = path.join(outside, "agents-mode");
     writeFileSync(target, "keep me");
     symlinkSync(target, path.join(testHome, "harness-agents"));
@@ -572,5 +621,267 @@ describe("safety checks in a sourced && context", () => {
     expect(result.stdout).not.toMatch(/continued/);
     expect(daemonStarted(log)).toBe(false);
     expect(readFileSync(target, "utf8")).toBe("keep me");
+  });
+
+  it("never starts fake mode without the fake Entire CLI, which would let PATH reach a real one", async () => {
+    const { testHome, env, log } = await startable();
+    installFakeTools(testHome);
+    rmSync(path.join(testHome, "fake", "bin", "entire"));
+    const result = sourced("start.sh", env);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/fake tool .*entire is missing.*setup\.sh/);
+    expect(daemonStarted(log)).toBe(false);
+  });
+
+  it("starts one at a time per test home, and frees the lock when done", async () => {
+    const { testHome, env, log } = await startable();
+    installFakeTools(testHome);
+    // A start that is still running (this test process holds the lock).
+    const lock = path.join(testHome, "run", "start.lock.json");
+    expect(helper("proc-claim", testHome, lock, String(process.pid), "start.sh").stdout.trim()).toBe("claimed");
+    const blocked = sourced("start.sh", env);
+    expect(blocked.status).not.toBe(0);
+    expect(blocked.stderr).toMatch(/another start is running/);
+    expect(daemonStarted(log)).toBe(false);
+    // A lock left by a start that is gone is taken over, and released when this start ends.
+    const dead = spawnSync("/usr/bin/true").pid as number;
+    writeFileSync(lock, JSON.stringify({ pid: dead, lstart: "Thu Jan  1 00:00:00 1970", role: "start.sh" }));
+    spawnSync("/bin/bash", [path.join(HARNESS, "start.sh")], { encoding: "utf8", env, cwd: root });
+    expect(daemonStarted(log)).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+  });
+});
+
+describe("setup.sh and stop.sh", () => {
+  async function freePort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+
+  async function environment(testHome: string) {
+    const bin = path.join(root, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, "paseo"), "#!/bin/sh\nexit 0\n");
+    chmodSync(path.join(bin, "paseo"), 0o755);
+    return {
+      PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      HOME: home,
+      PASEO_TEST_HOME: testHome,
+      PASEO_TEST_PORT: String(await freePort()),
+    };
+  }
+
+  const fixtureGit = (repo: string, ...args: string[]) =>
+    spawnSync("git", ["-C", repo, ...args], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    });
+
+  it("setup.sh starts an unfinished scratch repository over and keeps a finished one", async () => {
+    const testHome = path.join(root, "test-home");
+    const env = await environment(testHome);
+    const repo = path.join(testHome, "fixtures", "acme-api");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    // Stopped after `git init` last time.
+    mkdirSync(repo, { recursive: true });
+    expect(fixtureGit(repo, "init", "-q", "--template=").status).toBe(0);
+    // It fails later (the stub paseo starts no daemon); the scratch repository comes first.
+    spawnSync("/bin/bash", [path.join(HARNESS, "setup.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
+    expect(fixtureGit(repo, "rev-list", "--count", "main..feature/parser").stdout.trim()).toBe("1");
+    expect(existsSync(path.join(testHome, "fixtures", ".acme-api-ready"))).toBe(true);
+
+    writeFileSync(path.join(repo, "kept.txt"), "work in progress");
+    spawnSync("/bin/bash", [path.join(HARNESS, "setup.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
+    expect(readFileSync(path.join(repo, "kept.txt"), "utf8")).toBe("work in progress");
+  });
+
+  it("stop.sh refuses a record folder linked to another home, and signals nothing there", async () => {
+    const testHome = path.join(root, "test-home");
+    const env = await environment(testHome);
+    expect(helper("marker-write", testHome).status).toBe(0);
+    writeFileSync(path.join(testHome, "config.json"), JSON.stringify({ version: 1, daemon: { listen: `127.0.0.1:${env.PASEO_TEST_PORT}` } }));
+    const other = path.join(root, "other-home");
+    mkdirSync(other, { recursive: true });
+    const child = spawn("/bin/sleep", ["30"]);
+    try {
+      expect(helper("proc-write", other, path.join(other, "run", "procs", "r.json"), String(child.pid), "entire review").status).toBe(0);
+      mkdirSync(path.join(testHome, "run"), { recursive: true });
+      symlinkSync(path.join(other, "run", "procs"), path.join(testHome, "run", "procs"));
+      const result = spawnSync("/bin/bash", [path.join(HARNESS, "stop.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(/not checkable:.*unknown/);
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it("stop.sh stops every recorded fake, waiting for each by its identity", async () => {
+    const testHome = path.join(root, "test-home");
+    const env = await environment(testHome);
+    expect(helper("marker-write", testHome).status).toBe(0);
+    writeFileSync(path.join(testHome, "config.json"), JSON.stringify({ version: 1, daemon: { listen: `127.0.0.1:${env.PASEO_TEST_PORT}` } }));
+    // Started through a shell that exits at once, so init reaps them when they end (a child of
+    // this blocked test process would stay a zombie that ps still lists).
+    const detached = () => Number(spawnSync("/bin/sh", ["-c", "sleep 30 >/dev/null 2>&1 & echo $!"], { encoding: "utf8" }).stdout.trim());
+    const pids = [detached(), detached()];
+    try {
+      for (const pid of pids) {
+        expect(helper("proc-write", testHome, path.join(testHome, "run", "procs", `${pid}.json`), String(pid), "entire review").status).toBe(0);
+      }
+      const result = spawnSync("/bin/bash", [path.join(HARNESS, "stop.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      expect(result.stdout).toMatch(/Stopped\./);
+      expect(readdirSync(path.join(testHome, "run", "procs"))).toEqual([]);
+    } finally {
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  });
+});
+
+describe("review round 6 guards", () => {
+  it("treat a folder whose name starts with two dots as inside, so it cannot hide a protected home", () => {
+    const testHome = path.join(root, "test-home");
+    mkdirSync(testHome, { recursive: true });
+    const custom = path.join(testHome, "..local", "paseo");
+    mkdirSync(custom, { recursive: true });
+    const refused = helper("guard-home", testHome, "--not-containing", path.join(root, "elsewhere"), "--not-within", custom);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toMatch(/contains/);
+    // And such a child is a valid target for the checked writes.
+    expect(helper("safe-write", testHome, path.join(testHome, "..cache", "file"), "x").status).toBe(0);
+    expect(readFileSync(path.join(testHome, "..cache", "file"), "utf8")).toBe("x");
+    // A real ".." still escapes.
+    expect(helper("safe-write", testHome, path.join(testHome, "..", "escaped"), "x").status).not.toBe(0);
+    expect(existsSync(path.join(root, "escaped"))).toBe(false);
+  });
+
+  it("never write through a hard link into a file outside the test home", () => {
+    const testHome = path.join(root, "test-home");
+    mkdirSync(path.join(testHome, "fake"), { recursive: true });
+    const outside = path.join(root, "outside-file");
+    writeFileSync(outside, "keep me");
+    linkSync(outside, path.join(testHome, "fake", "mode"));
+    expect(helper("safe-write", testHome, path.join(testHome, "fake", "mode"), "success", "644").status).toBe(0);
+    expect(readFileSync(outside, "utf8")).toBe("keep me");
+    expect(readFileSync(path.join(testHome, "fake", "mode"), "utf8")).toBe("success");
+
+    const copied = path.join(root, "outside-copy");
+    writeFileSync(copied, "keep me too");
+    linkSync(copied, path.join(testHome, "fake", "tool"));
+    expect(helper("safe-copy", testHome, HELPER, path.join(testHome, "fake", "tool"), "755").status).toBe(0);
+    expect(readFileSync(copied, "utf8")).toBe("keep me too");
+
+    const harness = createRequire(__filename)(path.join(HARNESS, "fake", "harness.cjs"));
+    const appended = path.join(root, "outside-log");
+    writeFileSync(appended, "keep me as well");
+    linkSync(appended, path.join(testHome, "fake", "log"));
+    expect(() => harness.safeOps(testHome).append(path.join(testHome, "fake", "log"), "more")).toThrow(/other links/);
+    expect(readFileSync(appended, "utf8")).toBe("keep me as well");
+  });
+
+  it("count a live daemon as running when it took its pid lock later than it started", async () => {
+    const testHome = path.join(root, "test-home");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    writeFileSync(path.join(testHome, "config.json"), JSON.stringify({ version: 1, daemon: { listen: "127.0.0.1:6899" } }));
+    const start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], {
+      encoding: "utf8",
+      env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+    const startedMs = Date.parse(`${start} UTC`);
+    const daemonState = () => helper("daemon-state", testHome, "6899").stdout.trim();
+    // The lock was taken a minute after the process started (a slow start-up).
+    writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: new Date(startedMs + 60_000).toISOString() }));
+    expect(daemonState()).toBe(`running ${process.pid}`);
+    // A process with that pid that started after the lock was taken cannot be the one that took it.
+    writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: new Date(startedMs - 60_000).toISOString() }));
+    expect(daemonState()).not.toBe(`running ${process.pid}`);
+  });
+
+  it("never read or signal a record reached through a symlinked folder", () => {
+    const testHome = path.join(root, "test-home");
+    const other = path.join(root, "other-home");
+    mkdirSync(path.join(testHome, "run"), { recursive: true });
+    mkdirSync(other, { recursive: true });
+    const child = spawn("/bin/sleep", ["30"]);
+    try {
+      const otherRecord = path.join(other, "run", "procs", "reviewer.json");
+      expect(helper("proc-write", other, otherRecord, String(child.pid), "entire review").status).toBe(0);
+      symlinkSync(path.join(other, "run", "procs"), path.join(testHome, "run", "procs"));
+      const viaLink = path.join(testHome, "run", "procs", "reviewer.json");
+      expect(helper("proc-state", testHome, viaLink).stdout.trim()).toBe("unknown");
+      expect(helper("proc-signal", testHome, viaLink, "TERM").status).toBe(2);
+      expect(child.exitCode).toBeNull();
+      // The scan refuses the linked folder as a whole.
+      const scan = helper("proc-scan", testHome, path.join(testHome, "run", "procs"));
+      expect(scan.status).toBe(2);
+      expect(scan.stdout).toMatch(/^failed /);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("report a record folder that cannot be listed instead of an empty one", () => {
+    const testHome = path.join(root, "test-home");
+    const procs = path.join(testHome, "run", "procs");
+    mkdirSync(procs, { recursive: true });
+    chmodSync(procs, 0o000);
+    try {
+      const scan = helper("proc-scan", testHome, procs);
+      expect(scan.status).toBe(2);
+      expect(scan.stdout).toMatch(/^failed cannot list/);
+    } finally {
+      chmodSync(procs, 0o755);
+    }
+    expect(helper("proc-scan", testHome, path.join(testHome, "run", "missing")).status).toBe(0);
+  });
+
+  it("scan read-only unless asked to clean, and claim a record once", () => {
+    const testHome = path.join(root, "test-home");
+    const procs = path.join(testHome, "run", "procs");
+    const gone = path.join(procs, "gone.json");
+    mkdirSync(procs, { recursive: true });
+    writeFileSync(gone, JSON.stringify({ pid: spawnSync("/usr/bin/true").pid, lstart: "Thu Jan  1 00:00:00 1970", role: "entire review" }));
+    expect(helper("proc-scan", testHome, procs).stdout.trim()).toBe(`gone ${gone}`);
+    expect(existsSync(gone)).toBe(true);
+    expect(helper("proc-scan", testHome, procs, "--clean").stdout.trim()).toBe("");
+    expect(existsSync(gone)).toBe(false);
+
+    const claim = path.join(testHome, "run", "capture.json");
+    expect(helper("proc-claim", testHome, claim, String(process.pid), "capture").stdout.trim()).toBe("claimed");
+    expect(helper("proc-claim", testHome, claim, String(process.pid), "capture").stdout.trim()).toBe("held");
+    const child = spawn("/bin/sleep", ["30"]);
+    try {
+      const other = helper("proc-claim", testHome, claim, String(child.pid), "capture");
+      expect(other.status).not.toBe(0);
+      expect(other.stderr).toMatch(/held by process/);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it("compare list entries exactly, without patterns", () => {
+    const has = (input: string, ...pairs: string[]) => spawnSync(process.execPath, [HELPER, "json-has", ...pairs], { input, encoding: "utf8" }).status;
+    const list = JSON.stringify([{ path: "/tmp/test[1]/acme-api" }, { path: "/tmp/other" }]);
+    expect(has(list, "path=/tmp/test[1]/acme-api")).toBe(0);
+    expect(has(list, "path=/tmp/test1/acme-api")).toBe(1);
+    expect(has(list, "path=/tmp/othe")).toBe(1);
+    expect(has("not json", "path=/tmp/other")).toBe(2);
+    const pick = spawnSync(process.execPath, [HELPER, "json-pick", "workspaceId", "cwd=/a"], {
+      input: JSON.stringify([{ workspaceId: "w1", cwd: "/a" }, { workspaceId: "w2", cwd: "/a/b" }]),
+      encoding: "utf8",
+    });
+    expect(pick.stdout.trim()).toBe("w1");
   });
 });

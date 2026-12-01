@@ -113,9 +113,16 @@ current_agents_mode() {
   if [ -f "$AGENTS_FILE" ] && [ "$(cat "$AGENTS_FILE")" = "real" ]; then echo real; else echo fake; fi
 }
 
-# `paseo` against the test home only.
+# `paseo` against the test home only, in the mode the running daemon was started with.
 ptest() {
-  clean_env "$(current_agents_mode)" "$PASEO_BIN" "$@" --home "$TEST_HOME"
+  ptest_mode "$(current_agents_mode)" "$@"
+}
+
+# `paseo` against the test home in a given mode (start.sh passes its own, not the saved one).
+ptest_mode() {
+  local mode="$1"
+  shift
+  clean_env "$mode" "$PASEO_BIN" "$@" --home "$TEST_HOME"
 }
 
 # git for the scratch repositories: no user or system config, no hooks, no templates, and no
@@ -142,12 +149,14 @@ unknown_daemon_message() {
   echo "cannot verify whether the test daemon is running: ${1#unknown }. Check it with \"paseo daemon status --home $TEST_HOME\"; if it runs, stop it with \"paseo daemon stop --home $TEST_HOME\"; then run this again"
 }
 
-# A process record's state: "alive <pid>", "gone" or "unknown" (verified by pid and start time).
+# A process record's state: "alive <pid>", "gone" or "unknown" (verified by pid and start time,
+# and by the record's own location: under the test home, no symlinked folders).
 record_state() {
-  helper proc-state "$1" 2>/dev/null || echo unknown
+  helper proc-state "$TEST_HOME" "$1" 2>/dev/null || echo unknown
 }
 
-# The running screenshot capture's pid, verified by its start time.
+# The running screenshot capture's pid, verified by its start time (empty when gone or unknown;
+# see capture_state).
 capture_pid() {
   local state
   state="$(record_state "$CAPTURE_FILE")"
@@ -159,20 +168,21 @@ capture_state() {
   record_state "$CAPTURE_FILE"
 }
 
-# Records of fake review processes, one "<state> <file>" line each. Records of processes that
-# are gone are deleted; unknown ones (ps could not answer, unreadable record) are kept.
+# Records of fake review processes, one line each: "alive <pid> <file>" or "unknown <file>"
+# (ps could not answer, an unreadable record, or one not under the test home). Records of
+# processes that are gone are deleted. A folder that cannot be listed gives "unknown <folder>":
+# never an empty answer that would pass for "nothing runs".
 fake_records() {
-  local record state
-  [ -d "$PROCS_DIR" ] || return 0
-  for record in "$PROCS_DIR"/*.json; do
-    [ -e "$record" ] || continue
-    state="$(record_state "$record")"
-    if [ "$state" = "gone" ]; then
-      helper remove-inside "$TEST_HOME" "$record" || echo "unknown $record"
-    else
-      echo "$state $record"
-    fi
-  done
+  local scan
+  scan="$(helper proc-scan "$TEST_HOME" "$PROCS_DIR" --clean 2>/dev/null)" || { echo "unknown $PROCS_DIR"; return 0; }
+  [ -z "$scan" ] || printf '%s\n' "$scan"
+}
+
+# The same records, read only: nothing is deleted (for status.sh). Gone records are left out.
+fake_records_readonly() {
+  local scan
+  scan="$(helper proc-scan "$TEST_HOME" "$PROCS_DIR" 2>/dev/null)" || { echo "unknown $PROCS_DIR"; return 0; }
+  [ -z "$scan" ] || printf '%s\n' "$scan" | awk '$1 != "gone"'
 }
 
 # Pids of fake review processes this harness recorded and that still run (verified).
@@ -186,24 +196,43 @@ unknown_records() {
   [ "$(capture_state)" != "unknown" ] || echo "$CAPTURE_FILE"
 }
 
-# Waits up to $2 seconds for every pid in $1 (space separated) to exit; prints those left.
-wait_gone() {
-  local pids="$1" seconds="$2" left pid
+# Waits up to $2 seconds for the process recorded in $1 to end: by its recorded identity (pid
+# and start time), so a reused pid does not count as the process still running. Prints "alive"
+# or "unknown" when it did not end in time, nothing when it did.
+wait_record_gone() {
+  local record="$1" seconds="$2" state
   for _ in $(seq 1 $((seconds * 4))); do
-    left=""
-    for pid in $pids; do kill -0 "$pid" 2>/dev/null && left="$left $pid"; done
-    [ -z "$left" ] && return 0
+    state="$(record_state "$record")"
+    [ "$state" = "gone" ] && return 0
     sleep 0.25
   done
-  echo "$left"
+  echo "${state%% *}"
+}
+
+# Whether the test daemon's `<kind> ls --json` has an entry whose fields equal the given values
+# exactly (field=value ...). The list is read in full and must succeed: a failed or unreadable
+# list stops the script instead of passing for "not there".
+listed() {
+  local kind="$1" json status=0
+  shift
+  json="$(ptest "$kind" ls --json 2>/dev/null)" || die "cannot list the test daemon's ${kind}s"
+  printf '%s' "$json" | helper json-has "$@" || status=$?
+  case "$status" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) die "cannot read the test daemon's $kind list" ;;
+  esac
+}
+
+# The ids of the test daemon's workspaces whose folder is exactly $1, one per line.
+workspace_ids() {
+  local json
+  json="$(ptest workspace ls --json 2>/dev/null)" || die "cannot list the test daemon's workspaces"
+  printf '%s' "$json" | helper json-pick workspaceId "cwd=$1" || die "cannot read the test daemon's workspace list"
 }
 
 fixture_workspace_id() {
-  ptest workspace ls --json 2>/dev/null | "$NODE_BIN" -e '
-    let text = ""; process.stdin.on("data", (chunk) => (text += chunk)).on("end", () => {
-      const match = JSON.parse(text || "[]").find((workspace) => workspace.cwd === process.argv[1]);
-      if (match) console.log(match.workspaceId);
-    });' "$FIXTURE_REPO"
+  workspace_ids "$FIXTURE_REPO" | head -1
 }
 
 # One idle mock agent in the scratch repository's workspace, for /entire-review and the timeline row.

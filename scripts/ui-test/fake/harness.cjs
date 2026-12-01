@@ -9,6 +9,7 @@
 // itself) and acts only on checkouts under its fixtures folder. Anything else is refused.
 
 const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -35,9 +36,16 @@ function canonical(input) {
   return path.join(current, ...rest);
 }
 
+/**
+ * Whether `relative` (from path.relative) climbs out of its base: ".." as a whole first component,
+ * or an absolute path. A child named "..cache" is inside.
+ */
+function escapes(relative) {
+  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
 function isInside(child, base) {
-  const relative = path.relative(base, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return !escapes(path.relative(base, child));
 }
 
 /**
@@ -49,9 +57,7 @@ function safeTarget(root, target) {
   if (base !== path.resolve(root)) throw new HarnessRefusal(`${root} is not a canonical path`);
   const absolute = path.resolve(target);
   const relative = path.relative(base, absolute);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new HarnessRefusal(`${absolute} is outside ${base}`);
-  }
+  if (escapes(relative)) throw new HarnessRefusal(`${absolute} is outside ${base}`);
   let current = base;
   for (const part of relative === "" ? [] : relative.split(path.sep)) {
     current = path.join(current, part);
@@ -67,7 +73,28 @@ function safeTarget(root, target) {
   return absolute;
 }
 
-/** Writing, appending, creating and deleting, each checked with safeTarget right before. */
+/**
+ * Replaces `destination` with a new file that `fill(temporary)` writes: a temporary file in the
+ * same folder, renamed over it. The destination's old inode is never written, so a hard link to
+ * a file outside the test home is not changed through it.
+ */
+function replaceFile(root, destination, fill, mode) {
+  const temporary = safeTarget(root, path.join(path.dirname(destination), `.${path.basename(destination)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`));
+  try {
+    fill(temporary);
+    if (mode !== undefined) fs.chmodSync(temporary, mode);
+    fs.renameSync(temporary, safeTarget(root, destination));
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Writing, appending, creating and deleting, each checked with safeTarget right before. Writes
+ * replace the file (see replaceFile) or create it exclusively (`flag: "wx"`); an append refuses
+ * a file with more than one link, since appending writes into its inode.
+ */
 function safeOps(root) {
   return {
     target: (target) => safeTarget(root, target),
@@ -75,13 +102,27 @@ function safeOps(root) {
       fs.mkdirSync(safeTarget(root, dir), { recursive: true });
       safeTarget(root, dir);
     },
-    write(file, data, options) {
+    /** `options.flag: "wx"` creates the file and fails when it exists; `options.mode` sets its mode. */
+    write(file, data, options = {}) {
       this.mkdir(path.dirname(file));
-      fs.writeFileSync(safeTarget(root, file), data, options);
+      const destination = safeTarget(root, file);
+      if (options.flag === "wx") {
+        fs.writeFileSync(destination, data, { flag: "wx", ...(options.mode !== undefined ? { mode: options.mode } : {}) });
+        return;
+      }
+      replaceFile(root, destination, (temporary) => fs.writeFileSync(temporary, data, { flag: "wx" }), options.mode);
     },
     append(file, data) {
       this.mkdir(path.dirname(file));
-      fs.appendFileSync(safeTarget(root, file), data);
+      const destination = safeTarget(root, file);
+      let stats;
+      try {
+        stats = fs.lstatSync(destination);
+      } catch (error) {
+        if (!error || error.code !== "ENOENT") throw error;
+      }
+      if (stats && stats.nlink > 1) throw new HarnessRefusal(`${destination} has other links; not appending to it`);
+      fs.appendFileSync(destination, data);
     },
     remove(target) {
       const checked = safeTarget(root, target);
@@ -90,9 +131,7 @@ function safeOps(root) {
     },
     copy(source, file, mode) {
       this.mkdir(path.dirname(file));
-      const destination = safeTarget(root, file);
-      fs.copyFileSync(source, destination);
-      fs.chmodSync(destination, mode);
+      replaceFile(root, safeTarget(root, file), (temporary) => fs.copyFileSync(source, temporary, fs.constants.COPYFILE_EXCL), mode);
     },
   };
 }
@@ -130,8 +169,19 @@ function normalizePort(value) {
   return port >= 1 && port <= 65535 ? port : undefined;
 }
 
-/** A recorded process: `alive` (same pid, same start), `gone`, or `unknown`. */
-function recordState(file) {
+/**
+ * A recorded process: `alive` (same pid, same start), `gone`, or `unknown`. With `root`, the
+ * record must be a checked path under it (no symlinked components): a record reached through a
+ * link may belong to another test home, so it is `unknown`, never signalled.
+ */
+function recordState(file, root) {
+  if (root !== undefined) {
+    try {
+      safeTarget(root, file);
+    } catch {
+      return { state: "unknown" };
+    }
+  }
   let text;
   try {
     text = fs.readFileSync(file, "utf8");
@@ -151,11 +201,68 @@ function recordState(file) {
   return { state: "alive", pid: record.pid };
 }
 
-/** Records the process `pid` with its start time. Throws when the start time cannot be read. */
-function writeRecord(root, file, pid, role) {
+/**
+ * Records the process `pid` with its start time. Throws when the start time cannot be read.
+ * `exclusive`: fails when the record exists (see claimRecord).
+ */
+function writeRecord(root, file, pid, role, { exclusive = false } = {}) {
   const now = processStart(pid);
   if (now.state !== "alive") throw new HarnessRefusal(`cannot read the start time of process ${pid}`);
-  safeOps(root).write(file, `${JSON.stringify({ pid, lstart: now.start, role })}\n`);
+  safeOps(root).write(file, `${JSON.stringify({ pid, lstart: now.start, role })}\n`, exclusive ? { flag: "wx" } : {});
+}
+
+/**
+ * Claims `file` for process `pid`: creates the record exclusively, so of two claims at once only
+ * one succeeds. A record whose process is gone is replaced; a live or unknown one is refused.
+ * Returns "claimed", or "held" when `pid` already holds it.
+ */
+function claimRecord(root, file, pid, role) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeRecord(root, file, pid, role, { exclusive: true });
+      return "claimed";
+    } catch (error) {
+      if (!error || error.code !== "EEXIST") throw error;
+    }
+    const holder = recordState(file, root);
+    if (holder.state === "alive" && holder.pid === pid) return "held";
+    if (holder.state === "alive") throw new HarnessRefusal(`held by process ${holder.pid} (${file})`);
+    if (holder.state === "unknown") throw new HarnessRefusal(`cannot check the process recorded in ${file}`);
+    safeOps(root).remove(file);
+  }
+  throw new HarnessRefusal(`cannot claim ${file}`);
+}
+
+/**
+ * The process records in `dir` (under `root`), each { state, pid, file }. A folder that cannot be
+ * listed (other than missing) gives { failed }; so does a folder reached through a symlink. With
+ * `clean`, records of processes that are gone are deleted.
+ */
+function scanRecords(root, dir, { clean = false } = {}) {
+  let names;
+  try {
+    safeTarget(root, dir);
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return { records: [] };
+    return { failed: `cannot list ${dir}: ${error && error.message ? error.message : error}` };
+  }
+  const records = [];
+  for (const name of names.filter((entry) => entry.endsWith(".json")).sort()) {
+    const file = path.join(dir, name);
+    const state = recordState(file, root);
+    if (state.state === "gone" && clean) {
+      try {
+        safeOps(root).remove(file);
+        continue;
+      } catch {
+        records.push({ state: "unknown", file });
+        continue;
+      }
+    }
+    records.push({ state: state.state, ...(state.pid !== undefined ? { pid: state.pid } : {}), file });
+  }
+  return { records };
 }
 
 function refuse(message) {
@@ -200,7 +307,19 @@ function harnessContext(fakeFile) {
     /** A path this fake may write, checked against the test home (see safeTarget). */
     writable: (target) => guarded(() => ops.target(target)),
     mkdir: (dir) => guarded(() => ops.mkdir(dir)),
-    write: (file, data) => guarded(() => ops.write(file, data)),
+    write: (file, data, options) => guarded(() => ops.write(file, data, options)),
+    /** An exclusive create that reports, instead of refusing, a file that already exists. */
+    create: (file, data) => {
+      try {
+        ops.write(file, data, { flag: "wx" });
+        return true;
+      } catch (error) {
+        if (error && error.code === "EEXIST") return false;
+        return guarded(() => {
+          throw error;
+        });
+      }
+    },
     append: (file, data) => guarded(() => ops.append(file, data)),
     remove: (target) => guarded(() => ops.remove(target)),
     /** Records this process (pid and start time) for stop.sh; refuses to run when it cannot. */
@@ -230,6 +349,7 @@ function gitEnv() {
 module.exports = {
   HarnessRefusal,
   canonical,
+  claimRecord,
   gitEnv,
   harnessContext,
   isInside,
@@ -238,5 +358,6 @@ module.exports = {
   recordState,
   safeOps,
   safeTarget,
+  scanRecords,
   writeRecord,
 };

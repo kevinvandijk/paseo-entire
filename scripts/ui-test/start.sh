@@ -7,7 +7,7 @@
 #                  so its reviewers, the real HOME) and the real agent folders for the plugin to
 #                  read. The daemon keeps its isolated HOME in both modes. The default uses the
 #                  fake Entire CLI and fake agent homes.
-# BASH_SOURCE, not $0: the script can also be sourced.
+# Run it directly; sourcing it is not supported.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 mode=fake
@@ -15,6 +15,24 @@ mode=fake
 
 [ -f "$TEST_HOME/config.json" ] || die "no test setup yet; run scripts/ui-test/setup.sh"
 require_owned_home
+
+# One start at a time per test home: the state check, the mode it writes and the launch belong
+# together, so a concurrent start in the other mode cannot change the mode under this one.
+START_LOCK="$RUN_DIR/start.lock.json"
+helper safe-mkdir "$TEST_HOME" "$RUN_DIR" || die "cannot create $RUN_DIR safely"
+claim="$(helper proc-claim "$TEST_HOME" "$START_LOCK" "$$" "start.sh" 2>&1)" || die "another start is running for $TEST_HOME: ${claim#ui-test: }"
+trap 'helper remove-inside "$TEST_HOME" "$START_LOCK" >/dev/null 2>&1 || true' EXIT
+
+# Fake mode only works with the fake Entire CLI first on PATH: without it, the lookup would go
+# on to a real Entire CLI further down the daemon's PATH.
+if [ "$mode" = "fake" ]; then
+  for tool in "$FAKE_DIR/bin/entire" "$FAKE_DIR/bin/review-gate" "$FAKE_DIR/agents/claude" "$FAKE_DIR/agents/codex"; do
+    helper safe-check "$TEST_HOME" "$tool" >/dev/null 2>&1 && [ -f "$tool" ] && [ -x "$tool" ] ||
+      die "the fake tool $tool is missing or not usable; run scripts/ui-test/setup.sh"
+  done
+  helper safe-check "$TEST_HOME" "$FAKE_DIR/lib/harness.cjs" >/dev/null 2>&1 && [ -f "$FAKE_DIR/lib/harness.cjs" ] ||
+    die "the fakes' library is missing; run scripts/ui-test/setup.sh"
+fi
 listen="$(helper listen "$TEST_HOME/config.json")" || die "cannot read the listen address from $TEST_HOME/config.json"
 [ "$listen" = "127.0.0.1:$TEST_PORT" ] || die "$TEST_HOME/config.json listens on $listen, not 127.0.0.1:$TEST_PORT"
 
@@ -52,6 +70,7 @@ exec /usr/bin/env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u GIT_CONFIG_GLOBAL -u GIT
   helper safe-write "$TEST_HOME" "$REAL_BIN/entire" "$wrapper" 755 || die "refusing to start: cannot write $REAL_BIN/entire safely"
 fi
 helper safe-write "$TEST_HOME" "$AGENTS_FILE" "$mode" || die "refusing to start: cannot write $AGENTS_FILE safely"
-ptest daemon start --timeout 120 || die "the test daemon did not start; see $TEST_HOME/daemon.log"
+# This invocation's mode, not the saved one read back.
+ptest_mode "$mode" daemon start --timeout 120 || die "the test daemon did not start; see $TEST_HOME/daemon.log"
 helper identity "$TEST_PORT" "$TEST_HOME" || die "the daemon on 127.0.0.1:$TEST_PORT is not the test daemon"
 echo "Web UI: http://127.0.0.1:$TEST_PORT/"

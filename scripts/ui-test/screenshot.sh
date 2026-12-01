@@ -4,7 +4,7 @@
 #
 # Usage: scripts/ui-test/screenshot.sh [--states a,b] [--views a,b]
 #        scripts/ui-test/screenshot.sh --states panel-ready --real-repo <checkout> --profile <name>
-# BASH_SOURCE, not $0: the script can also be sourced.
+# Run it directly; sourcing it is not supported (it ends by replacing itself with the driver).
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 require_owned_home
@@ -15,8 +15,13 @@ case "$daemon" in
   *) die "$(unknown_daemon_message "$daemon")" ;;
 esac
 helper identity "$TEST_PORT" "$TEST_HOME" || die "127.0.0.1:$TEST_PORT is not the test daemon"
-[ -z "$(capture_pid)" ] || die "another screenshot capture is running (pid $(capture_pid))"
 [ -d "$REPO_DIR/node_modules/playwright" ] || die "playwright is missing; run npm install"
+
+# Claims the capture before anything is reset: of two captures at once only one goes on, and one
+# that cannot be checked stops this one. The driver replaces this process below (exec, same pid
+# and start time) and keeps the claim.
+helper safe-mkdir "$TEST_HOME" "$SCREENS_DIR" "$RUN_DIR" || die "cannot create the screenshot folders safely"
+claim="$(helper proc-claim "$TEST_HOME" "$CAPTURE_FILE" "$$" capture 2>&1)" || die "not starting a capture: ${claim#ui-test: }"
 
 real_repo=""
 args=("$@")
@@ -25,15 +30,21 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 if [ -n "$real_repo" ]; then
   [ "$(current_agents_mode)" = "real" ] || die "a real run needs the daemon started with: stop.sh && start.sh --real-agents"
-  real_repo="$(cd "$real_repo" && pwd)"
-  if ! ptest project ls --json 2>/dev/null | grep -q "\"$real_repo\""; then
+  real_repo="$(cd "$real_repo" && pwd)" || die "cannot open $real_repo"
+  if ! listed project "path=$real_repo"; then
     ptest project create "$real_repo" >/dev/null || die "cannot add $real_repo as a project"
     echo "Added the project $real_repo to the test daemon"
   fi
-  if ! ptest workspace ls --json 2>/dev/null | grep -q "\"cwd\": \"$real_repo\""; then
+  workspaces="$(workspace_ids "$real_repo")"
+  if [ -z "$workspaces" ]; then
     ptest workspace create --isolation local --path "$real_repo" >/dev/null || die "cannot add a workspace for $real_repo"
     echo "Added a workspace for $real_repo"
+    workspaces="$(workspace_ids "$real_repo")"
   fi
+  # The driver opens this workspace by its id: a branch name can match another checkout's.
+  [ -n "$workspaces" ] && [ "$(printf '%s\n' "$workspaces" | wc -l | tr -d ' ')" = "1" ] ||
+    die "expected one test daemon workspace for $real_repo, found: ${workspaces:-none}"
+  export UI_TEST_REAL_WORKSPACE_ID="$workspaces"
 elif [ "$(current_agents_mode)" != "fake" ]; then
   die "the scripted states need the fake agents: stop.sh && start.sh"
 fi
@@ -57,7 +68,7 @@ if [ $# -eq 0 ]; then
 fi
 
 helper safe-mkdir "$TEST_HOME" "$SCREENS_DIR" "$RUN_DIR" || die "cannot create the screenshot folders safely"
-# The driver records itself in run/capture.json (pid and start time) for stop.sh and remove.sh.
-PASEO_TEST_HOME="$TEST_HOME" PASEO_TEST_PORT="$TEST_PORT" PASEO_TEST_PLUGIN_ID="$PLUGIN_ID" \
-  UI_TEST_FIXTURE_REPO="$FIXTURE_REPO" UI_TEST_SCREENS="$SCREENS_DIR" UI_TEST_ISOLATED_HOME="$ISOLATED_HOME" \
-  "$NODE_BIN" "$HARNESS_DIR/driver.mjs" "$@"
+# exec: the driver keeps this process (pid and start time), so the capture claim above stays its own.
+export PASEO_TEST_HOME="$TEST_HOME" PASEO_TEST_PORT="$TEST_PORT" PASEO_TEST_PLUGIN_ID="$PLUGIN_ID" \
+  UI_TEST_FIXTURE_REPO="$FIXTURE_REPO" UI_TEST_SCREENS="$SCREENS_DIR" UI_TEST_ISOLATED_HOME="$ISOLATED_HOME"
+exec "$NODE_BIN" "$HARNESS_DIR/driver.mjs" "$@"

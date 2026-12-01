@@ -4,8 +4,7 @@
 # plugin there. Safe to run again; existing pieces are kept. It claims a new or empty folder as
 # the test home (ownership marker) and refuses an existing folder that is not one.
 #
-# Usage: scripts/ui-test/setup.sh
-# BASH_SOURCE, not $0: the script can also be sourced.
+# Usage: scripts/ui-test/setup.sh   (run it directly; sourcing it is not supported)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 helper marker-write "$TEST_HOME" || die "not setting up $TEST_HOME"
@@ -54,8 +53,22 @@ helper safe-copy "$TEST_HOME" "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/cl
 helper safe-copy "$TEST_HOME" "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/codex" 755 || die "cannot install the fakes safely"
 [ -f "$MODE_FILE" ] || helper safe-write "$TEST_HOME" "$MODE_FILE" "success" || die "cannot write $MODE_FILE safely"
 
-# Scratch repository: a main branch and a feature branch with a change to review.
-if [ ! -d "$FIXTURE_REPO/.git" ]; then
+# Scratch repository: a main branch and a feature branch with a change to review. It counts as
+# done only once its last commit is in (a marker), so a setup that stopped half way starts the
+# repository over instead of keeping one without the change.
+FIXTURE_READY="$FIXTURES_DIR/.acme-api-ready"
+fixture_complete() {
+  [ -f "$FIXTURE_READY" ] && return 0
+  # From before the marker: done when feature/parser is one commit ahead of main.
+  [ -d "$FIXTURE_REPO/.git" ] || return 1
+  [ "$(fixture_git -C "$FIXTURE_REPO" rev-list --count main..feature/parser 2>/dev/null)" = "1" ] || return 1
+  helper safe-write "$TEST_HOME" "$FIXTURE_READY" "complete" || die "cannot write $FIXTURE_READY safely"
+}
+if ! fixture_complete; then
+  if [ -e "$FIXTURE_REPO" ]; then
+    helper remove-inside "$TEST_HOME" "$FIXTURE_REPO" || die "cannot remove the unfinished $FIXTURE_REPO"
+    echo "Removed the unfinished scratch repository; creating it again"
+  fi
   # Files are written through the helper: every path is checked against the test home first.
   put() { helper safe-write "$TEST_HOME" "$FIXTURE_REPO/$1" "$2" || die "cannot write $FIXTURE_REPO/$1 safely"; }
   helper safe-mkdir "$TEST_HOME" "$FIXTURE_REPO" || die "cannot create $FIXTURE_REPO safely"
@@ -73,21 +86,23 @@ if [ ! -d "$FIXTURE_REPO/.git" ]; then
   put test/parser.test.ts "$(printf 'import { parseList } from "../src/parser";\n\nconsole.assert(parseList("a, b").length === 2);\n')"
   g add -A
   g commit -q -m "Trim list items"
+  helper safe-write "$TEST_HOME" "$FIXTURE_READY" "complete" || die "cannot write $FIXTURE_READY safely"
   echo "Created the scratch repository $FIXTURE_REPO"
 fi
 
 "$HARNESS_DIR/start.sh" || die "the test daemon did not start"
 
-if ! ptest plugin ls --json 2>/dev/null | grep -q "\"$PLUGIN_ID\""; then
+# Exact lookups in the full JSON lists (see listed in common.sh).
+if ! listed plugin "id=$PLUGIN_ID"; then
   ptest plugin install "$REPO_DIR" --id "$PLUGIN_ID" || die "cannot install the plugin in the test daemon"
 fi
 
-if ! ptest project ls --json 2>/dev/null | grep -q "$FIXTURE_REPO"; then
+if ! listed project "path=$FIXTURE_REPO"; then
   ptest project create "$FIXTURE_REPO" >/dev/null || die "cannot add the scratch repository as a project"
   echo "Added the project $FIXTURE_REPO"
 fi
 
-if ! ptest agent ls --json 2>/dev/null | grep -q '"Example agent"'; then
+if ! listed agent "name=Example agent" "cwd=$FIXTURE_REPO"; then
   start_example_agent || die "cannot start the mock agent"
   echo "Started the mock agent \"Example agent\""
 fi

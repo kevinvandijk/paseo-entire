@@ -11,7 +11,8 @@
 //   --views a,b,...         only these views (desktop-light, desktop-dark, phone-light, phone-dark)
 //   --real-repo <path>      also run one real Entire review in that checkout (profile mode); the
 //                           daemon must run with --real-agents and the path must be a project
-//   --profile <name>        the Entire profile for --real-repo (default: review)
+//   --profile <name>        the Entire profile for --real-repo (default: review); a checkout
+//                           already set up with another profile is refused, not changed
 //   --real-timeout <min>    how long to wait for the real review (default: 30)
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -20,7 +21,7 @@ import path from "node:path";
 import { chromium } from "playwright";
 
 // The harness's guards: checked writes anchored to the test home, and process records.
-const { normalizePort, recordState, safeOps, writeRecord } = createRequire(import.meta.url)("./fake/harness.cjs");
+const { claimRecord, normalizePort, recordState, safeOps } = createRequire(import.meta.url)("./fake/harness.cjs");
 
 const env = process.env;
 const TEST_HOME = fs.realpathSync(required("PASEO_TEST_HOME"));
@@ -32,6 +33,8 @@ const RUN_DIR = path.join(TEST_HOME, "run");
 const CAPTURE_FILE = path.join(RUN_DIR, "capture.json");
 const PLUGIN_ID = env.PASEO_TEST_PLUGIN_ID || "paseo-entire-ui-test";
 const FIXTURE_REPO = required("UI_TEST_FIXTURE_REPO");
+/** The test daemon's workspace for --real-repo, found by its folder (set by screenshot.sh). */
+const REAL_WORKSPACE_ID = env.UI_TEST_REAL_WORKSPACE_ID || "";
 const OUT_DIR = env.UI_TEST_SCREENS || path.join(TEST_HOME, "screens");
 const FAKE_DIR = path.join(TEST_HOME, "fake");
 const MODE_FILE = path.join(FAKE_DIR, "mode");
@@ -88,9 +91,14 @@ function parseArgs(argv) {
     if (flag === "--states") args.states = value().split(",");
     else if (flag === "--views") args.views = value().split(",");
     else if (flag === "--real-repo") args.realRepo = path.resolve(value());
-    else if (flag === "--profile") args.profile = value();
-    else if (flag === "--real-timeout") args.realTimeoutMin = Number(value());
-    else throw new Error(`unknown option ${flag}`);
+    else if (flag === "--profile") {
+      args.profile = value();
+      args.profileGiven = true;
+    } else if (flag === "--real-timeout") {
+      const minutes = Number(value());
+      if (!Number.isFinite(minutes) || minutes <= 0) throw new Error(`--real-timeout needs a positive number of minutes, not ${argv[index]}`);
+      args.realTimeoutMin = minutes;
+    } else throw new Error(`unknown option ${flag}`);
   }
   args.states ??= args.realRepo ? [] : FAKE_STATES;
   return args;
@@ -135,22 +143,30 @@ async function shot(view, name) {
   if (!view.phone) await view.page.mouse.move(2, view.options.viewport.height - 2);
   await sleep(500);
   const file = path.join(OUT_DIR, `${name}--${view.name}.png`);
-  // Checked right before writing: under the test home, no symlinked components.
-  await view.page.screenshot({ path: safeOps(TEST_HOME).target(file) });
+  // Checked right before writing: under the test home, no symlinked components. Animations are
+  // stopped so a capture does not depend on the frame it lands on.
+  await view.page.screenshot({ path: safeOps(TEST_HOME).target(file), animations: "disabled" });
   saved.push(file);
 }
 
-async function openWorkspace(view, workspace = WORKSPACE) {
+/**
+ * Opens a workspace: the scratch repository's by its branch name, or with `id` exactly that
+ * workspace (its sidebar row is `sidebar-workspace-row-<server id>:<workspace id>`). A row that is
+ * not found fails the step; another checkout with the same branch name is never chosen.
+ */
+async function openWorkspace(view, workspace = WORKSPACE, id = "") {
   const { page } = view;
   await page.goto(`${BASE_URL}/`, { waitUntil: "domcontentloaded" });
-  const row = page.locator('[data-testid^="sidebar-workspace-row-"]').filter({ hasText: workspace }).locator("visible=true").first();
+  const rows = page.locator('[data-testid^="sidebar-workspace-row-"]');
+  const row = (id ? rows.and(page.locator(`[data-testid$=":${id}"]`)) : rows.filter({ hasText: workspace })).locator("visible=true").first();
   if (view.phone) {
-    // The app may reopen the last workspace; otherwise pick it from the menu.
+    // The app may reopen the last workspace; otherwise pick it from the menu. By id, always pick
+    // it: the title shows a branch name, which another checkout can share.
     const menu = visible(page, "menu-button");
     await menu.waitFor({ timeout: 30_000 });
     await sleep(1_000);
     const title = visible(page, "workspace-header-title");
-    if (!((await isVisible(title)) && (await title.innerText()).trim() === workspace)) {
+    if (id || !((await isVisible(title)) && (await title.innerText()).trim() === workspace)) {
       await menu.click();
       await row.click({ timeout: 30_000 });
     }
@@ -211,8 +227,9 @@ function fakeProcesses() {
   let names = [];
   try {
     names = fs.readdirSync(dir);
-  } catch {
-    return "";
+  } catch (error) {
+    // No folder: nothing ran yet. A folder that cannot be listed proves nothing either way.
+    return error && error.code === "ENOENT" ? "" : "unreadable";
   }
   const running = [];
   for (const name of names) {
@@ -220,12 +237,14 @@ function fakeProcesses() {
     let role;
     try {
       role = JSON.parse(fs.readFileSync(file, "utf8")).role;
-    } catch {
-      // Being written or removed: checked again on the next poll.
+    } catch (error) {
+      // Removed meanwhile: gone. Unreadable or half written: it may be a running review, so an
+      // end is never accepted on it; the next poll checks it again.
+      if (!error || error.code !== "ENOENT") running.push(name);
       continue;
     }
     if (role !== "entire review") continue;
-    const state = recordState(file);
+    const state = recordState(file, TEST_HOME);
     if (state.state !== "gone") running.push(state.pid ?? name);
   }
   return running.join(" ");
@@ -295,10 +314,15 @@ async function saveRepoForm(view) {
   })]);
 }
 
+/** One argument for the settings' command line, quoted when it holds anything but plain characters. */
+function argument(value) {
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 const fakeForm = {
   mode: "command",
-  command: `${FAKE_DIR}/bin/review-gate run`,
-  statusCommand: `${FAKE_DIR}/bin/review-gate status`,
+  command: `${argument(`${FAKE_DIR}/bin/review-gate`)} run`,
+  statusCommand: `${argument(`${FAKE_DIR}/bin/review-gate`)} status`,
   markerFile: "review-gate/lock",
 };
 
@@ -341,7 +365,8 @@ const STEPS = {
     setMode("slow");
     await startFromAgent(main);
     await reviewStarted();
-    if (!main.phone) await openPanel(main);
+    // Starting from the chat closed the panel on a phone: open it again in every view.
+    await openPanel(main);
     await waitPanelText(views, /reviewers working/, 30_000);
     await sleep(14_000);
     await captureAll(views, "05-reviewing", { chat: true });
@@ -468,13 +493,15 @@ const STEPS = {
       },
       stdio: "ignore",
     });
-    // Listen right away: the fake can end before the screenshots below are done.
-    const exited = new Promise((resolve) => child.on("exit", resolve));
-    await reviewStarted();
+    // Listen right away: the fake can end before the screenshots below are done, and a launch that
+    // fails (a missing gate) fails this step instead of escaping the capture's cleanup.
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    const failed = new Promise((_, reject) => child.once("error", (error) => reject(new Error(`cannot run the fake review gate: ${error.message}`))));
+    await Promise.race([reviewStarted(), failed]);
     await waitPanelText(views, "Outside Paseo", 60_000);
     await sleep(3_000);
     await captureAll(views, "15-outside-paseo");
-    await exited;
+    await Promise.race([exited, failed]);
     await sleep(6_000);
     await captureAll(views, "16-outside-paseo-done");
   },
@@ -517,22 +544,33 @@ const STEPS = {
   },
 };
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 async function realRun(views, args) {
   const [main] = views;
+  // Opened by id only: a real review must start in the requested checkout and nowhere else.
+  if (!REAL_WORKSPACE_ID) throw new Error("no workspace id for --real-repo; run it through screenshot.sh");
   const workspace = execFileSync("git", ["-C", args.realRepo, "rev-parse", "--abbrev-ref", "HEAD"], {
     encoding: "utf8",
     env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", HOME: ISOLATED_HOME, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
   }).trim();
-  log(`real run in workspace ${workspace}`);
-  await Promise.all(views.map((view) => openWorkspace(view, workspace).then(() => openPanel(view))));
+  log(`real run in workspace ${workspace} (${REAL_WORKSPACE_ID})`);
+  await Promise.all(views.map((view) => openWorkspace(view, workspace, REAL_WORKSPACE_ID).then(() => openPanel(view))));
   const setup = panel(main).getByText("Set up this repository", { exact: true }).last();
   if (await isVisible(setup)) {
     await setup.click();
     await main.page.getByText(/^Found: /).first().waitFor({ timeout: 15_000 });
     await fillRepoForm(main, { mode: "profile", profile: args.profile });
     await saveRepoForm(main);
-    await openWorkspace(main, workspace);
+    await openWorkspace(main, workspace, REAL_WORKSPACE_ID);
     await openPanel(main);
+  } else if (args.profileGiven) {
+    // Already set up: run only with the profile asked for, never silently with another one.
+    const subtitle = panel(main).getByText(new RegExp(` · ${escapeRegExp(`Profile: ${args.profile}`)}$`)).first();
+    const matches = await subtitle.waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    if (!matches) throw new Error(`${args.realRepo} is set up with another profile or a custom command; change it in the settings to use --profile ${args.profile}`);
   }
   await waitPanelText(views, /^Ready|^Cannot start/, 120_000);
   await captureAll(views, "real-01-ready");
@@ -540,7 +578,8 @@ async function realRun(views, args) {
   const deadline = Date.now() + args.realTimeoutMin * 60_000;
   let index = 0;
   while (Date.now() < deadline) {
-    await sleep(index === 0 ? 30_000 : 60_000);
+    // Never past the deadline: a short --real-timeout gets a short first wait.
+    await sleep(Math.min(index === 0 ? 30_000 : 60_000, Math.max(0, deadline - Date.now())));
     index += 1;
     const done = await isVisible(panel(main).getByText(/^Review (complete|failed|stopped)/).first());
     await captureAll(views, done ? "real-03-finished" : `real-02-running-${String(index).padStart(2, "0")}`);
@@ -559,13 +598,17 @@ async function verifyTestDaemon() {
   if (status?.serverId !== expected) throw new Error(`${BASE_URL} is server ${status?.serverId}, not the test daemon ${expected}`);
 }
 
-/** Records this capture (pid and start time) for stop.sh and remove.sh; refuses a second one. */
+/**
+ * Records this capture (pid and start time) for stop.sh and remove.sh, created exclusively so of
+ * two captures at once only one runs. screenshot.sh claims it first and then becomes this process
+ * (exec), so a claim held by this pid is kept. Throws when it cannot be claimed or checked.
+ */
 function registerCapture() {
-  const previous = recordState(CAPTURE_FILE);
-  if (previous.state === "alive" && previous.pid !== process.pid) throw new Error(`another capture is running (pid ${previous.pid})`);
-  if (previous.state === "unknown") throw new Error(`cannot check the capture recorded in ${CAPTURE_FILE}`);
-  // Throws when the start time cannot be read or the path is not safe: no capture without a record.
-  writeRecord(TEST_HOME, CAPTURE_FILE, process.pid, "capture");
+  try {
+    claimRecord(TEST_HOME, CAPTURE_FILE, process.pid, "capture");
+  } catch (error) {
+    throw new Error(`not starting a capture: ${error.message}`);
+  }
   process.on("exit", () => {
     try {
       if (JSON.parse(fs.readFileSync(CAPTURE_FILE, "utf8")).pid === process.pid) safeOps(TEST_HOME).remove(CAPTURE_FILE);
@@ -581,11 +624,20 @@ async function main() {
   registerCapture();
   safeOps(TEST_HOME).mkdir(OUT_DIR);
   const browser = await chromium.launch();
+  /** Puts the fake mode back and closes the browser; a failed reset never keeps the browser open. */
+  const cleanUp = async () => {
+    try {
+      setMode("success");
+    } catch (error) {
+      console.error(`could not reset the fake mode: ${error.message}`);
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  };
   // stop.sh sends SIGTERM: close the browser, then exit.
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.once(signal, () => {
-      setMode("success");
-      void browser.close().finally(() => process.exit(143));
+      void cleanUp().finally(() => process.exit(143));
     });
   }
   const views = [];
@@ -609,13 +661,12 @@ async function main() {
     for (const view of views) {
       const file = path.join(OUT_DIR, `zz-error--${view.name}.png`);
       await Promise.resolve()
-        .then(() => view.page.screenshot({ path: safeOps(TEST_HOME).target(file) }))
+        .then(() => view.page.screenshot({ path: safeOps(TEST_HOME).target(file), animations: "disabled" }))
         .catch(() => {});
     }
     throw error;
   } finally {
-    setMode("success");
-    await browser.close();
+    await cleanUp();
   }
   console.log(`\n${saved.length} screenshots in ${OUT_DIR}`);
   if (problems.length > 0) {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Shows the test daemon's state, its plugin and where things are. Read only.
+# Shows the test daemon's state, its plugin and where things are. Read only: it deletes nothing,
+# not even records of processes that are gone.
 #
-# Usage: scripts/ui-test/status.sh
-# BASH_SOURCE, not $0: the script can also be sourced.
+# Usage: scripts/ui-test/status.sh   (run it directly; sourcing it is not supported)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 echo "Test home:   $TEST_HOME"
@@ -30,10 +30,15 @@ fi
 echo "Log:         $TEST_HOME/daemon.log"
 echo "Screenshots: $SCREENS_DIR"
 echo "Fake mode:   $(cat "$MODE_FILE" 2>/dev/null || echo success)"
-capture="$(capture_pid)"
-[ -z "$capture" ] || echo "Capture:     running, pid $capture"
-fakes="$(owned_fake_pids | tr '\n' ' ')"
+case "$(capture_state)" in
+  alive\ *) echo "Capture:     running, pid $(capture_pid)" ;;
+  unknown) echo "Capture:     cannot be checked ($CAPTURE_FILE); stop.sh and remove.sh refuse until it can" ;;
+esac
+records="$(fake_records_readonly)"
+fakes="$(printf '%s\n' "$records" | awk '$1 == "alive" { print $2 }' | tr '\n' ' ')"
+unchecked="$(printf '%s\n' "$records" | awk '$1 == "unknown" { print $2 }' | tr '\n' ' ')"
 [ -z "${fakes// /}" ] || echo "Fakes:       $fakes"
+[ -z "${unchecked// /}" ] || echo "Unchecked:   $unchecked"
 if [ -n "$pid" ]; then
   echo
   ptest plugin ls "$PLUGIN_ID" 2>/dev/null || echo "Plugin $PLUGIN_ID is not installed."

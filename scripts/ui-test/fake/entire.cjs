@@ -124,7 +124,13 @@ async function review(mode) {
         stdio: ["ignore", "ignore", "ignore"],
       });
       children.add(child);
-      child.on("exit", (code) => {
+      // A program that cannot start (missing, not executable) fails like a reviewer that exits
+      // 127; the others keep running to their end and are waited for, so none is left behind.
+      child.once("error", () => {
+        children.delete(child);
+        resolve(127);
+      });
+      child.once("exit", (code) => {
         children.delete(child);
         resolve(code ?? 1);
       });
@@ -160,10 +166,15 @@ async function review(mode) {
   lines.push(`Generating final report with ${JUDGE.label}...`);
   out(lines);
 
-  await run(JUDGE.program, ["--print", "--strict-mcp-config", "--setting-sources", "", "--model", JUDGE.model], {
+  const judgeCode = await run(JUDGE.program, ["--print", "--strict-mcp-config", "--setting-sources", "", "--model", JUDGE.model], {
     FAKE_AGENT_MS: String(scenario.judgeMs),
     FAKE_AGENT_ROLE: "judge",
   });
+  // A judge that failed gives no verdict and no manifest, like Entire.
+  if (judgeCode !== 0) {
+    process.stderr.write(`fake entire: the judge exited with code ${judgeCode}\n`);
+    process.exit(1);
+  }
 
   const verdict =
     failed > 0

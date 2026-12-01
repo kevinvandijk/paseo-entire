@@ -73,9 +73,10 @@ scripts/ui-test/start.sh        # start it again
 
 `setup.sh` is safe to rerun. It creates a scratch repository, `<test home>/fixtures/acme-api`,
 with a `feature/parser` branch to review, adds it as a project and starts an idle mock agent in
-it. After changing the plugin, reload it with
-`paseo plugin reload paseo-entire-ui-test --home "$HOME/.paseo-test"`. The web UI is at
-`http://127.0.0.1:6871/` for trying things by hand.
+it. After changing the plugin, reload it in the test home you use:
+`paseo plugin reload paseo-entire-ui-test --home "${PASEO_TEST_HOME:-$HOME/.paseo-test}"`. The web
+UI is at `http://127.0.0.1:${PASEO_TEST_PORT:-6871}/` for trying things by hand; `status.sh` prints
+the address in use. Run the scripts directly; sourcing them is not supported.
 
 Screenshots go to `<test home>/screens`, named `<state>--<view>.png`, where the view is
 `desktop-light`, `desktop-dark`, `phone-light` or `phone-dark`. On a phone the panel covers the
@@ -191,9 +192,11 @@ Otherwise it stops the test daemon and the fake
 processes, waits for them, checks that none of them still runs, and deletes the test home (only
 a folder with the harness's marker). By hand:
 
-1. `scripts/ui-test/stop.sh` (or `paseo daemon stop --home "$HOME/.paseo-test"`), then check with
-   `scripts/ui-test/status.sh` that nothing is left.
-2. `rm -rf "$HOME/.paseo-test"`.
+1. `scripts/ui-test/stop.sh` (or `paseo daemon stop --home "<test home>"`), then check with
+   `scripts/ui-test/status.sh` that nothing is left. Its first line names the test home in use
+   (`$PASEO_TEST_HOME`, else `$HOME/.paseo-test`).
+2. Check that this folder holds the marker `.paseo-entire-ui-test`, then delete that folder, and
+   only that one: `rm -rf "<test home>"`.
 3. Optionally `npm uninstall playwright` here, and if you downloaded a browser only for this,
    delete its folder from the Playwright cache (for example
    `~/Library/Caches/ms-playwright/chromium_headless_shell-1248`). The harness itself never

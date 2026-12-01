@@ -18,16 +18,37 @@
 //   safe-check <root> <path...>            fails unless every path is a checked path under <root>
 //   remove-inside <root> <target>          deletes <target>, a checked path under <root>
 //   proc-write <root> <file> <pid> <role>  records a process with its start time; fails when it cannot
-//   proc-state <file>                      prints "alive <pid>", "gone" or "unknown"
-//   proc-signal <file> <signal>            signals the recorded process after checking, right before,
+//   proc-claim <root> <file> <pid> <role>  records it exclusively (a lock): prints "claimed" or "held",
+//                                          fails while another live or uncheckable process holds it
+//   proc-state <root> <file>               prints "alive <pid>", "gone" or "unknown"; a record that is
+//                                          not a checked path under <root> is "unknown"
+//   proc-signal <root> <file> <signal>     signals the recorded process after checking, right before,
 //                                          that it is still the same one (exit 1 gone, 2 unknown)
+//   proc-scan <root> <dir> [--clean]       one "<alive <pid>|gone|unknown> <file>" line per record; exits
+//                                          2 with "failed <reason>" when <dir> cannot be listed. With
+//                                          --clean, records of processes that are gone are deleted
+//   json-has <field=value...>              reads a JSON array on stdin: exit 0 when an entry has every
+//                                          field equal to its value, 1 when none does, 2 when unreadable
+//   json-pick <out> <field=value...>       the same, printing <out> of every matching entry (exit 0
+//                                          with no output when none matches)
 //   daemon-state <home> <port>             prints "running <pid>", "stopped" or "unknown <reason>"
 //   listen <config.json>                   prints daemon.listen from a Paseo config
 //   identity <port> <home>                 succeeds when 127.0.0.1:<port> is the daemon of <home>
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { HarnessRefusal, canonical, isInside, normalizePort, processStart, recordState, safeOps, writeRecord } = require("./fake/harness.cjs");
+const {
+  HarnessRefusal,
+  canonical,
+  claimRecord,
+  isInside,
+  normalizePort,
+  processStart,
+  recordState,
+  safeOps,
+  scanRecords,
+  writeRecord,
+} = require("./fake/harness.cjs");
 
 const MARKER = ".paseo-entire-ui-test";
 const HARNESS = "paseo-entire-ui-test";
@@ -98,7 +119,8 @@ async function probeTestDaemon(home, requestedPort) {
   let status;
   try {
     // The signal bounds the whole exchange, the body included.
-    const response = await fetch(`http://${where}/api/status`, { signal: AbortSignal.timeout(3_000) });
+    // A redirect is not an answer from the configured listener: it fails, and so is unknown.
+    const response = await fetch(`http://${where}/api/status`, { signal: AbortSignal.timeout(3_000), redirect: "error" });
     status = JSON.parse(await response.text());
   } catch (error) {
     const code = error && error.cause && error.cause.code;
@@ -138,13 +160,16 @@ async function daemonState(home, port) {
     const now = processStart(record.pid);
     if (now.state === "unknown") return `unknown ps could not check process ${record.pid} from ${pidFile}`;
     if (now.state === "alive") {
-      // `ps` prints the start to the second, here in UTC; the pid file has it in ISO.
-      const startedMs = Date.parse(record.startedAt ?? "");
+      // The pid file's time is when the daemon took its pid lock, some time after it started.
+      // A process with that pid that started no later than that is the one that wrote it: a pid
+      // is only reused after its process ended, so a reused pid has a later start. `ps` prints
+      // the start to the second (here in UTC); the slack covers that and the clocks' rounding.
+      const lockedMs = Date.parse(record.startedAt ?? "");
       const psMs = Date.parse(`${now.start} UTC`);
-      if (!Number.isFinite(startedMs) || !Number.isFinite(psMs)) {
+      if (!Number.isFinite(lockedMs) || !Number.isFinite(psMs)) {
         return `unknown cannot compare the start time of process ${record.pid} with ${pidFile}`;
       }
-      if (Math.abs(startedMs - psMs) <= 2_000) return `running ${record.pid}`;
+      if (psMs <= lockedMs + 2_000) return `running ${record.pid}`;
       // Another process has that pid now: the recorded daemon is gone.
     }
   }
@@ -217,10 +242,7 @@ switch (command) {
   case "safe-write": {
     const [rootArg, file, text = "", mode] = args;
     const ops = safeOps(rootOf(rootArg));
-    checked(() => {
-      ops.write(file, text);
-      if (mode) fs.chmodSync(ops.target(file), Number.parseInt(mode, 8));
-    });
+    checked(() => ops.write(file, text, mode ? { mode: Number.parseInt(mode, 8) } : {}));
     break;
   }
   case "safe-check": {
@@ -238,14 +260,59 @@ switch (command) {
     checked(() => writeRecord(rootOf(rootArg), file, Number(pid), role));
     break;
   }
+  case "proc-claim": {
+    const [rootArg, file, pid, role = "process"] = args;
+    console.log(checked(() => claimRecord(rootOf(rootArg), file ?? fail("proc-claim needs a file"), Number(pid), role)));
+    break;
+  }
   case "proc-state": {
-    const state = recordState(args[0] ?? "");
+    const [rootArg, file] = args;
+    const state = recordState(file ?? "", rootOf(rootArg));
     console.log(state.state === "alive" ? `alive ${state.pid}` : state.state);
     break;
   }
+  case "proc-scan": {
+    const [rootArg, dir, flag] = args;
+    const scan = scanRecords(rootOf(rootArg), dir ?? fail("proc-scan needs a folder"), { clean: flag === "--clean" });
+    if (scan.failed) {
+      console.log(`failed ${scan.failed}`);
+      process.exit(2);
+    }
+    for (const record of scan.records) {
+      console.log(record.state === "alive" ? `alive ${record.pid} ${record.file}` : `${record.state} ${record.file}`);
+    }
+    break;
+  }
+  case "json-has":
+  case "json-pick": {
+    const out = command === "json-pick" ? args[0] : undefined;
+    const pairs = command === "json-pick" ? args.slice(1) : args;
+    let input = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => (input += chunk));
+    process.stdin.on("end", () => {
+      let entries;
+      try {
+        entries = JSON.parse(input);
+      } catch {
+        process.exit(2);
+      }
+      if (!Array.isArray(entries)) process.exit(2);
+      const wanted = pairs.map((pair) => {
+        const at = pair.indexOf("=");
+        if (at <= 0) fail(`${command} needs field=value, not ${pair}`);
+        return [pair.slice(0, at), pair.slice(at + 1)];
+      });
+      // Exact comparison of each field: no pattern, so a path with [ ] or . matches only itself.
+      const matches = entries.filter((entry) => entry && typeof entry === "object" && wanted.every(([field, value]) => entry[field] === value));
+      if (out === undefined) process.exit(matches.length > 0 ? 0 : 1);
+      for (const entry of matches) if (typeof entry[out] === "string") console.log(entry[out]);
+    });
+    break;
+  }
   case "proc-signal": {
-    const [file, signal = "SIGTERM"] = args;
-    const state = recordState(file ?? "");
+    const [rootArg, file, signal = "SIGTERM"] = args;
+    const state = recordState(file ?? "", rootOf(rootArg));
     if (state.state === "gone") process.exit(1);
     if (state.state !== "alive") process.exit(2);
     try {
@@ -285,7 +352,7 @@ switch (command) {
     } catch {
       fail(`${home} has no server-id yet`);
     }
-    fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(5_000) })
+    fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(5_000), redirect: "error" })
       .then((response) => response.json())
       .then((status) => {
         if (status?.serverId !== expected) fail(`127.0.0.1:${port} is server ${status?.serverId ?? "unknown"}, not the test daemon ${expected}`);

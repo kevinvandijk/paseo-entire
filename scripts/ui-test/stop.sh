@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
 # Stops everything the harness started, and waits for it: a running screenshot capture (and its
 # browser), the test daemon, and fake review processes. Only processes the harness recorded are
-# signalled, and each is checked again (pid and start time) right before its signal. Exits
-# non-zero when something is left or a record cannot be checked.
+# signalled: each record must sit under the test home (no symlinked folders), and its process is
+# checked again (pid and start time) right before its signal. Exits non-zero when something is
+# left, a record cannot be checked, or the record folder cannot be listed.
 #
-# Usage: scripts/ui-test/stop.sh
-# BASH_SOURCE, not $0: the script can also be sourced.
+# Usage: scripts/ui-test/stop.sh   (run it directly; sourcing it is not supported)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 require_owned_home
 left=""
 
-# Signals the recorded process (checked right before), waits, then forces it once.
+# Signals the recorded process (checked right before), waits for that process (by pid and start
+# time, not a pid that may be reused) to end, then forces it once.
 stop_record() {
-  local record="$1" label="$2" seconds="$3" pid
-  pid="$(helper proc-signal "$record" TERM 2>/dev/null)" || {
-    case $? in
-      1) return 0 ;;
-      *) left="$left $label(unknown:$record)"; return 0 ;;
-    esac
-  }
+  local record="$1" label="$2" seconds="$3" pid status=0
+  pid="$(helper proc-signal "$TEST_HOME" "$record" TERM 2>/dev/null)" || status=$?
+  case "$status" in
+    0) ;;
+    1) return 0 ;;
+    *)
+      left="$left $label(unknown:$record)"
+      return 0
+      ;;
+  esac
   pid="${pid#signalled }"
   echo "Stopping $label (pid $pid)"
-  if [ -n "$(wait_gone "$pid" "$seconds")" ]; then
-    helper proc-signal "$record" KILL >/dev/null 2>&1 || true
-    [ -z "$(wait_gone "$pid" 5)" ] || left="$left $label:$pid"
+  if [ -n "$(wait_record_gone "$record" "$seconds")" ]; then
+    helper proc-signal "$TEST_HOME" "$record" KILL >/dev/null 2>&1 || true
+    [ -z "$(wait_record_gone "$record" 5)" ] || left="$left $label:$pid"
   fi
 }
 
@@ -35,13 +39,16 @@ if [ -e "$CAPTURE_FILE" ]; then
 fi
 
 # Only a verified state goes on: a daemon that cannot be checked is never reported as stopped.
+# The wait is on that state too, not on the bare pid.
 daemon="$(test_daemon_state)"
 case "$daemon" in
   running\ *)
-    pid="${daemon#running }"
     ptest daemon stop --timeout 30 || true
-    [ -z "$(wait_gone "$pid" 40)" ] || left="$left daemon:$pid"
-    daemon="$(test_daemon_state)"
+    for _ in $(seq 1 160); do
+      daemon="$(test_daemon_state)"
+      [ "$daemon" = "stopped" ] && break
+      sleep 0.25
+    done
     case "$daemon" in
       stopped) ;;
       unknown\ *) die "$(unknown_daemon_message "$daemon")" ;;
@@ -52,15 +59,25 @@ case "$daemon" in
   *) die "$(unknown_daemon_message "$daemon")" ;;
 esac
 
-# fake_records prints "alive <pid> <record>" or "unknown <record>".
+# fake_records prints "alive <pid> <record>" or "unknown <record>" (an uncheckable record, or the
+# record folder itself when it cannot be listed). A fake that registers while earlier ones are
+# being stopped shows up in the next pass.
+for _ in 1 2 3 4 5; do
+  found=""
+  while read -r state rest; do
+    [ "$state" = "alive" ] || continue
+    found=1
+    stop_record "${rest#* }" "fake review process" 10
+  done < <(fake_records)
+  [ -n "$found" ] || break
+done
+# Whatever the last scan still finds is reported, never passed over.
 while read -r state rest; do
   case "$state" in
-    alive) stop_record "${rest#* }" "fake review process" 10 ;;
+    alive) left="$left fake:${rest%% *}" ;;
     unknown) left="$left fake(unknown:$rest)" ;;
   esac
 done < <(fake_records)
-# Records of processes that are gone now are cleaned up.
-fake_records >/dev/null
 
 [ -z "$left" ] || die "still running or not checkable:$left"
 echo "Stopped."

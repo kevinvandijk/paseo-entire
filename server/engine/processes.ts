@@ -70,6 +70,8 @@ export async function listProcesses(run: CommandRunner): Promise<ProcessInfo[]> 
   if (result.exitCode !== 0) {
     throw new Error(`ps failed: ${result.startError ?? (result.stderr.trim() || result.exitCode)}`);
   }
+  // A cut-off listing would make missing processes look gone.
+  if (result.truncated || result.outputIncomplete) throw new Error("ps printed an incomplete process listing.");
   return parseProcessList(result.stdout);
 }
 
@@ -219,7 +221,10 @@ export function isEntireReviewRun(args: string): boolean {
       index += 1;
       continue;
     }
-    if (NON_RUN_FLAGS.has(word) || NON_RUN_FLAGS.has(word.split("=")[0] as string)) return false;
+    if (NON_RUN_FLAGS.has(word)) return false;
+    const [flag, value] = word.split("=", 2) as [string, string | undefined];
+    // `--list=false` keeps the flag off; any other value turns it on.
+    if (value !== undefined && NON_RUN_FLAGS.has(flag) && !/^(false|0)$/i.test(value)) return false;
   }
   return true;
 }
@@ -264,9 +269,12 @@ export function classifyReviewChild(args: string): AgentRole | null {
   const words = commandWords(args);
   const agent = agentOf(words);
   if (!agent) return null;
-  // The judge runs without the checkout's settings and MCP servers; reviewers keep them.
+  // The judge runs without the user's configuration: Claude with `--strict-mcp-config` and
+  // `--setting-sources`, Codex with `--ignore-user-config`.
   const judge =
-    words.includes("--strict-mcp-config") || words.some((word) => word.startsWith("--setting-sources"));
+    words.includes("--strict-mcp-config") ||
+    words.some((word) => word.startsWith("--setting-sources")) ||
+    words.includes("--ignore-user-config");
   return { role: judge ? "judge" : "reviewer", agent, model: modelOf(words) };
 }
 

@@ -65,6 +65,41 @@ function sameAgent(reviewer: Reviewer, agent: string | undefined, model: string 
   return model === undefined || reviewer.model === undefined || reviewer.model === model;
 }
 
+interface WantedReviewer {
+  label?: string;
+  agent?: string;
+  model?: string;
+}
+
+/**
+ * Assigns reviewers to entries of Entire's output or manifest, in three passes so a loose match
+ * cannot take a reviewer that another entry matches exactly: the slot label, then the same agent
+ * and model, then (in order) a reviewer of that agent whose model or the entry's is unknown.
+ */
+export function matchReviewers(reviewers: readonly Reviewer[], wanted: readonly WantedReviewer[]): (Reviewer | undefined)[] {
+  const result: (Reviewer | undefined)[] = wanted.map(() => undefined);
+  const used = new Set<Reviewer>();
+  const assign = (pick: (entry: WantedReviewer) => ((reviewer: Reviewer) => boolean) | undefined) => {
+    wanted.forEach((entry, index) => {
+      if (result[index]) return;
+      const matches = pick(entry);
+      if (!matches) return;
+      const reviewer = reviewers.find((candidate) => !used.has(candidate) && matches(candidate));
+      if (!reviewer) return;
+      result[index] = reviewer;
+      used.add(reviewer);
+    });
+  };
+  assign((entry) => (entry.label ? (reviewer) => reviewer.label === entry.label : undefined));
+  assign((entry) =>
+    entry.agent && entry.model !== undefined
+      ? (reviewer) => reviewer.agent === entry.agent && reviewer.model === entry.model
+      : undefined,
+  );
+  assign((entry) => (entry.agent ? (reviewer) => sameAgent(reviewer, entry.agent, entry.model) : undefined));
+  return result;
+}
+
 /** A key unique within the run: `<agent>:<model>`, with `#2`, `#3` for repeated slots. */
 export function reviewerKey(agent: string, model: string | undefined, taken: ReadonlySet<string>): string {
   const base = `${agent}:${model ?? "default"}`;
@@ -90,12 +125,15 @@ export function applyObservedProcesses(
   observed: { reviewers: readonly ObservedAgentProcess[]; judge?: ObservedAgentProcess },
   now: string,
 ): void {
-  const alive = new Set<number>();
+  // A reviewer is its process: pid and start time, so a reused pid is another reviewer.
+  const alive = new Set<string>();
   for (const process of observed.reviewers) {
-    alive.add(process.pid);
     const startedAt = new Date(process.startedAtMs).toISOString();
+    alive.add(`${process.pid}@${startedAt}`);
     const existing =
-      state.reviewers.find((reviewer) => reviewer.pid === process.pid) ??
+      state.reviewers.find(
+        (reviewer) => reviewer.pid === process.pid && (reviewer.startedAt === undefined || reviewer.startedAt === startedAt),
+      ) ??
       state.reviewers.find(
         (reviewer) => reviewer.pid === undefined && sameAgent(reviewer, process.agent, process.model),
       );
@@ -109,7 +147,7 @@ export function applyObservedProcesses(
     }
   }
   for (const reviewer of state.reviewers) {
-    if (reviewer.status === "running" && reviewer.pid !== undefined && !alive.has(reviewer.pid)) {
+    if (reviewer.status === "running" && reviewer.pid !== undefined && !alive.has(`${reviewer.pid}@${reviewer.startedAt}`)) {
       reviewer.status = "finished";
       reviewer.endedAt ??= now;
     }
@@ -181,23 +219,19 @@ function updateRunFindings(state: RunState): void {
  */
 export function applyOutput(state: RunState, parser: ReviewOutputParser, now: string): Map<string, string> {
   const outputs = new Map<string, string>();
-  const matched = new Set<Reviewer>();
-  for (const section of parser.sections) {
-    let reviewer =
-      state.reviewers.find((entry) => !matched.has(entry) && entry.label === section.label) ??
-      state.reviewers.find((entry) => !matched.has(entry) && sameAgent(entry, section.agent, section.model));
-    reviewer ??= addReviewer(state, {
+  const assigned = matchReviewers(state.reviewers, parser.sections);
+  parser.sections.forEach((section, index) => {
+    const reviewer = assigned[index] ?? addReviewer(state, {
       agent: section.agent,
       model: section.model,
       status: parser.counts ? "unknown" : "finished",
     });
-    matched.add(reviewer);
     reviewer.label = section.label;
     reviewer.model ??= section.model;
     if (section.verdict) reviewer.verdict = section.verdict;
     reviewer.findings = countFindings(section.text);
     outputs.set(reviewer.key, section.text.trim());
-  }
+  });
   if (parser.sections.length > 0) updateRunFindings(state);
   if (parser.scope) state.scope = parser.scope;
   if (parser.counts) {
@@ -245,14 +279,15 @@ export function applyManifest(state: RunState, entry: ManifestFile, now: string)
   const outputs = new Map<string, string>();
   const { manifest } = entry;
   const matched = new Set<Reviewer>();
-  for (const source of manifest.sources) {
+  const wanted = manifest.sources.map((source) => {
     const label = source.label ? parseSourceLabel(source.label) : undefined;
-    const agent = label?.agent ?? source.agent;
-    const model = label?.model;
-    let reviewer =
-      state.reviewers.find((candidate) => !matched.has(candidate) && label && candidate.label === label.slot) ??
-      state.reviewers.find((candidate) => !matched.has(candidate) && sameAgent(candidate, agent, model));
-    reviewer ??= addReviewer(state, { agent: agent ?? "unknown", model, status: "unknown" });
+    return { label: label?.slot, agent: label?.agent ?? source.agent, model: label?.model };
+  });
+  const assigned = matchReviewers(state.reviewers, wanted);
+  manifest.sources.forEach((source, index) => {
+    const label = source.label ? parseSourceLabel(source.label) : undefined;
+    const { agent, model } = wanted[index] as WantedReviewer;
+    const reviewer = assigned[index] ?? addReviewer(state, { agent: agent ?? "unknown", model, status: "unknown" });
     matched.add(reviewer);
     reviewer.inManifest = true;
     if (label) reviewer.label = label.slot;
@@ -265,7 +300,7 @@ export function applyManifest(state: RunState, entry: ManifestFile, now: string)
       reviewer.findings ??= countFindings(source.output);
       outputs.set(reviewer.key, source.output.trim());
     }
-  }
+  });
   for (const reviewer of state.reviewers) {
     if (!matched.has(reviewer)) reviewer.inManifest = false;
   }
@@ -354,7 +389,25 @@ export function postRunProblems(input: {
     }
   }
   const change = input.checkoutChange;
-  if (change) {
+  if (change && change.incomplete && change.changedPaths.length === 0 && !change.headBefore) {
+    problems.push(
+      change.interrupted
+        ? {
+            code: "checkout-unverified",
+            severity: "info",
+            title: "The checkout could not be compared",
+            detail:
+              "The comparison with the checkout before the review was stopped before it finished, so changes made during the review are not listed.",
+          }
+        : {
+            code: "checkout-unverified",
+            severity: "info",
+            title: "Not every changed file could be checked",
+            detail:
+              "The checkout had more changed files than the plugin compares, or some could not be read, so changes made during the review may not be listed.",
+          },
+    );
+  } else if (change) {
     const count = change.changedPaths.length;
     const parts = [
       count > 0
@@ -365,6 +418,7 @@ export function postRunProblems(input: {
     if (change.headBefore && change.headAfter) {
       parts.push(`HEAD moved from ${change.headBefore.slice(0, 7)} to ${change.headAfter.slice(0, 7)}.`);
     }
+    if (change.incomplete) parts.push("Not every changed file could be checked, so the list may be incomplete.");
     problems.push({
       code: "checkout-changed",
       severity: "warning",

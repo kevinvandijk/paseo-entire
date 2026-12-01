@@ -503,23 +503,32 @@ describe("send consent rules", () => {
     expect(canSteer(undefined)).toBe(false);
     expect(canSteer({ supportsStreaming: true })).toBe(false);
     expect(canSteer({ supportsSteering: true })).toBe(true);
+    // All 12 inputs: working × can steer × consent.
     const cases: [boolean, boolean, "may-interrupt" | "interrupt" | undefined, string][] = [
       [false, true, undefined, "send:steer"],
+      [false, true, "may-interrupt", "send:steer"],
+      // "Interrupt and send" chosen while the agent looked busy: it has no turn to interrupt now.
+      [false, true, "interrupt", "send:interrupt"],
       [false, false, undefined, "confirm"],
       [false, false, "may-interrupt", "send:steer"],
       [false, false, "interrupt", "send:interrupt"],
       [true, true, undefined, "busy"],
-      [true, false, "may-interrupt", "busy"],
+      [true, true, "may-interrupt", "busy"],
       [true, true, "interrupt", "send:interrupt"],
+      [true, false, undefined, "busy"],
+      [true, false, "may-interrupt", "busy"],
+      [true, false, "interrupt", "send:interrupt"],
     ];
+    expect(new Set(cases.map(([working, steers, consent]) => JSON.stringify([working, steers, consent ?? null]))).size).toBe(12);
     for (const [working, steers, consent, expected] of cases) {
       const decision = decideSend({ working, canSteer: steers }, consent);
-      expect(decision.kind === "send" ? `send:${decision.behavior}` : decision.kind, JSON.stringify({ working, steers, consent })).toBe(expected);
-      // An unconfirmed send never uses "interrupt", and never reaches a provider that cannot steer.
-      if (consent === undefined && decision.kind === "send") {
-        expect(decision.behavior).toBe("steer");
-        expect(steers).toBe(true);
-      }
+      const label = JSON.stringify({ working, steers, consent });
+      expect(decision.kind === "send" ? `send:${decision.behavior}` : decision.kind, label).toBe(expected);
+      // Without "Interrupt and send" a send never interrupts, a working agent is never sent to,
+      // and a provider that cannot steer is never sent to without any confirmation.
+      if (consent !== "interrupt" && decision.kind === "send") expect(decision.behavior, label).toBe("steer");
+      if (working && consent !== "interrupt") expect(decision.kind, label).toBe("busy");
+      if (!steers && consent === undefined) expect(decision.kind, label).not.toBe("send");
     }
     expect(requiredConsent({ working: true, canSteer: true })).toBe("interrupt");
     expect(requiredConsent({ working: false, canSteer: false })).toBe("may-interrupt");

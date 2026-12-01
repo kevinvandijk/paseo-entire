@@ -38,6 +38,21 @@ export function normalizeAgentName(name: string | undefined): string | undefined
   return normalized || undefined;
 }
 
+/** Epoch seconds before this are not a wall-clock process start (2001-09-09). */
+const MIN_EPOCH_SECONDS = 1_000_000_000;
+
+/**
+ * The owner process's start time, where Entire records it as one. Entire's `owner.start` is a
+ * per-platform fingerprint: wall-clock epoch seconds on macOS (`p_starttime`), but clock ticks
+ * since boot on Linux (`/proc/<pid>/stat` field 22). Only the macOS form is a time; elsewhere it
+ * is left out, and matching falls back to the session's start.
+ */
+export function ownerStartMs(value: unknown, platform: NodeJS.Platform = process.platform): number | undefined {
+  if (platform !== "darwin") return undefined;
+  const ms = parseEpochSeconds(value);
+  return ms !== undefined && ms >= MIN_EPOCH_SECONDS * 1000 ? ms : undefined;
+}
+
 export function isEnded(record: Pick<EntireSessionRecord, "phase" | "endedAtMs">): boolean {
   return record.phase === "ended" || record.endedAtMs !== undefined;
 }
@@ -47,6 +62,7 @@ export function parseEntireSession(
   value: unknown,
   source: EntireSessionRecord["source"],
   fallbackId?: string,
+  platform: NodeJS.Platform = process.platform,
 ): EntireSessionRecord | undefined {
   const record = asRecord(value);
   if (!record) return undefined;
@@ -61,7 +77,7 @@ export function parseEntireSession(
     worktreePath: asString(record.worktree_path),
     transcriptPath: asString(record.transcript_path),
     ownerPid: asPositiveInt(owner?.pid),
-    ownerStartMs: parseEpochSeconds(owner?.start),
+    ownerStartMs: ownerStartMs(owner?.start, platform),
     startedAtMs: parseTime(record.started_at),
     endedAtMs: parseTime(record.ended_at),
     model: asString(record.model_name) ?? asString(record.model),
@@ -70,10 +86,10 @@ export function parseEntireSession(
 }
 
 /** `entire session list --json`: an array of sessions (or an object holding one). */
-export function parseEntireSessionList(value: unknown): EntireSessionRecord[] {
+export function parseEntireSessionList(value: unknown, platform: NodeJS.Platform = process.platform): EntireSessionRecord[] {
   const list = asArray(value) ?? asArray(asRecord(value)?.sessions) ?? [];
   return list
-    .map((entry) => parseEntireSession(entry, "cli"))
+    .map((entry) => parseEntireSession(entry, "cli", undefined, platform))
     .filter((entry): entry is EntireSessionRecord => entry !== undefined);
 }
 
@@ -101,6 +117,7 @@ export class EntireSessionStore {
     private readonly sinceMs: number,
     private readonly listSessions: (() => Promise<unknown>) | undefined,
     private readonly now: () => number,
+    private readonly platform: NodeJS.Platform = process.platform,
   ) {
     this.directory = path.join(gitCommonDir, "entire-sessions");
   }
@@ -131,12 +148,12 @@ export class EntireSessionStore {
     }
     let record: EntireSessionRecord | undefined;
     const text = await readSmallFile(this.fs, filePath, MAX_STATE_BYTES);
-    if (text !== undefined) {
-      try {
-        record = parseEntireSession(JSON.parse(text), "state-file", sessionId);
-      } catch {
-        // Being rewritten, or a format we do not know: try again when it changes.
-      }
+    // A failed read is not a result: read again on the next scan, not only once the file changes.
+    if (text === undefined) return cached?.record;
+    try {
+      record = parseEntireSession(JSON.parse(text), "state-file", sessionId, this.platform);
+    } catch {
+      // Being rewritten, or a format we do not know: try again when it changes.
     }
     if (record && !record.model) {
       const model = await readSmallFile(this.fs, path.join(this.directory, `${sessionId}.model`), 4096);
@@ -154,7 +171,7 @@ export class EntireSessionStore {
     }
     this.cliCheckedAtMs = now;
     try {
-      this.cliRecords = parseEntireSessionList(await this.listSessions()).filter(
+      this.cliRecords = parseEntireSessionList(await this.listSessions(), this.platform).filter(
         (record) => record.startedAtMs === undefined || record.startedAtMs >= this.sinceMs - STALE_SLACK_MS,
       );
     } catch (error) {

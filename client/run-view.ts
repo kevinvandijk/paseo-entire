@@ -16,7 +16,7 @@ import {
 } from "../shared/review-format";
 import { isTerminalPhase } from "../shared/run-state";
 import { copy } from "./copy";
-import { elapsedMs, endWithin, formatClock, startWithin } from "./format";
+import { elapsedMs, endWithin, formatClock, formatRelative, startWithin } from "./format";
 
 /**
  * Pure mapping from the daemon's run state to what the panel and timeline row show. Kept free of
@@ -310,19 +310,118 @@ export function originText(run: PanelRun, agentTitle?: string): string {
 }
 
 export type SetupLine =
-  | { kind: "running"; text: string }
+  | { kind: "running" | "unchecked"; text: string }
   | { kind: "ok" | "warnings" | "blocker"; text: string; tone: Tone };
 
-/** The setup line under the header, from the checks. */
+/**
+ * The setup line under the header, from the checks. Without checks it is "Checking setup…" while
+ * they run, and a neutral "Setup not checked" once they failed (the error shows under it).
+ */
 export function setupLine(
   checks: { items: readonly { level: string; title: string }[]; entireVersion?: string } | undefined,
+  failed = false,
 ): SetupLine {
-  if (!checks) return { kind: "running", text: copy.checking };
+  if (!checks) return failed ? { kind: "unchecked", text: copy.setupNotChecked } : { kind: "running", text: copy.checking };
   const blocker = checks.items.find((item) => item.level === "blocker");
   if (blocker) return { kind: "blocker", text: copy.cannotStart(blocker.title), tone: "danger" };
   const warnings = checks.items.filter((item) => item.level === "warning").length;
   if (warnings > 0) return { kind: "warnings", text: copy.readyWithWarnings(warnings, checks.entireVersion), tone: "warning" };
   return { kind: "ok", text: copy.ready(checks.entireVersion), tone: "success" };
+}
+
+/** A manual refresh that failed, and what the panel showed when it did. */
+export interface RefreshFailure {
+  message: string;
+  /** The query's data time when the refresh failed (0 without data). */
+  dataUpdatedAt: number;
+  signature?: string;
+}
+
+/**
+ * A manual refresh's failure while it still applies: newer data (an automatic refetch that
+ * worked) or a settings change ends it.
+ */
+export function activeRefreshFailure(
+  failure: RefreshFailure | undefined,
+  current: { dataUpdatedAt: number; signature?: string },
+): string | undefined {
+  if (!failure) return undefined;
+  return failure.dataUpdatedAt === current.dataUpdatedAt && failure.signature === current.signature ? failure.message : undefined;
+}
+
+/**
+ * The line for a failed check or gate refresh. Red only when nothing can be shown; when the last
+ * result stays on screen, a warning that says how old it is.
+ */
+export function refreshProblemLine(input: {
+  subject: "checks" | "gate";
+  message: string;
+  /** Whether a result is still shown, and when it was checked. */
+  kept: boolean;
+  checkedAt?: string;
+  now: number;
+}): { tone: "danger" | "warning"; text: string } {
+  const message = input.message.trim().replace(/\.+$/, "");
+  if (!input.kept) {
+    return { tone: "danger", text: input.subject === "checks" ? copy.checksFailed(message) : copy.gateUnavailable(message) };
+  }
+  const failed = input.subject === "checks" ? copy.checksRefreshFailed(message) : copy.gateRefreshFailed(message);
+  // "From just now" says nothing: a fresh (or undated) result is just "the last result".
+  const checkedMs = input.checkedAt ? Date.parse(input.checkedAt) : Number.NaN;
+  const dated = Number.isFinite(checkedMs) && input.now - checkedMs >= 10_000;
+  const when = dated && input.checkedAt ? formatRelative(input.checkedAt, input.now) : "";
+  return { tone: "warning", text: `${failed}. ${when ? copy.showingResultFrom(when) : copy.showingLastResult}` };
+}
+
+/**
+ * A failed load of a finished run's details. A run the daemon no longer has will not come back,
+ * so it offers no retry.
+ */
+export function detailLoadProblem(error: unknown): { text: string; retryable: boolean } {
+  if ((error as { code?: unknown } | null)?.code === "run_not_found") return { text: copy.resultsGone, retryable: false };
+  const message =
+    error instanceof Error ? error.message : typeof (error as { message?: unknown } | null)?.message === "string" ? (error as { message: string }).message : String(error);
+  return { text: copy.resultsFailed(message), retryable: true };
+}
+
+/**
+ * Where a finished run's output would show: "Loading results…", the load error with "Try again",
+ * the output, or nothing when the run has none.
+ */
+export function outputArea(input: { loading: boolean; error?: string; output?: string }): "loading" | "error" | "output" | "none" {
+  if (input.loading) return "loading";
+  if (input.output) return "output";
+  return input.error ? "error" : "none";
+}
+
+/**
+ * What the gate card's body shows: a spinner while the first result loads, the error with "Try
+ * again" when there is no result to show, else the result (a later failure shows under it).
+ */
+export function gateCardBody(input: { loading: boolean; refreshing: boolean; hasGate: boolean; error?: string }): "loading" | "error" | "gate" | "empty" {
+  if (input.loading || (input.refreshing && !input.hasGate)) return "loading";
+  if (input.hasGate) return "gate";
+  return input.error ? "error" : "empty";
+}
+
+/** A request to show a run in the panel ("Open in panel"); `seq` tells repeated requests apart. */
+export interface FocusRequest {
+  runId: string;
+  seq: number;
+}
+
+/**
+ * The history run to expand for a focus request, once per request: later polls must not expand a
+ * run the person collapsed again. Undefined when the request was handled or its run is not listed.
+ */
+export function historyFocusTarget(
+  request: FocusRequest | undefined,
+  handledSeq: number,
+  runs: readonly Pick<PanelRun, "id">[],
+): { runId: string; index: number } | undefined {
+  if (!request || request.seq <= handledSeq) return undefined;
+  const index = runs.findIndex((run) => run.id === request.runId);
+  return index === -1 ? undefined : { runId: request.runId, index };
 }
 
 /**

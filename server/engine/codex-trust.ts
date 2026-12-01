@@ -60,6 +60,29 @@ export function parseTableHeader(header: string): string[] | null {
   return keys.length > 0 ? keys : null;
 }
 
+/**
+ * The index of the `]` that closes a table header: the first one outside quoted keys, so a
+ * trailing comment such as `# note [local]` is not part of the header. -1 when there is none.
+ */
+export function headerEnd(line: string): number {
+  let quote: string | null = null;
+  for (let index = 1; index < line.length; index += 1) {
+    const character = line[index] as string;
+    if (quote) {
+      if (quote === '"' && character === "\\") {
+        index += 1;
+      } else if (character === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'") quote = character;
+    else if (character === "]") return index;
+    else if (character === "#") return -1;
+  }
+  return -1;
+}
+
 function parseScalar(raw: string): TomlValue | undefined {
   const value = raw.trim();
   const basic = /^"((?:[^"\\]|\\.)*)"/.exec(value);
@@ -94,7 +117,7 @@ export function readTomlTables(text: string): Map<string, Map<string, TomlValue>
       continue;
     }
     if (line.startsWith("[")) {
-      const end = line.lastIndexOf("]");
+      const end = headerEnd(line);
       const keys = end > 0 ? parseTableHeader(line.slice(1, end)) : null;
       current = new Map();
       if (keys) tables.set(JSON.stringify(keys), current);

@@ -1,8 +1,8 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createActivityTracker } from "../../server/activity";
-import type { ActivityTrackerOptions, ReviewerProcessInfo } from "../../server/activity";
+import type { ActivityTracker, ActivityTrackerOptions, ReviewerProcessInfo } from "../../server/activity";
 import { nodeActivityFs } from "../../server/activity/fs";
 import { reviewerActivitySchema } from "../../shared/run-state";
 import {
@@ -47,6 +47,8 @@ function tracker(reviewers: ReviewerProcessInfo[] | (() => ReviewerProcessInfo[]
     homeDir: sandbox.home,
     now: () => clock,
     entireSessionList: false,
+    // The fixtures write Entire's owner start as macOS does: epoch seconds.
+    platform: "darwin",
     ...extra,
   });
 }
@@ -55,8 +57,8 @@ function expectValidActivity(activity: unknown) {
   expect(reviewerActivitySchema.safeParse(activity).success).toBe(true);
 }
 
-const claudeReviewer: ReviewerProcessInfo = { key: "claude-code:claude-model-a", agent: "claude-code", pid: 5001, startedAt: at(100), model: "claude-model-a" };
-const codexReviewer: ReviewerProcessInfo = { key: "codex:codex-model-a", agent: "codex", pid: 5002, descendantPids: [5003], startedAt: at(100), model: "codex-model-a" };
+const claudeReviewer: ReviewerProcessInfo = { key: "claude-code:claude-model-1", agent: "claude-code", pid: 5001, startedAt: at(100), model: "claude-model-1" };
+const codexReviewer: ReviewerProcessInfo = { key: "codex:codex-model-1", agent: "codex", pid: 5002, descendantPids: [5003], startedAt: at(100), model: "codex-model-1" };
 
 describe("createActivityTracker: Entire session links", () => {
   it("links a Claude reviewer by owner pid and follows its transcript and Entire's log", async () => {
@@ -90,7 +92,7 @@ describe("createActivityTracker: Entire session links", () => {
     ]);
     result = (await activity.poll()).get(claudeReviewer.key);
     expect(result?.activity).toMatchObject({ summary: "Read src/index.ts", turns: 1, toolCalls: 1, inputTokens: 100, outputTokens: 10, updatedAt: at(2_000) });
-    expect(result?.model).toBe("claude-model-a");
+    expect(result?.model).toBe("claude-model-1");
     expectValidActivity(result?.activity);
 
     writeJsonl(entireLogPath(sandbox.checkout), [
@@ -104,7 +106,8 @@ describe("createActivityTracker: Entire session links", () => {
   });
 
   it("links a Codex reviewer through the native child process Entire records", async () => {
-    const transcript = rolloutPath(sandbox.codexHome, RUN_START + 1_000, "codex-thread-1");
+    // Outside Codex's session folders, so only the owner link (not file discovery) can find it.
+    const transcript = path.join(sandbox.root, "elsewhere", "rollout-codex-thread-1.jsonl");
     writeJsonl(transcript, [
       ...codexStart({ threadId: "codex-thread-1", cwd: sandbox.checkout, offsetMs: 1_000 }),
       codexItem(1_500, { type: "reasoning", summary: [] }),
@@ -121,11 +124,96 @@ describe("createActivityTracker: Entire session links", () => {
       offsetMs: 30_000,
       phase: "ended",
       endedOffsetMs: 39_000,
-      model: "codex-model-a",
+      model: "codex-model-1",
     });
     const result = (await tracker([codexReviewer]).poll()).get(codexReviewer.key);
-    expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-thread-1", model: "codex-model-a", ended: true, endedAt: at(39_000) });
+    expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-thread-1", model: "codex-model-1", ended: true, endedAt: at(39_000) });
     expect(result?.activity?.summary).toBe("Done");
+  });
+
+  it("on Linux, where Entire's owner start is not a time, links by owner pid and the session's start", async () => {
+    const transcript = claudeTranscriptPath(sandbox.claudeHome, sandbox.checkout, "claude-session-linux");
+    writeJsonl(transcript, claudeStart({ sessionId: "claude-session-linux", cwd: sandbox.checkout, offsetMs: 300 }));
+    // Read as epoch seconds this would be an hour before the reviewer, too early to be its process.
+    writeEntireState(sandbox.commonDir, { sessionId: "claude-session-linux", agentType: "Claude Code", worktreePath: sandbox.checkout, transcriptPath: transcript, ownerPid: 5001, ownerStartOffsetMs: -3_600_000, offsetMs: 400 });
+    const result = (await tracker([claudeReviewer], { platform: "linux" }).poll()).get(claudeReviewer.key);
+    expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "claude-session-linux" });
+    // On macOS the same value is a time, and rules the owner link out.
+    expect((await tracker([claudeReviewer], { platform: "darwin" }).poll()).get(claudeReviewer.key)?.linkedBy).not.toBe("entire-session");
+  });
+
+  it("does not give a second reviewer a session file Entire's log names for another session", async () => {
+    const transcript = claudeTranscriptPath(sandbox.claudeHome, sandbox.checkout, "claude-owned");
+    writeJsonl(transcript, claudeStart({ sessionId: "claude-owned", cwd: sandbox.checkout, offsetMs: 300 }));
+    writeEntireState(sandbox.commonDir, { sessionId: "claude-owned", agentType: "Claude Code", worktreePath: sandbox.checkout, transcriptPath: transcript, ownerPid: 5001, offsetMs: 400 });
+    // Another review session without a transcript path in its state; the log names the same file.
+    writeEntireState(sandbox.commonDir, { sessionId: "claude-other", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 7777, offsetMs: 500 });
+    writeJsonl(entireLogPath(sandbox.checkout), [entireLogLine({ offsetMs: 500, sessionId: "claude-other", msg: "session-start", sessionRef: transcript })]);
+    const second: ReviewerProcessInfo = { key: "claude-code:second", agent: "claude-code", startedAt: at(150), model: "claude-model-1" };
+    const results = await tracker([claudeReviewer, second]).poll();
+    expect(results.get(claudeReviewer.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: transcript });
+    expect(results.get(second.key)).toEqual({ linkedBy: "none" });
+  });
+
+  describe("one session file per reviewer", () => {
+    const second: ReviewerProcessInfo = { key: "claude-code:second", agent: "claude-code", startedAt: at(150), model: "claude-model-1" };
+
+    // Named for the owned session, but its records carry another session id, so file discovery
+    // offers it to the second reviewer. Entire's state names no transcript.
+    function writeSharedFile(): string {
+      const transcript = claudeTranscriptPath(sandbox.claudeHome, sandbox.checkout, "claude-owned");
+      writeJsonl(transcript, [
+        ...claudeStart({ sessionId: "claude-copied", cwd: sandbox.checkout, offsetMs: 300 }),
+        claudeAssistant({ id: "msg-1", offsetMs: 1_000, blocks: [{ type: "thinking", thinking: "x" }] }),
+      ]);
+      writeEntireState(sandbox.commonDir, { sessionId: "claude-owned", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 5001, offsetMs: 400 });
+      return transcript;
+    }
+
+    it("does not give a second reviewer the file the first one finds by its session id", async () => {
+      const transcript = writeSharedFile();
+      const results = await tracker([claudeReviewer, second]).poll();
+      expect(results.get(claudeReviewer.key)).toMatchObject({ linkedBy: "entire-session", sessionId: "claude-owned", transcriptPath: transcript });
+      expect(results.get(second.key)).toEqual({ linkedBy: "none" });
+    });
+
+    it("does not give a second reviewer the file the first one found in an earlier poll", async () => {
+      const transcript = writeSharedFile();
+      const reviewers = [claudeReviewer];
+      const activity = tracker(() => reviewers);
+      expect((await activity.poll()).get(claudeReviewer.key)).toMatchObject({ transcriptPath: transcript });
+      reviewers.push(second);
+      for (let n = 0; n < 2; n += 1) {
+        const results = await activity.poll();
+        expect(results.get(claudeReviewer.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: transcript });
+        expect(results.get(second.key)).toEqual({ linkedBy: "none" });
+      }
+    });
+
+    it("gives a file a weaker link follows to the stronger one", async () => {
+      const transcript = writeSharedFile();
+      const reviewers = [second];
+      const activity = tracker(() => reviewers);
+      // Alone, it gets the session by start time (and the file by session id).
+      expect((await activity.poll()).get(second.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: transcript });
+      reviewers.unshift(claudeReviewer);
+      const results = await activity.poll();
+      expect(results.get(claudeReviewer.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: transcript });
+      expect(results.get(second.key)).toEqual({ linkedBy: "none" });
+    });
+  });
+
+  it("keeps the time it first saw a session ended when Entire records none", async () => {
+    const transcript = claudeTranscriptPath(sandbox.claudeHome, sandbox.checkout, "claude-ended");
+    writeJsonl(transcript, claudeStart({ sessionId: "claude-ended", cwd: sandbox.checkout, offsetMs: 300 }));
+    writeEntireState(sandbox.commonDir, { sessionId: "claude-ended", agentType: "Claude Code", worktreePath: sandbox.checkout, transcriptPath: transcript, ownerPid: 5001, offsetMs: 400, phase: "ended" });
+    const activity = tracker([claudeReviewer]);
+    const first = (await activity.poll()).get(claudeReviewer.key);
+    expect(first).toMatchObject({ ended: true, endedAt: at(5_000) });
+    clock += 10_000;
+    const second = (await activity.poll()).get(claudeReviewer.key);
+    expect(second).toMatchObject({ ended: true, endedAt: at(5_000) });
+    expect(second?.activity?.updatedAt).toBe(first?.activity?.updatedAt);
   });
 
   it("links by agent and start time when the reviewer's pid is unknown", async () => {
@@ -137,6 +225,16 @@ describe("createActivityTracker: Entire session links", () => {
     const reviewer = { ...claudeReviewer, pid: undefined };
     const result = (await tracker([reviewer]).poll()).get(reviewer.key);
     expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "claude-session-2" });
+  });
+
+  it.each([
+    ["opusplan", "claude-sonnet-4-5-20250929"],
+    ["claude-3-5-sonnet-latest", "claude-3-5-sonnet-20241022"],
+  ])("links a reviewer started with the model alias %s by start time", async (alias, sessionModel) => {
+    writeEntireState(sandbox.commonDir, { sessionId: "claude-alias", agentType: "Claude Code", worktreePath: sandbox.checkout, ownerPid: 7777, offsetMs: 400, model: sessionModel });
+    const reviewer = { ...claudeReviewer, pid: undefined, model: alias };
+    const result = (await tracker([reviewer]).poll()).get(reviewer.key);
+    expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "claude-alias", model: sessionModel });
   });
 
   it("prefers the owner pid over a session that started closer to the reviewer", async () => {
@@ -240,7 +338,7 @@ describe("createActivityTracker: session file heuristics", () => {
 
     const activity = tracker([codexReviewer]);
     let result = (await activity.poll()).get(codexReviewer.key);
-    expect(result).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-match", transcriptPath: match, model: "codex-model-a", ended: false });
+    expect(result).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-match", transcriptPath: match, model: "codex-model-1", ended: false });
     expect(result?.activity?.summary).toBe("Starting");
 
     appendJsonl(match, [
@@ -261,14 +359,30 @@ describe("createActivityTracker: session file heuristics", () => {
   it("upgrades a heuristic link once Entire records the session, keeping what was read", async () => {
     const match = writeRollout("codex-thread-2", 1_100);
     appendJsonl(match, [codexItem(1_500, { type: "function_call", name: "shell", arguments: '{"command":["bash","-lc","git status"]}' })]);
-    const activity = tracker([codexReviewer]);
+    // Counts the rollout's bytes read per poll.
+    let rolloutBytes = 0;
+    const fs = {
+      ...nodeActivityFs,
+      read: async (filePath: string, position: number, length: number) => {
+        const chunk = await nodeActivityFs.read(filePath, position, length);
+        if (filePath === match) rolloutBytes += chunk.length;
+        return chunk;
+      },
+    };
+    const activity = tracker([codexReviewer], { fs });
     expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic" });
+    const prefixBytes = statSync(match).size;
 
     writeEntireState(sandbox.commonDir, { sessionId: "codex-thread-2", agentType: "Codex", worktreePath: sandbox.checkout, transcriptPath: match, ownerPid: 5003, ownerStartOffsetMs: 600, offsetMs: 2_300 });
     appendJsonl(match, [codexItem(3_000, { type: "reasoning", summary: [] })]);
+    const appendedBytes = statSync(match).size - prefixBytes;
+    rolloutBytes = 0;
     const result = (await activity.poll()).get(codexReviewer.key);
     expect(result).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-thread-2" });
     expect(result?.activity).toMatchObject({ summary: "Thinking", toolCalls: 1 });
+    // The upgrade kept the parser and tail: the append, plus at most the 64-byte replacement check.
+    expect(rolloutBytes).toBeLessThanOrEqual(appendedBytes + 64);
+    expect(rolloutBytes).toBeLessThan(prefixBytes);
   });
 
   it("upgrades a heuristic link when Entire records the same session id", async () => {
@@ -283,7 +397,7 @@ describe("createActivityTracker: session file heuristics", () => {
   });
 
   it("leaves two indistinguishable Codex sessions unlinked until Entire tells them apart", async () => {
-    const second: ReviewerProcessInfo = { key: "codex:second", agent: "codex", pid: 6002, startedAt: at(100), model: "codex-model-a" };
+    const second: ReviewerProcessInfo = { key: "codex:second", agent: "codex", pid: 6002, startedAt: at(100), model: "codex-model-1" };
     const fileA = writeRollout("codex-same-a", 1_100);
     const fileB = writeRollout("codex-same-b", 1_200);
     const activity = tracker([codexReviewer, second]);
@@ -366,18 +480,18 @@ describe("createActivityTracker: session file heuristics", () => {
     expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: match });
   });
 
-  it("treats a session file without a model yet as a competitor, not as missing", async () => {
+  it("waits while an unfinished session file could still be a competitor", async () => {
     writeRollout("codex-ready", 1_100);
     // Session metadata only, no model yet: a slow first response.
     const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_150, "codex-unfinished");
-    const unfinishedStart = codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150, model: "codex-model-b" });
+    const unfinishedStart = codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150, model: "codex-model-2" });
     writeJsonl(unfinished, unfinishedStart.slice(0, 2));
     const activity = tracker([codexReviewer]);
     expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
-    // Still ambiguous after it stops changing: no link, rather than a guess.
+    // Once it stops changing it competes with an unknown model, and the matching model wins.
     clock += 31_000;
-    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
-    // Its model turns out to be another one: now the other session is clearly the reviewer's.
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-ready" });
+    // Its model turns out to be another one: the link stands.
     appendJsonl(unfinished, unfinishedStart.slice(2));
     expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-ready" });
   });
@@ -391,6 +505,21 @@ describe("createActivityTracker: session file heuristics", () => {
     expect((await activity.poll()).get(reviewer.key)).toEqual({ linkedBy: "none" });
     clock += 31_000;
     expect((await activity.poll()).get(reviewer.key)).toEqual({ linkedBy: "none" });
+  });
+
+  it("does not link a reviewer to another exec session before that session names its model", async () => {
+    // Another `codex exec` in this checkout with a slow first response: no model yet.
+    const other = rolloutPath(sandbox.codexHome, RUN_START + 1_100, "codex-other-exec");
+    const otherStart = codexStart({ threadId: "codex-other-exec", cwd: sandbox.checkout, offsetMs: 1_100, model: "codex-model-2" });
+    writeJsonl(other, otherStart.slice(0, 2));
+    const activity = tracker([codexReviewer]);
+    for (let n = 0; n < 2; n += 1) {
+      expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    }
+    // It names another model, and the reviewer's own session appears.
+    appendJsonl(other, otherStart.slice(2));
+    const own = writeRollout("codex-own", 1_400);
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-own", transcriptPath: own });
   });
 
   it("keeps a session file link that Entire corroborates while discovery is incomplete", async () => {
@@ -407,9 +536,9 @@ describe("createActivityTracker: session file heuristics", () => {
   });
 
   it("tells two Codex reviewers apart by model", async () => {
-    const second: ReviewerProcessInfo = { key: "codex:codex-model-b", agent: "codex", pid: 6002, startedAt: at(100), model: "codex-model-b" };
-    const fileB = writeRollout("codex-b", 1_050, { model: "codex-model-b" });
-    const fileA = writeRollout("codex-a", 1_150, { model: "codex-model-a" });
+    const second: ReviewerProcessInfo = { key: "codex:codex-model-2", agent: "codex", pid: 6002, startedAt: at(100), model: "codex-model-2" };
+    const fileB = writeRollout("codex-b", 1_050, { model: "codex-model-2" });
+    const fileA = writeRollout("codex-a", 1_150, { model: "codex-model-1" });
     const results = await tracker([second, codexReviewer]).poll();
     expect(results.get(second.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: fileB });
     expect(results.get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: fileA });
@@ -453,13 +582,164 @@ describe("createActivityTracker: session file heuristics", () => {
     expect(result).toEqual({ linkedBy: "none" });
   });
 
-  it("links a Codex rollout before its model is written, and keeps it once the model appears", async () => {
+  it("looks the commit under review up again until it is found", async () => {
+    const match = writeRollout("codex-match", 1_100);
+    writeRollout("codex-other-commit", 1_200, { commit: "2222222222222222222222222222222222222222" });
+    let lookups = 0;
+    const headCommit = async () => {
+      lookups += 1;
+      return lookups === 1 ? undefined : COMMIT;
+    };
+    const activity = tracker([codexReviewer], { headCommit });
+    // Without the commit the two rollouts cannot be told apart.
+    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: match });
+    await activity.poll();
+    expect(lookups).toBe(2);
+  });
+
+  it("does not link a rollout that names no commit", async () => {
+    const filePath = rolloutPath(sandbox.codexHome, RUN_START + 1_100, "codex-no-commit");
+    const records = codexStart({ threadId: "codex-no-commit", cwd: sandbox.checkout, offsetMs: 1_100 }) as { payload: Record<string, unknown> }[];
+    delete records[0]!.payload.git;
+    writeJsonl(filePath, records);
+    expect((await tracker([codexReviewer]).poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+  });
+
+  it("reads a session file again when another file replaces it at the same path", async () => {
+    const filePath = writeRollout("codex-replaced", 1_100);
+    const before = statSync(filePath);
+    const activity = tracker([codexReviewer]);
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: filePath });
+
+    // Same size and time, another commit: only the new inode shows the change.
+    const replacement = `${filePath}.new`;
+    writeJsonl(replacement, codexStart({ threadId: "codex-replaced", cwd: sandbox.checkout, offsetMs: 1_100, commit: "2222222222222222222222222222222222222222" }));
+    setMtime(replacement, before.mtimeMs);
+    renameSync(replacement, filePath);
+    const after = statSync(filePath);
+    expect([after.size, after.mtimeMs]).toEqual([before.size, before.mtimeMs]);
+    expect(after.ino).not.toBe(before.ino);
+    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+  });
+
+  describe("a session file link while a pass is incomplete", () => {
+    const OTHER_COMMIT = "2222222222222222222222222222222222222222";
+
+    /** Replaces the file with another commit's rollout and adds an unfinished file in the reviewer's window. */
+    function replaceAndAddUnfinished(filePath: string, threadId: string) {
+      const replacement = `${filePath}.new`;
+      writeJsonl(replacement, codexStart({ threadId, cwd: sandbox.checkout, offsetMs: 1_100, commit: OTHER_COMMIT }));
+      renameSync(replacement, filePath);
+      const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_150, "codex-unfinished");
+      writeJsonl(unfinished, codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150 }).slice(0, 2));
+    }
+
+    it("drops a file link when its file now names another commit", async () => {
+      const filePath = writeRollout("codex-replaced", 1_100);
+      const activity = tracker([codexReviewer]);
+      expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: filePath });
+      replaceAndAddUnfinished(filePath, "codex-replaced");
+      expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    });
+
+    it("drops a file link Entire upgraded when its file now names another commit", async () => {
+      const filePath = writeRollout("codex-upgraded", 1_100);
+      const activity = tracker([{ ...codexReviewer, pid: undefined, descendantPids: undefined }]);
+      expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic" });
+      writeEntireState(sandbox.commonDir, { sessionId: "codex-upgraded", agentType: "Codex", worktreePath: sandbox.checkout, offsetMs: 30_000 });
+      expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: filePath });
+      replaceAndAddUnfinished(filePath, "codex-upgraded");
+      expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    });
+
+    it("drops a file link when its file now names another model", async () => {
+      const filePath = writeRollout("codex-model", 1_100);
+      const activity = tracker([codexReviewer]);
+      expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: filePath });
+      const replacement = `${filePath}.new`;
+      writeJsonl(replacement, codexStart({ threadId: "codex-model", cwd: sandbox.checkout, offsetMs: 1_100, model: "codex-model-2" }));
+      renameSync(replacement, filePath);
+      const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_150, "codex-unfinished");
+      writeJsonl(unfinished, codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150 }).slice(0, 2));
+      expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    });
+
+    it("keeps a file link whose file still matches while a pass is incomplete", async () => {
+      const filePath = writeRollout("codex-steady", 1_100);
+      const activity = tracker([codexReviewer]);
+      expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", transcriptPath: filePath });
+      appendJsonl(filePath, [codexItem(2_000, { type: "reasoning", summary: [] })]);
+      const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_150, "codex-unfinished");
+      writeJsonl(unfinished, codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150 }).slice(0, 2));
+      const result = (await activity.poll()).get(codexReviewer.key);
+      expect(result).toMatchObject({ linkedBy: "heuristic", transcriptPath: filePath });
+      expect(result?.activity?.summary).toBe("Thinking");
+    });
+
+    it("drops a file link when its file now holds another session", async () => {
+      const filePath = writeRollout("codex-first", 1_100);
+      const activity = tracker([codexReviewer]);
+      expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-first" });
+      const replacement = `${filePath}.new`;
+      writeJsonl(replacement, codexStart({ threadId: "codex-other", cwd: sandbox.checkout, offsetMs: 1_100 }));
+      renameSync(replacement, filePath);
+      const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_150, "codex-unfinished");
+      writeJsonl(unfinished, codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150 }).slice(0, 2));
+      expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    });
+  });
+
+  it("reads a session file head again after a failed read, even when the file did not change", async () => {
+    const filePath = writeRollout("codex-flaky", 1_100);
+    let failures = 1;
+    const fs = {
+      ...nodeActivityFs,
+      read: async (file: string, position: number, length: number) => {
+        if (file === filePath && failures > 0) {
+          failures -= 1;
+          throw new Error("EIO");
+        }
+        return nodeActivityFs.read(file, position, length);
+      },
+    };
+    const activity = tracker([codexReviewer], { fs });
+    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-flaky" });
+  });
+
+  it("links a session file whose head stopped changing before it named a model", async () => {
+    const filePath = rolloutPath(sandbox.codexHome, RUN_START + 1_100, "codex-quiet");
+    writeJsonl(filePath, codexStart({ threadId: "codex-quiet", cwd: sandbox.checkout, offsetMs: 1_100 }).slice(0, 2));
+    const activity = tracker([codexReviewer]);
+    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
+    clock += 31_000;
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-quiet" });
+  });
+
+  it("keeps a session file link Entire upgraded while a later pass is incomplete", async () => {
+    const match = writeRollout("codex-thread-4", 1_100);
+    const activity = tracker([{ ...codexReviewer, pid: undefined, descendantPids: undefined }]);
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic" });
+    // Only the session id ties this record to the reviewer: no pid, and too late for its start.
+    writeEntireState(sandbox.commonDir, { sessionId: "codex-thread-4", agentType: "Codex", worktreePath: sandbox.checkout, offsetMs: 30_000 });
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "entire-session", transcriptPath: match });
+
+    // An unfinished file in the reviewer's window makes the next passes incomplete.
+    const unfinished = rolloutPath(sandbox.codexHome, RUN_START + 1_150, "codex-unfinished");
+    writeJsonl(unfinished, codexStart({ threadId: "codex-unfinished", cwd: sandbox.checkout, offsetMs: 1_150 }).slice(0, 2));
+    for (let n = 0; n < 2; n += 1) {
+      expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "entire-session", sessionId: "codex-thread-4", transcriptPath: match });
+    }
+  });
+
+  it("waits for a Codex rollout's model before linking", async () => {
     const filePath = rolloutPath(sandbox.codexHome, RUN_START + 1_100, "codex-early");
     writeJsonl(filePath, codexStart({ threadId: "codex-early", cwd: sandbox.checkout, offsetMs: 1_100 }).slice(0, 2));
     const activity = tracker([codexReviewer]);
-    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-early" });
+    expect((await activity.poll()).get(codexReviewer.key)).toEqual({ linkedBy: "none" });
     appendJsonl(filePath, codexStart({ threadId: "codex-early", cwd: sandbox.checkout, offsetMs: 1_100 }).slice(2));
-    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic", model: "codex-model-a" });
+    expect((await activity.poll()).get(codexReviewer.key)).toMatchObject({ linkedBy: "heuristic" });
   });
 });
 
@@ -500,6 +780,24 @@ describe("createActivityTracker: robustness", () => {
     expect(first).toBe(second);
     await first;
     activity.close();
+    expect((await activity.poll()).size).toBe(0);
+  });
+
+  it("reports nothing from a poll that was running when the tracker closed", async () => {
+    const transcript = claudeTranscriptPath(sandbox.claudeHome, sandbox.checkout, "claude-closing");
+    writeJsonl(transcript, claudeStart({ sessionId: "claude-closing", cwd: sandbox.checkout, offsetMs: 300 }));
+    writeEntireState(sandbox.commonDir, { sessionId: "claude-closing", agentType: "Claude Code", worktreePath: sandbox.checkout, transcriptPath: transcript, ownerPid: 5001, offsetMs: 400 });
+    let activity: ActivityTracker | undefined;
+    const fs = {
+      ...nodeActivityFs,
+      readdir: async (dirPath: string) => {
+        // The tracker closes while the poll reads Entire's session state.
+        if (dirPath.endsWith("entire-sessions")) activity?.close();
+        return nodeActivityFs.readdir(dirPath);
+      },
+    };
+    activity = tracker([claudeReviewer], { fs });
+    expect((await activity.poll()).size).toBe(0);
     expect((await activity.poll()).size).toBe(0);
   });
 

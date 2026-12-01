@@ -3,9 +3,9 @@ import { Text, View } from "react-native";
 import type { CheckResult } from "../../shared/run-state";
 import { copy } from "../copy";
 import { formatRelative } from "../format";
-import { type SetupLine, setupLine } from "../run-view";
+import { type SetupLine, refreshProblemLine, setupLine } from "../run-view";
 import { openRepoSettings } from "../store";
-import { Button, Card, CardRow, CardTitle, CodeBlock, ErrorLine, IconButton, StatusIcon, useText, useUi } from "../ui-kit";
+import { Button, Card, CardRow, CardTitle, CodeBlock, ErrorLine, IconButton, StatusIcon, WarningLine, useText, useUi } from "../ui-kit";
 
 export const ENTIRE_DOCS_URL = "https://docs.entire.com";
 
@@ -45,6 +45,8 @@ function lineStatus(line: SetupLine) {
   switch (line.kind) {
     case "running":
       return { kind: "spinner", tone: "running", label: copy.checking } as const;
+    case "unchecked":
+      return { kind: "circle", tone: "neutral", label: line.text } as const;
     case "ok":
       return { kind: "check", tone: "success", label: line.text } as const;
     case "warnings":
@@ -70,8 +72,16 @@ export function SetupStatus({
 }) {
   const text = useText();
   const { width } = useUi();
-  const line = setupLine(data && !refreshing ? { items: data.checks, entireVersion: data.entireVersion } : undefined);
+  const line = setupLine(
+    data && !refreshing ? { items: data.checks, entireVersion: data.entireVersion } : undefined,
+    error !== undefined && !refreshing,
+  );
   const items = data?.checks.filter((item) => item.level !== "ok") ?? [];
+  // While checking again the spinner says enough; afterwards the failure, red only without a result.
+  const problem =
+    error !== undefined && !refreshing
+      ? refreshProblemLine({ subject: "checks", message: error, kept: data !== undefined, ...(data ? { checkedAt: data.checkedAt } : {}), now })
+      : undefined;
   const worst = items.some((item) => item.level === "blocker") ? "danger" : items.some((item) => item.level === "warning") ? "warning" : "neutral";
   return (
     <View style={{ gap: 12 }}>
@@ -83,7 +93,13 @@ export function SetupStatus({
         {data && width !== "narrow" ? <Text style={text.meta}>{copy.checkedAgo(formatRelative(data.checkedAt, now))}</Text> : null}
         <IconButton icon="RefreshCw" accessibilityLabel={copy.checkAgain} onPress={onRefresh} disabled={refreshing} />
       </View>
-      {error ? <ErrorLine message={copy.checksFailed(error)} /> : null}
+      {problem?.tone === "warning" ? <WarningLine message={problem.text} /> : null}
+      {problem?.tone === "danger" ? (
+        <View style={{ gap: 6 }}>
+          <ErrorLine message={problem.text} />
+          <Button label={copy.tryAgain} accessibilityLabel={copy.tryAgainChecks} icon="RefreshCw" onPress={onRefresh} />
+        </View>
+      ) : null}
       {items.length > 0 ? (
         <Card tone={worst}>
           <CardTitle icon="ListChecks" title={copy.checksTitle} />

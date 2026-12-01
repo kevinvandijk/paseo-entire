@@ -138,13 +138,30 @@ export interface TimelinePublisherDependencies {
   now(): number;
   /** How often runs are checked for changes; 0 disables the timer (tests call `tick()`). */
   intervalMs?: number;
+  /** How long an append may take before it counts as failed (defaults to `APPEND_TIMEOUT_MS`). */
+  appendTimeoutMs?: number;
 }
 
 /** Re-append on any change of phase or reviewer state; activity text at most this often. */
 export const ACTIVITY_INTERVAL_MS = 5_000;
 /** While a run is active, append at least this often so the row shows it is alive. */
 export const HEARTBEAT_INTERVAL_MS = 30_000;
-const MAX_FAILURES = 5;
+/** A failed append is tried again after 1 s, 2 s, 4 s and so on, at most 30 s apart. */
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 30_000;
+/**
+ * A run whose row could not be updated for this long is given up, finished or not. Long enough
+ * for the host to come back from a restart; the client marks a silent live row stale after 90 s.
+ */
+export const RETRY_WINDOW_MS = 10 * 60_000;
+/**
+ * An append that has not settled by then counts as failed, so one stalled call cannot hold up
+ * every row. Its outcome is unknown: Paseo records a row before it persists it, so a late append
+ * may still apply (and then fail). Once it settles, either way, the run's newest row follows it.
+ */
+export const APPEND_TIMEOUT_MS = 15_000;
+/** Runs whose newest row is kept for appends that timed out and have not settled yet. */
+const MAX_UNSETTLED_RUNS = 100;
 
 interface TrackedRun {
   agentId: string;
@@ -152,11 +169,30 @@ interface TrackedRun {
   activity?: string;
   publishedAtMs?: number;
   failures: number;
+  /** When the current run of failed appends began. */
+  failingSinceMs?: number;
+  /** No append before this (backoff after a failure). */
+  retryAtMs?: number;
+  /**
+   * The newest row sent (or tried) for the run. It is appended again when the run is gone from
+   * the engine (finished runs beyond its history are evicted) but a late append needs repairing.
+   */
+  row?: TimelineRow;
 }
+
+/** A run with appends that timed out and have not settled, and the newest row to repair them with. */
+interface UnsettledRun {
+  agentId: string;
+  row: TimelineRow;
+  outstanding: number;
+}
+
+type PublishOutcome = "published" | "unchanged" | "failed" | "waiting";
 
 /** Keeps each plugin run's row in the timeline of the agent that started it up to date. */
 export class TimelinePublisher {
   private readonly tracked = new Map<string, TrackedRun>();
+  private readonly unsettled = new Map<string, UnsettledRun>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private ticking = false;
   private disposed = false;
@@ -168,8 +204,7 @@ export class TimelinePublisher {
     if (!run.startingAgentId || this.disposed) return "none";
     const tracked: TrackedRun = { agentId: run.startingAgentId, failures: 0 };
     this.tracked.set(run.id, tracked);
-    const ok = await this.publish(run.id, tracked, run);
-    if (!ok) {
+    if ((await this.publish(run.id, tracked, run)) === "failed") {
       this.tracked.delete(run.id);
       return "unavailable";
     }
@@ -185,13 +220,19 @@ export class TimelinePublisher {
     try {
       for (const [runId, tracked] of [...this.tracked]) {
         const run = this.deps.getRun(runId);
-        if (!run) {
+        // Gone from the engine: only a row still to be sent (or repaired) keeps it followed.
+        if (!run && !tracked.row) {
           this.tracked.delete(runId);
           continue;
         }
-        const ok = await this.publish(runId, tracked, run, true);
+        const outcome = await this.publish(runId, tracked, run, true);
         // A finished run's row is final once published: the phase is part of what triggers it.
-        if (ok ? isTerminalPhase(run.phase) : tracked.failures >= MAX_FAILURES) this.tracked.delete(runId);
+        // Until then a failing append is retried, a finished run's included, for a while.
+        const published = outcome === "published" || outcome === "unchanged";
+        const final = run ? isTerminalPhase(run.phase) : true;
+        const givenUp =
+          outcome === "failed" && this.deps.now() - (tracked.failingSinceMs ?? this.deps.now()) >= RETRY_WINDOW_MS;
+        if ((published && final) || givenUp) this.tracked.delete(runId);
       }
     } finally {
       this.ticking = false;
@@ -203,15 +244,24 @@ export class TimelinePublisher {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.tracked.clear();
+    this.unsettled.clear();
   }
 
   get size(): number {
     return this.tracked.size;
   }
 
-  private async publish(runId: string, tracked: TrackedRun, run: RunState, onlyIfDue = false): Promise<boolean> {
+  /** Sends the run's current row, or the newest one sent for it when the engine no longer has the run. */
+  private async publish(runId: string, tracked: TrackedRun, run: RunState | undefined, onlyIfDue = false): Promise<PublishOutcome> {
     const nowMs = this.deps.now();
-    const row = fitToBudget(projectRun(run, new Date(nowMs).toISOString()));
+    const row = run ? fitToBudget(projectRun(run, new Date(nowMs).toISOString())) : tracked.row;
+    if (!row) return "unchanged";
+    const final = run ? isTerminalPhase(run.phase) : true;
+    // The newest row is kept before anything can skip sending it (not due, backoff): a repair
+    // after the run is evicted sends this one, never an older one.
+    tracked.row = row;
+    const unsettled = this.unsettled.get(runId);
+    if (unsettled) unsettled.row = row;
     const structure = JSON.stringify({
       ...row,
       updatedAt: undefined,
@@ -223,11 +273,12 @@ export class TimelinePublisher {
       const due =
         structure !== tracked.structure ||
         (activity !== tracked.activity && since >= ACTIVITY_INTERVAL_MS) ||
-        (!isTerminalPhase(run.phase) && since >= HEARTBEAT_INTERVAL_MS);
-      if (!due) return true;
+        (!final && since >= HEARTBEAT_INTERVAL_MS);
+      if (!due) return "unchanged";
     }
+    if (tracked.retryAtMs !== undefined && nowMs < tracked.retryAtMs) return "waiting";
     try {
-      await this.deps.append(tracked.agentId, {
+      await this.appendWithin(runId, tracked.agentId, {
         id: timelineRowId(runId),
         kind: TIMELINE_ROW_KIND,
         version: TIMELINE_ROW_VERSION,
@@ -235,14 +286,82 @@ export class TimelinePublisher {
       });
     } catch (error) {
       tracked.failures += 1;
+      tracked.failingSinceMs ??= nowMs;
+      tracked.retryAtMs = nowMs + Math.min(RETRY_BASE_MS * 2 ** (tracked.failures - 1), RETRY_MAX_MS);
       console.error("Updating the review's timeline row failed", error);
-      return false;
+      return "failed";
     }
     tracked.failures = 0;
+    tracked.failingSinceMs = undefined;
+    tracked.retryAtMs = undefined;
     tracked.structure = structure;
     tracked.activity = activity;
     tracked.publishedAtMs = nowMs;
-    return true;
+    return "published";
+  }
+
+  /** Appends, failing after the timeout. A timed-out append is repaired once it settles. */
+  private async appendWithin(
+    runId: string,
+    agentId: string,
+    item: Parameters<TimelinePublisherDependencies["append"]>[1],
+  ): Promise<void> {
+    const timeoutMs = this.deps.appendTimeoutMs ?? APPEND_TIMEOUT_MS;
+    const append = this.deps.append(agentId, item);
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        this.noteUnsettled(runId, agentId, item.data);
+        reject(new Error(`The host did not answer within ${Math.round(timeoutMs / 1000)} s.`));
+      }, timeoutMs);
+    });
+    // A late append may have applied whether it then succeeds or fails.
+    const settled = () => {
+      if (timedOut) this.repair(runId);
+    };
+    void append.then(settled, settled);
+    try {
+      await Promise.race([append, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Remembers a timed-out append, and the newest row for its run, until it settles. */
+  private noteUnsettled(runId: string, agentId: string, row: TimelineRow): void {
+    const entry = this.unsettled.get(runId);
+    if (entry) {
+      entry.outstanding += 1;
+      return;
+    }
+    // Bounded: the oldest run's repair is given up first (its append has been stuck the longest).
+    if (this.unsettled.size >= MAX_UNSETTLED_RUNS) {
+      const oldest = this.unsettled.keys().next().value;
+      if (oldest !== undefined) this.unsettled.delete(oldest);
+    }
+    this.unsettled.set(runId, { agentId, row: this.tracked.get(runId)?.row ?? row, outstanding: 1 });
+  }
+
+  /**
+   * A timed-out append settled: it may have put an older row over a newer one, so the newest row
+   * goes out again on the next pass, also for a run no longer followed or no longer in the engine.
+   */
+  private repair(runId: string): void {
+    const entry = this.unsettled.get(runId);
+    if (!entry || this.disposed) return;
+    entry.outstanding -= 1;
+    if (entry.outstanding <= 0) this.unsettled.delete(runId);
+    const tracked = this.tracked.get(runId);
+    if (tracked) {
+      tracked.structure = undefined;
+      tracked.retryAtMs = undefined;
+      tracked.row = entry.row;
+    } else {
+      this.tracked.set(runId, { agentId: entry.agentId, failures: 0, row: entry.row });
+    }
+    this.schedule();
   }
 
   private schedule(): void {

@@ -109,7 +109,8 @@ export async function resolveExecutable(
     : (options.pathValue ?? "")
         .split(path.delimiter)
         .filter((entry) => entry !== "")
-        .map((entry) => path.join(entry, program));
+        // A relative PATH entry is relative to the directory the command runs in, as for exec.
+        .map((entry) => path.resolve(options.cwd, entry, program));
   for (const candidate of candidates) {
     try {
       if (!(await stat(candidate)).isFile()) continue;

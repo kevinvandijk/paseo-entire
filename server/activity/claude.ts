@@ -71,9 +71,10 @@ const HEAD_RECORDS = 80;
 export async function readClaudeTranscriptHead(
   fs: ActivityFs,
   filePath: string,
-): Promise<{ head?: ClaudeTranscriptHead; final: boolean }> {
+): Promise<{ head?: ClaudeTranscriptHead; final: boolean; failed?: boolean }> {
   const read = await readJsonlHead(fs, filePath, CLAUDE_HEAD_BYTES);
-  if (!read) return { final: false };
+  // A failed read says nothing about the file: the caller reads it again.
+  if (!read) return { final: false, failed: true };
   const head: ClaudeTranscriptHead = {};
   const records = read.records.slice(0, HEAD_RECORDS);
   for (const value of records) {

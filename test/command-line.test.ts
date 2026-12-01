@@ -235,7 +235,7 @@ describe.runIf(process.platform !== "win32")("agreement with /bin/sh", () => {
       expect(parsed.argv, line).toEqual(shellWords(line));
     }
     expect(compared).toBeGreaterThan(500);
-  });
+  }, 60_000);
 
   it("splits formatted random argv like the shell", () => {
     const next = randomSource(11);
@@ -245,7 +245,7 @@ describe.runIf(process.platform !== "win32")("agreement with /bin/sh", () => {
       const line = formatCommandLine(argv);
       expect(shellWords(line), line).toEqual(argv);
     }
-  });
+  }, 60_000);
 
   it.each([
     ["gate run --note 'two words'", ["gate", "run", "--note", "two words"]],

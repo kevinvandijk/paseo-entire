@@ -25,8 +25,8 @@ describe("the activity tracker behind the engine's port", () => {
     expect((await tracker.poll()).size).toBe(0);
 
     writeJsonl(rolloutPath(sandbox.codexHome, RUN_START + 1_100, "codex-port"), codexStart({ threadId: "codex-port", cwd: sandbox.checkout, offsetMs: 1_100 }));
-    reviewers.push({ key: "codex:codex-model-a", agent: "codex", pid: 5002, descendantPids: [5003], startedAt: at(100), model: "codex-model-a" });
-    const result = (await tracker.poll()).get("codex:codex-model-a");
+    reviewers.push({ key: "codex:codex-model-1", agent: "codex", pid: 5002, descendantPids: [5003], startedAt: at(100), model: "codex-model-1" });
+    const result = (await tracker.poll()).get("codex:codex-model-1");
     expect(result).toMatchObject({ linkedBy: "heuristic", sessionId: "codex-port" });
     expect(result?.activity?.summary).toBe("Starting");
     tracker.close();

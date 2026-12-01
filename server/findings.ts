@@ -179,7 +179,15 @@ export class FindingsService {
     if (!message.ok) return message;
 
     const agent = paseo.agents.ref(input.agentId);
-    const snapshot = await agent.refresh().catch(() => null);
+    let snapshot: Awaited<ReturnType<typeof agent.refresh>>;
+    try {
+      snapshot = await agent.refresh();
+    } catch (error) {
+      // Paseo could not answer: the agent may well still be there, so do not call it gone.
+      console.error("Reading an agent's status before sending findings failed", error);
+      return rpcFailure("internal", "Paseo did not report the agent's status. Try again.");
+    }
+    // Paseo answers `null` for an agent it does not know.
     if (!snapshot || snapshot.agent.status === "closed" || snapshot.agent.archivedAt) {
       return rpcFailure("agent_not_found", "That agent is no longer available.");
     }

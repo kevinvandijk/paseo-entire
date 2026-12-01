@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   EntireSessionStore,
   normalizeAgentName,
+  ownerStartMs,
   parseEntireSession,
   parseEntireSessionList,
 } from "../../server/activity/entire";
@@ -48,10 +49,12 @@ describe("Entire session records", () => {
         transcript_path: "/tmp/example-home/.codex/sessions/x.jsonl",
         started_at: "2026-03-04T11:00:01.123456+01:00",
         ended_at: "2026-03-04T11:00:09+01:00",
-        model_name: "codex-model-a",
+        model_name: "codex-model-1",
         owner: { pid: 4242, start: "1772618400.5", host: "example-host" },
       },
       "state-file",
+      undefined,
+      "darwin",
     );
     expect(record).toEqual({
       sessionId: "session-a",
@@ -64,11 +67,24 @@ describe("Entire session records", () => {
       ownerStartMs: 1772618400500,
       startedAtMs: Date.parse("2026-03-04T10:00:01.123Z"),
       endedAtMs: Date.parse("2026-03-04T10:00:09Z"),
-      model: "codex-model-a",
+      model: "codex-model-1",
       source: "state-file",
     });
     expect(parseEntireSession("nope", "state-file")).toBeUndefined();
     expect(parseEntireSession({ phase: "active" }, "state-file")).toBeUndefined();
+  });
+
+  it("reads the owner's start as a time only where Entire records one", () => {
+    // macOS: wall-clock epoch seconds.
+    expect(ownerStartMs("1772618400.5", "darwin")).toBe(1772618400500);
+    expect(ownerStartMs(1772618400, "darwin")).toBe(1772618400000);
+    // Too small to be a wall-clock start.
+    expect(ownerStartMs("123456", "darwin")).toBeUndefined();
+    // Linux: clock ticks since boot (`/proc/<pid>/stat`), not a time, whatever its size.
+    expect(ownerStartMs("98765", "linux")).toBeUndefined();
+    expect(ownerStartMs("1772618400", "linux")).toBeUndefined();
+    const linux = parseEntireSession({ session_id: "s", owner: { pid: 4242, start: "98765" } }, "state-file", undefined, "linux");
+    expect(linux).toMatchObject({ ownerPid: 4242, ownerStartMs: undefined });
   });
 
   it("parses the session list", () => {
@@ -89,7 +105,7 @@ describe("EntireSessionStore", () => {
   const now = () => RUN_START + 10_000;
 
   it("reads sessions written during the run and skips older ones", async () => {
-    writeEntireState(sandbox.commonDir, { sessionId: "fresh", agentType: "Codex", worktreePath: sandbox.checkout, offsetMs: 500, modelFile: "codex-model-a\n" });
+    writeEntireState(sandbox.commonDir, { sessionId: "fresh", agentType: "Codex", worktreePath: sandbox.checkout, offsetMs: 500, modelFile: "codex-model-1\n" });
     const old = writeEntireState(sandbox.commonDir, { sessionId: "old", agentType: "Claude Code", worktreePath: sandbox.checkout, offsetMs: -3_600_000, kind: "" });
     setMtime(old, RUN_START - 3_600_000);
     writeFileSync(path.join(sandbox.commonDir, "entire-sessions", "broken.json"), "{ not json");
@@ -97,13 +113,31 @@ describe("EntireSessionStore", () => {
     const store = new EntireSessionStore(nodeActivityFs, sandbox.commonDir, RUN_START, undefined, now);
     const records = await store.scan({ allowCli: true });
     expect(records.map((record) => record.sessionId)).toEqual(["fresh"]);
-    expect(records[0]).toMatchObject({ agent: "codex", model: "codex-model-a", kind: "agent_review" });
+    expect(records[0]).toMatchObject({ agent: "codex", model: "codex-model-1", kind: "agent_review" });
 
     // A later write to the old session does not bring it back; the fresh one is re-read.
     setMtime(old, RUN_START + 5_000);
     writeEntireState(sandbox.commonDir, { sessionId: "fresh", agentType: "Codex", worktreePath: sandbox.checkout, offsetMs: 500, phase: "ended", endedOffsetMs: 9_000 });
     const again = await store.scan({ allowCli: true });
     expect(again.map((record) => [record.sessionId, record.phase])).toEqual([["fresh", "ended"]]);
+  });
+
+  it("reads a state file again after a failed read, even when the file did not change", async () => {
+    writeEntireState(sandbox.commonDir, { sessionId: "flaky", agentType: "Codex", worktreePath: sandbox.checkout, offsetMs: 500 });
+    let failures = 1;
+    const fs = {
+      ...nodeActivityFs,
+      read: async (filePath: string, position: number, length: number) => {
+        if (filePath.endsWith("flaky.json") && failures > 0) {
+          failures -= 1;
+          throw new Error("EIO");
+        }
+        return nodeActivityFs.read(filePath, position, length);
+      },
+    };
+    const store = new EntireSessionStore(fs, sandbox.commonDir, RUN_START, undefined, now);
+    expect(await store.scan({ allowCli: false })).toEqual([]);
+    expect((await store.scan({ allowCli: false })).map((record) => record.sessionId)).toEqual(["flaky"]);
   });
 
   it("falls back to the session list only when the state directory is missing", async () => {

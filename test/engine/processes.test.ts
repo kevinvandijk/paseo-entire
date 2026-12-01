@@ -4,6 +4,7 @@ import {
   classifyReviewChild,
   inspectReviewTree,
   isEntireReviewRun,
+  listProcesses,
   parseProcessList,
   parseStartTime,
   programOf,
@@ -75,12 +76,27 @@ describe("process classification", () => {
     expect(isEntireReviewRun("vim entire review")).toBe(false);
   });
 
+  it("treats a listing flag set to false as a review run", () => {
+    expect(isEntireReviewRun("entire review quick --list=false")).toBe(true);
+    expect(isEntireReviewRun("entire review quick --list=true")).toBe(false);
+    expect(isEntireReviewRun("entire review quick --list")).toBe(false);
+  });
+
   it("treats option values and prompt text as data", () => {
     expect(isEntireReviewRun("entire review --profile quick --prompt Review --help handling")).toBe(true);
     expect(isEntireReviewRun("entire review --prompt --list the parser changes")).toBe(true);
     expect(isEntireReviewRun("entire review --base --list")).toBe(true);
     expect(isEntireReviewRun("entire review --profile quick --list")).toBe(false);
     expect(isEntireReviewRun("entire review --findings=20260102T030405")).toBe(false);
+  });
+
+  it("classifies a Codex judge, which runs without the user's config", () => {
+    expect(classifyReviewChild("node /tmp/x/bin/codex exec --ignore-user-config --model model-c -")).toEqual({
+      role: "judge",
+      agent: "codex",
+      model: "model-c",
+    });
+    expect(classifyReviewChild("node /tmp/x/bin/codex exec --json --model model-b -")).toMatchObject({ role: "reviewer" });
   });
 
   it("takes the last model, after any prompt text that mentions one", () => {
@@ -183,5 +199,18 @@ describe("inspectReviewTree", () => {
   it("finds ancestors", () => {
     expect(tree.findAncestor(4006, (info) => isEntireReviewRun(info.args))?.pid).toBe(4002);
     expect(tree.findAncestor(5000, (info) => isEntireReviewRun(info.args))).toBeUndefined();
+  });
+
+  it("rejects a truncated process listing", async () => {
+    const run = async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: ` 1 0 ${lstart(0)} /sbin/launchd\n`,
+      stderr: "",
+      timedOut: false,
+      aborted: false,
+      truncated: true,
+    });
+    await expect(listProcesses(run)).rejects.toThrow(/incomplete/);
   });
 });

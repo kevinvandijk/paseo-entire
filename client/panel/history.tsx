@@ -1,10 +1,10 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PanelRun } from "../../shared/panel";
 import { copy } from "../copy";
 import { useAgentTitle } from "../hooks";
-import { historyLine } from "../run-view";
+import { type FocusRequest, historyFocusTarget, historyLine } from "../run-view";
 import { Card, CardRow, CardTitle, StatusIcon, TextButton, toneColor, useText, useUi } from "../ui-kit";
 import { type RunContext, RunBody } from "./run-card";
 
@@ -16,24 +16,26 @@ type MaybeRunId = string | null;
 export function HistoryCard({
   runs,
   context,
-  focusRunId,
+  focus,
   sentFor,
 }: {
   runs: readonly PanelRun[];
   context: Omit<RunContext, "sent">;
-  focusRunId?: string;
+  focus?: FocusRequest;
   sentFor(runId: string): RunContext["sent"];
 }) {
   const [shown, setShown] = useState(PAGE);
   const [expanded, setExpanded] = useState<MaybeRunId>(null);
+  // Each focus request expands its run once, so a poll does not undo the person collapsing it.
+  const handledFocus = useRef(0);
 
   useEffect(() => {
-    if (!focusRunId) return;
-    const index = runs.findIndex((run) => run.id === focusRunId);
-    if (index === -1) return;
-    setExpanded(focusRunId);
-    setShown((current) => Math.max(current, Math.ceil((index + 1) / PAGE) * PAGE));
-  }, [focusRunId, runs]);
+    const target = historyFocusTarget(focus, handledFocus.current, runs);
+    if (!target) return;
+    handledFocus.current = focus?.seq ?? handledFocus.current;
+    setExpanded(target.runId);
+    setShown((current) => Math.max(current, Math.ceil((target.index + 1) / PAGE) * PAGE));
+  }, [focus, runs]);
 
   if (runs.length === 0) return null;
   return (

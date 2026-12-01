@@ -22,7 +22,14 @@ export function createReviewEngine(options: {
   createActivityTracker?: ActivityTrackerFactory;
 }): ReviewEngine {
   const now = () => new Date();
-  void sweepRunDirectories().catch(() => {});
+  const processStart = createProcessStartReader(runCommand);
+  void sweepRunDirectories({
+    // ps start times are whole seconds; the launch time was taken just before the spawn.
+    isOwnerRunning: async (pid, launchedAtMs) => {
+      const started = await processStart(pid);
+      return started !== null && Math.abs(started - launchedAtMs) < 5_000;
+    },
+  }).catch(() => {});
   return new ReviewEngine({
     now,
     newRunId: defaultRunId,
@@ -31,7 +38,7 @@ export function createReviewEngine(options: {
     run: runCommand,
     launch: launchReview,
     listProcesses: () => listProcesses(runCommand),
-    processStart: createProcessStartReader(runCommand),
+    processStart,
     readProcessCwds: createProcessCwdReader(runCommand),
     async workspaceDirectory(workspaceId) {
       const paseo = options.paseo();
@@ -55,7 +62,7 @@ export function createReviewEngine(options: {
     },
     resolveExecutable,
     markerExists,
-    snapshotCheckout: (cwd) => snapshotCheckout(runCommand, cwd),
+    snapshotCheckout: (cwd, signal) => snapshotCheckout(runCommand, cwd, { signal }),
     signal: signalProcess,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     createActivityTracker: options.createActivityTracker,

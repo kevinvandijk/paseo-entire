@@ -33,6 +33,7 @@ import {
   ENTIRE_START_WINDOW,
   SESSION_FILE_START_WINDOW,
   assignByStartTime,
+  pairable,
   type MatchCandidate,
   type MatchReviewer,
   type MatchWindow,
@@ -75,19 +76,19 @@ interface Reviewer extends MatchReviewer {
  */
 type LinkStrength = 1 | 2 | 3;
 
-/** What a link rests on: the owner process, Entire's record by start time, or a session file. */
-type LinkSource = "owner" | "entire-time" | "file";
-
 interface Link {
   linkedBy: "entire-session" | "heuristic";
   strength: LinkStrength;
-  source: LinkSource;
   sessionId?: string;
   transcriptPath?: string;
   /** The model Entire or the session file's head reported. */
   model?: string;
   /** The latest Entire record, for Entire links. */
   entire?: EntireSessionRecord;
+  /** Whether the link rests on a session file found by discovery (and may be kept while it is incomplete). */
+  fileBacked: boolean;
+  /** When the session was first seen ended without an end time, so that time does not move. */
+  fallbackEndedAtMs?: number;
   tail?: JsonlTail;
   parser: TranscriptParser;
   bytesRead: number;
@@ -96,6 +97,8 @@ interface Link {
 interface HeadEntry {
   size: number;
   mtimeMs: number;
+  /** The file's inode, so a file replaced at the same path is read again. */
+  ino: number;
   head?: unknown;
   final: boolean;
   /** When this size and mtime were read (tracker clock). */
@@ -105,12 +108,12 @@ interface HeadEntry {
 /** What the evidence of one poll says a reviewer's link should be. */
 interface Proposal {
   strength: LinkStrength;
-  source: LinkSource;
   linkedBy: Link["linkedBy"];
   sessionId?: string;
   transcriptPath?: string;
   record?: EntireSessionRecord;
   model?: string;
+  fileBacked?: boolean;
 }
 
 const CODEX_RECORD_TYPES = new Set(["session_meta", "turn_context", "event_msg", "response_item"]);
@@ -187,7 +190,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     options.entireSessionList === false
       ? undefined
       : (options.entireSessionList ?? entireSessionLister(checkout));
-  const store = new EntireSessionStore(fs, options.gitCommonDir, sinceMs, lister, now);
+  const store = new EntireSessionStore(fs, options.gitCommonDir, sinceMs, lister, now, options.platform ?? process.platform);
   const log = new EntireLogWatcher(fs, checkout, sinceMs, now);
 
   const links = new Map<string, Link>();
@@ -216,10 +219,16 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     }));
   }
 
+  /** The commit under review. A found commit is kept for the run; an unavailable one is looked up again. */
   function commit(): Promise<string | undefined> {
     const configured = options.headCommit;
     if (typeof configured === "string") return Promise.resolve(configured);
-    headCommit ??= (configured ? configured() : readHeadCommit(checkout)).catch(() => undefined);
+    headCommit ??= (configured ? configured() : readHeadCommit(checkout))
+      .catch(() => undefined)
+      .then((found) => {
+        if (found === undefined) headCommit = undefined;
+        return found;
+      });
     return headCommit;
   }
 
@@ -255,11 +264,11 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     return {
       linkedBy: proposal.linkedBy,
       strength: proposal.strength,
-      source: proposal.source,
       sessionId: proposal.sessionId,
       transcriptPath: proposal.transcriptPath,
       entire: proposal.record,
       model: proposal.model,
+      fileBacked: proposal.fileBacked === true,
       parser: new DetectingParser(checkout),
       bytesRead: 0,
     };
@@ -273,9 +282,17 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     filePath: string,
     info: ActivityFileInfo,
     maxBytes: number,
-    read: (fs: ActivityFs, filePath: string) => Promise<{ head?: T; final: boolean }>,
+    read: (fs: ActivityFs, filePath: string) => Promise<{ head?: T; final: boolean; failed?: boolean }>,
   ): Promise<{ status: "final" | "partial" | "unread"; head?: T; settled: boolean }> {
-    const cached = heads.get(filePath);
+    let cached = heads.get(filePath);
+    // Another file at the path (a new inode) or a shorter one: its head is read again.
+    const replaced =
+      cached !== undefined &&
+      ((info.ino !== 0 && cached.ino !== 0 && info.ino !== cached.ino) || info.size < cached.size);
+    if (replaced) {
+      heads.delete(filePath);
+      cached = undefined;
+    }
     if (cached?.final) return { status: "final", head: cached.head as T | undefined, settled: true };
     if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
       const settled = now() - cached.readAtMs >= UNSETTLED_HEAD_MS;
@@ -285,8 +302,10 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     if (discoveryBudget.files <= 0 || cost > discoveryBudget.bytes) return { status: "unread", settled: false };
     discoveryBudget.files -= 1;
     discoveryBudget.bytes -= cost;
-    const { head, final } = await read(fs, filePath);
-    heads.set(filePath, { size: info.size, mtimeMs: info.mtimeMs, head, final, readAtMs: now() });
+    const { head, final, failed } = await read(fs, filePath);
+    // A failed read is not cached: the next poll reads the file again, changed or not.
+    if (failed || closed) return { status: "partial", settled: false };
+    heads.set(filePath, { size: info.size, mtimeMs: info.mtimeMs, ino: info.ino, head, final, readAtMs: now() });
     return { status: final ? "final" : "partial", head, settled: final };
   }
 
@@ -313,6 +332,8 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
   /** The session files of one agent that could be a pending reviewer's, and whether all were seen. */
   interface Discovery {
     candidates: FileCandidate[];
+    /** What the heads read in this pass say, by path: a candidate, or `reject`. */
+    verdicts: Map<string, FileCandidate | "reject">;
     /**
      * False while a relevant file is unread (budget) or its head is unfinished but may still turn
      * into a candidate. Heuristic links are only made from a complete set.
@@ -328,11 +349,12 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     paths: string[],
     pending: Reviewer[],
     maxBytes: number,
-    read: (fs: ActivityFs, filePath: string) => Promise<{ head?: T; final: boolean }>,
+    read: (fs: ActivityFs, filePath: string) => Promise<{ head?: T; final: boolean; failed?: boolean }>,
     match: (filePath: string, head: T) => Promise<FileCandidate | "reject">,
   ): Promise<Discovery> {
     let complete = true;
     const candidates: FileCandidate[] = [];
+    const verdicts = new Map<string, FileCandidate | "reject">();
     const inWindow = (time: number | undefined) =>
       time === undefined ||
       pending.some(
@@ -347,18 +369,17 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         continue;
       }
       const matched = head ? await match(filePath, head) : undefined;
-      // A head still being written but already complete enough (session metadata, start time) is
-      // a candidate; its model may come later, so it competes as unknown until then.
-      if (matched && matched !== "reject") {
-        candidates.push(matched);
+      if (matched) verdicts.set(filePath, matched);
+      // A final head, or one that stopped changing long enough ago (it will not gain a model now),
+      // is a candidate when it matches.
+      if (status === "final" || settled) {
+        if (matched && matched !== "reject") candidates.push(matched);
         continue;
       }
-      // Too little to judge yet: it could still become a competitor for a pending reviewer.
-      if (status === "partial" && !settled && matched !== "reject" && inWindow(head?.startedAtMs)) {
-        complete = false;
-      }
+      // Unfinished: could still become a competitor for a pending reviewer.
+      if (!settled && matched !== "reject" && inWindow(head?.startedAtMs)) complete = false;
     }
-    return { candidates, complete };
+    return { candidates, verdicts, complete };
   }
 
   async function discoverCodex(pending: Reviewer[]): Promise<Discovery> {
@@ -376,7 +397,9 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     const expected = await commit();
     return discover(paths, pending, CODEX_HEAD_BYTES, readCodexRolloutHead, async (filePath, head) => {
       if (!isExecRollout(head) || !(await checkoutMatcher.matches(head.cwd))) return "reject";
-      if (expected && head.commit && head.commit !== expected) return "reject";
+      // With the commit under review known, a rollout must name the same one: one without a
+      // commit could be any `codex exec` in this checkout.
+      if (expected && head.commit !== expected) return "reject";
       const sessionId = head.threadId ?? parseRolloutName(path.basename(filePath))?.threadId;
       if (!sessionId) return "reject";
       return { id: filePath, agent: "codex", startedAtMs: head.startedAtMs, model: head.model, sessionId };
@@ -408,20 +431,29 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     const proposals = new Map<string, Proposal>();
     const claimedSessions = new Set<string>();
     const claimedPaths = new Set<string>();
-    const propose = (key: string, proposal: Proposal) => {
-      proposals.set(key, proposal);
-      if (proposal.sessionId) claimedSessions.add(proposal.sessionId);
-      if (proposal.transcriptPath) claimedPaths.add(proposal.transcriptPath);
-    };
     const claimed = (sessionId: string | undefined, transcriptPath: string | undefined) =>
       (sessionId !== undefined && claimedSessions.has(sessionId)) ||
       (transcriptPath !== undefined && claimedPaths.has(transcriptPath));
-    const fromEntire = (record: EntireSessionRecord, strength: LinkStrength, source: LinkSource): Proposal => ({
+    // A session or session file goes to one reviewer only, strongest link first: a proposal whose
+    // session or file another reviewer already claimed is refused. The file is the one the link
+    // will follow, also when it is not in the evidence but kept from an earlier poll or found by
+    // the session's id.
+    const propose = async (reviewer: Reviewer, proposal: Proposal): Promise<boolean> => {
+      if (claimed(proposal.sessionId, proposal.transcriptPath)) return false;
+      const transcriptPath = proposal.transcriptPath ?? (await transcriptFor(reviewer, proposal));
+      if (claimed(proposal.sessionId, transcriptPath)) return false;
+      proposals.set(reviewer.key, { ...proposal, transcriptPath });
+      if (proposal.sessionId) claimedSessions.add(proposal.sessionId);
+      if (transcriptPath) claimedPaths.add(transcriptPath);
+      return true;
+    };
+    /** The session file a link to this record would follow: the record's, else the one Entire's log names. */
+    const pathOf = (record: EntireSessionRecord) => record.transcriptPath ?? log.sessions.get(record.sessionId)?.transcriptPath;
+    const fromEntire = (record: EntireSessionRecord, strength: LinkStrength): Proposal => ({
       strength,
-      source,
       linkedBy: "entire-session",
       sessionId: record.sessionId,
-      transcriptPath: record.transcriptPath ?? log.sessions.get(record.sessionId)?.transcriptPath,
+      transcriptPath: pathOf(record),
       record,
       model: record.model,
     });
@@ -429,9 +461,9 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     // 3: the session's owner is the reviewer's process (or, for Codex, its native child).
     for (const reviewer of reviewers) {
       const owned = records
-        .filter((record) => ownedBy(reviewer, record) && !claimed(record.sessionId, record.transcriptPath))
+        .filter((record) => ownedBy(reviewer, record) && !claimed(record.sessionId, pathOf(record)))
         .sort((a, b) => (b.startedAtMs ?? 0) - (a.startedAtMs ?? 0));
-      if (owned[0]) propose(reviewer.key, fromEntire(owned[0], 3, "owner"));
+      for (const record of owned) if (await propose(reviewer, fromEntire(record, 3))) break;
     }
 
     // 2: a review session of the same agent and model that started just after the reviewer.
@@ -446,7 +478,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
             record.kind === REVIEW_SESSION_KIND &&
             startedDuringRun(record) &&
             (record.ownerPid === undefined || !ownedPids.has(record.ownerPid)) &&
-            !claimed(record.sessionId, record.transcriptPath),
+            !claimed(record.sessionId, pathOf(record)),
         )
         .map((record) => ({
           id: record.sessionId,
@@ -463,7 +495,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
       );
       for (const reviewer of byTime) {
         const candidate = candidates.find((entry) => entry.id === assigned.get(reviewer.key));
-        if (candidate) propose(reviewer.key, fromEntire(candidate.record, 2, "entire-time"));
+        if (candidate) await propose(reviewer, fromEntire(candidate.record, 2));
       }
     }
 
@@ -472,9 +504,9 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     const fileProposal = (reviewer: Reviewer, file: { sessionId?: string; transcriptPath: string; model?: string }): Proposal => {
       const record = file.sessionId ? recordOf.get(file.sessionId) : undefined;
       if (record && startedDuringRun(record) && !contradicts(reviewer, record)) {
-        return { ...fromEntire(record, 2, "file"), transcriptPath: file.transcriptPath, model: record.model ?? file.model };
+        return { ...fromEntire(record, 2), transcriptPath: file.transcriptPath, model: record.model ?? file.model, fileBacked: true };
       }
-      return { strength: 1, source: "file", linkedBy: "heuristic", ...file };
+      return { strength: 1, linkedBy: "heuristic", ...file, fileBacked: true };
     };
     for (const agent of ["codex", "claude-code"] as const) {
       const group = unlinked().filter((reviewer) => normalizeAgentName(reviewer.agent) === agent);
@@ -490,18 +522,26 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         for (const reviewer of group) {
           const candidate = candidates.find((entry) => entry.id === assigned.get(reviewer.key));
           if (candidate) {
-            propose(reviewer.key, fileProposal(reviewer, { sessionId: candidate.sessionId, transcriptPath: candidate.id, model: candidate.model }));
+            await propose(reviewer, fileProposal(reviewer, { sessionId: candidate.sessionId, transcriptPath: candidate.id, model: candidate.model }));
           }
         }
         continue;
       }
-      // Not everything is read yet: keep earlier file links (corroborated by Entire or not) that
-      // nothing contradicts, and add none.
+      // Not everything is read yet: keep earlier file links that nothing contradicts, add none.
+      // That includes file links Entire's record of the same session upgraded: they still rest
+      // on the file match, so a file read again that no longer matches (replaced by another
+      // session's or commit's file) drops them.
       for (const reviewer of group) {
         const link = links.get(reviewer.key);
-        if (link?.source !== "file" || !link.transcriptPath) continue;
+        if (!link?.fileBacked || !link.transcriptPath) continue;
         if (claimed(link.sessionId, link.transcriptPath) || !allowed(reviewer, link.sessionId)) continue;
-        propose(reviewer.key, fileProposal(reviewer, { sessionId: link.sessionId, transcriptPath: link.transcriptPath, model: link.model }));
+        const verdict = discovery.verdicts.get(link.transcriptPath);
+        const contradicted =
+          verdict === "reject" ||
+          (verdict !== undefined &&
+            (verdict.sessionId !== link.sessionId || !pairable(reviewer, verdict, SESSION_FILE_START_WINDOW)));
+        if (contradicted) continue;
+        await propose(reviewer, fileProposal(reviewer, { sessionId: link.sessionId, transcriptPath: link.transcriptPath, model: link.model }));
       }
     }
 
@@ -510,6 +550,8 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
 
   /** Makes the links match the proposals, keeping what was read when a link points at the same session. */
   function apply(reviewers: Reviewer[], proposals: Map<string, Proposal>): void {
+    // A poll that was running when the tracker closed changes nothing.
+    if (closed) return;
     const keys = new Set(reviewers.map((reviewer) => reviewer.key));
     for (const key of [...links.keys()]) if (!keys.has(key)) links.delete(key);
     for (const reviewer of reviewers) {
@@ -529,29 +571,41 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         continue;
       }
       existing.strength = proposal.strength;
-      existing.source = proposal.source;
       existing.linkedBy = proposal.linkedBy;
       existing.sessionId = proposal.sessionId ?? existing.sessionId;
       existing.transcriptPath ??= proposal.transcriptPath;
       existing.entire = proposal.record;
       existing.model = proposal.model ?? existing.model;
+      existing.fileBacked = proposal.fileBacked === true;
     }
   }
 
+  /**
+   * The session file a proposal without one would follow: the one the reviewer's link to the same
+   * session already follows, else the one found by the session's id.
+   */
+  async function transcriptFor(reviewer: Reviewer, proposal: Proposal): Promise<string | undefined> {
+    const existing = links.get(reviewer.key);
+    if (existing?.transcriptPath && existing.sessionId !== undefined && existing.sessionId === proposal.sessionId) {
+      return existing.transcriptPath;
+    }
+    return findTranscript(proposal, reviewer);
+  }
+
   /** Where a session's file is when Entire's record does not say. */
-  async function findTranscript(link: Link, reviewer: Reviewer): Promise<string | undefined> {
-    const sessionId = link.sessionId;
+  async function findTranscript(proposal: Proposal, reviewer: Reviewer): Promise<string | undefined> {
+    const sessionId = proposal.sessionId;
     if (!sessionId) return undefined;
     const fromLog = log.sessions.get(sessionId)?.transcriptPath;
     if (fromLog) return fromLog;
-    const agent = normalizeAgentName(link.entire?.agent ?? reviewer.agent);
+    const agent = normalizeAgentName(proposal.record?.agent ?? reviewer.agent);
     if (agent === "claude-code") {
       for (const directory of await claudeProjectDirectories(fs, claudeHome, await checkoutMatcher.paths())) {
         const filePath = path.join(directory, `${sessionId}.jsonl`);
         if ((await fs.stat(filePath))?.isFile) return filePath;
       }
     } else if (agent === "codex") {
-      const times = [link.entire?.startedAtMs, reviewer.startedAtMs].filter(
+      const times = [proposal.record?.startedAtMs, reviewer.startedAtMs].filter(
         (time): time is number => time !== undefined && Number.isFinite(time),
       );
       for (const directory of codexDayDirectories(codexHome, times)) {
@@ -564,9 +618,8 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
 
   async function follow(reviewer: Reviewer): Promise<void> {
     const link = links.get(reviewer.key);
-    if (!link) return;
-    link.transcriptPath ??= await findTranscript(link, reviewer);
-    if (!link.transcriptPath) return;
+    // Links get their file in relink(), where each file goes to one reviewer only.
+    if (!link?.transcriptPath) return;
     link.tail ??= new JsonlTail(link.transcriptPath, fs);
     const fallbackTime = now();
     const { bytesRead } = await link.tail.read({
@@ -584,10 +637,18 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     if (!link) return { linkedBy: "none" };
     const snapshot = link.parser.snapshot();
     const logSession = link.sessionId ? log.sessions.get(link.sessionId) : undefined;
-    const entireEndedAtMs =
-      link.entire && isEnded(link.entire)
-        ? (link.entire.endedAtMs ?? logSession?.endedAtMs ?? now())
-        : logSession?.endedAtMs;
+    let entireEndedAtMs: number | undefined;
+    if (link.entire && isEnded(link.entire)) {
+      // Ended without a time: the first poll that saw it gives one, kept until a real time
+      // arrives or the session resumes.
+      const reported = link.entire.endedAtMs ?? logSession?.endedAtMs;
+      if (reported === undefined) link.fallbackEndedAtMs ??= now();
+      else link.fallbackEndedAtMs = undefined;
+      entireEndedAtMs = reported ?? link.fallbackEndedAtMs;
+    } else {
+      link.fallbackEndedAtMs = undefined;
+      entireEndedAtMs = logSession?.endedAtMs;
+    }
     const ended = entireEndedAtMs !== undefined || snapshot.ended;
     const endedAtMs = entireEndedAtMs ?? (snapshot.ended ? snapshot.endedAtMs : undefined);
 
@@ -633,17 +694,25 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
   }
 
   async function pollOnce(): Promise<Map<string, ReviewerActivityResult>> {
+    // After close() a running poll stops at its next step: it neither rebuilds links nor reports.
+    const stopped = () => new Map<string, ReviewerActivityResult>();
     const reviewers = reviewersNow();
     await attempt(() => log.read(), undefined);
+    if (closed) return stopped();
     const needsLink = reviewers.some((reviewer) => (links.get(reviewer.key)?.strength ?? 0) < 3);
     const records = await attempt(() => store.scan({ allowCli: needsLink }), []);
     const here: EntireSessionRecord[] = [];
     for (const record of records) {
       if (await attempt(() => checkoutMatcher.matches(record.worktreePath), false)) here.push(record);
     }
+    if (closed) return stopped();
     discoveryBudget = { bytes: DISCOVERY_BYTES_PER_POLL, files: DISCOVERY_FILES_PER_POLL };
     await attempt(() => relink(reviewers, here), undefined);
-    for (const reviewer of reviewers) await attempt(() => follow(reviewer), undefined);
+    for (const reviewer of reviewers) {
+      if (closed) return stopped();
+      await attempt(() => follow(reviewer), undefined);
+    }
+    if (closed) return stopped();
     return new Map(reviewers.map((reviewer) => [reviewer.key, resultFor(reviewer)]));
   }
 

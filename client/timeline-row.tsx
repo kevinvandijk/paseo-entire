@@ -7,7 +7,7 @@ import { copy } from "./copy";
 import { useNow } from "./hooks";
 import { SendFindingsModal } from "./send-findings";
 import { openReviewsPanel } from "./store";
-import { rowReviewerLine, rowSummary } from "./timeline-view";
+import { rowJudgeText, rowReviewerLine, rowSummary } from "./timeline-view";
 import { Badge, Button, StatusIcon, UiProvider, toneColor, useText, useUi } from "./ui-kit";
 
 /** The review's row in the starting agent's timeline: one line, expandable to a short summary. */
@@ -99,10 +99,8 @@ function RowBody({ row, agentId }: { row: TimelineRow; agentId: string }) {
               </View>
             );
           })}
-          {row.judge && row.phase !== "done" && row.phase !== "failed" && row.phase !== "stopped" ? (
-            <Text style={text.secondary}>
-              {row.judge.state === "running" ? copy.timeline.judgeRunning(row.judge.label) : copy.timeline.judgeStarts(row.judge.label)}
-            </Text>
+          {row.judge && row.phase !== "done" && row.phase !== "failed" && row.phase !== "stopped" && rowJudgeText(row.judge) ? (
+            <Text style={text.secondary}>{rowJudgeText(row.judge)}</Text>
           ) : null}
           {(row.problems ?? []).map((problem, index) => (
             <View key={index} style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>

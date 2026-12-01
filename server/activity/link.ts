@@ -35,15 +35,83 @@ export function agentsCompatible(reviewer: string, candidate: string | undefined
 }
 
 function modelKey(model: string): string {
-  return model.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  return model
+    .toLowerCase()
+    // Claude Code's context window suffix, such as `sonnet[1m]`, names no other model.
+    .replace(/\[[^\]]*\]$/, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
 }
 
-/** 1: same model, 0: unknown, -1: different. An alias such as `opus` matches the full name. */
+/** A release after the model's name: a date, or `latest` for whichever release is current. */
+const RELEASE_SUFFIX = /-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/;
+
+/** Claude Code's family aliases: each runs a model of that family. */
+const MODEL_FAMILIES = new Set(["opus", "sonnet", "haiku"]);
+
+interface ModelName {
+  /** The name without its release, such as `claude-opus-4-1`. */
+  base: string;
+  /** A release date, `latest`, or undefined for the current release. */
+  release?: string;
+  /**
+   * A name without a version (`opus`, `opusplan`, `default`): an alias for whatever model it
+   * currently runs, not one model.
+   */
+  alias: boolean;
+  /** The Claude family the name runs, when it says. */
+  family?: string;
+}
+
+function parseModel(model: string): ModelName {
+  const key = modelKey(model);
+  const match = RELEASE_SUFFIX.exec(key);
+  const base = match ? key.slice(0, match.index) : key;
+  const alias = !/\d/.test(base);
+  const family = alias
+    ? MODEL_FAMILIES.has(base)
+      ? base
+      : undefined
+    : base.split("-").find((token) => MODEL_FAMILIES.has(token));
+  return { base, release: match?.[1], alias, family };
+}
+
+function isDate(release: string | undefined): boolean {
+  return release !== undefined && release !== "latest";
+}
+
+/**
+ * 1: same model, 0: unknown, -1: different.
+ *
+ * Two versioned names are the same model when their names without the release are equal, unless
+ * both name a release date and the dates differ: `claude-opus-4-1`, `claude-opus-4-1-20250805`
+ * and `claude-opus-4-1-latest` match, but `gpt-5.1-codex` and `gpt-5.1-codex-mini` do not.
+ *
+ * An alias is compared only by the family it runs: `opus` matches an Opus model and not a
+ * Sonnet one. Any other alias (`opusplan` runs Opus or Sonnet, `default` depends on the account)
+ * cannot be compared and is unknown, so it never rules a pair out.
+ */
 export function compareModels(reviewer: string | undefined, candidate: string | undefined): -1 | 0 | 1 {
   if (!reviewer || !candidate) return 0;
-  const a = modelKey(reviewer);
-  const b = modelKey(candidate);
-  return a === b || a.includes(b) || b.includes(a) ? 1 : -1;
+  const a = parseModel(reviewer);
+  const b = parseModel(candidate);
+  if (!a.base || !b.base) return 0;
+  if (a.base === b.base && a.release === b.release) return 1;
+  if (!a.alias && !b.alias) {
+    if (a.base !== b.base) return -1;
+    return isDate(a.release) && isDate(b.release) ? -1 : 1;
+  }
+  // An alias against another name: only a family on both sides can tell.
+  if (!a.family || !b.family) return 0;
+  return a.family === b.family ? 1 : -1;
+}
+
+/** Whether a candidate can be the reviewer's at all: same agent, started within `window`, no other model. */
+export function pairable(reviewer: MatchReviewer, candidate: MatchCandidate, window: MatchWindow): boolean {
+  if (candidate.startedAtMs === undefined || !agentsCompatible(reviewer.agent, candidate.agent)) return false;
+  const delta = candidate.startedAtMs - reviewer.startedAtMs;
+  if (!(delta >= -window.beforeMs && delta <= window.afterMs)) return false;
+  return compareModels(reviewer.model, candidate.model) >= 0;
 }
 
 /** Start times closer than this cannot tell two candidates (or two reviewers) apart. */
@@ -56,24 +124,20 @@ interface Pair {
   distance: number;
 }
 
-/** Closest start first. Models only rule pairs out (see `clearlyBetter`), so they do not rank. */
 function rank(a: Pair, b: Pair): number {
-  return a.distance - b.distance;
+  return b.model - a.model || a.distance - b.distance;
 }
 
-/**
- * Whether `best` wins over `next` by a clear start-time difference. Models only rule pairs out:
- * a matching model does not beat an unknown one, which may still turn out to be the same.
- */
+/** Whether `best` wins over `next` by model or by a clear start-time difference. */
 function clearlyBetter(best: Pair, next: Pair | undefined): boolean {
-  return !next || next.distance - best.distance >= AMBIGUITY_MARGIN_MS;
+  return !next || best.model > next.model || next.distance - best.distance >= AMBIGUITY_MARGIN_MS;
 }
 
 /**
  * Pairs reviewers with candidates of the same agent that started within `window` of them. A
  * different model rules a pair out, and `compatible` can rule out more. A pair is made only when
- * the candidate is clearly the reviewer's best and the reviewer clearly the candidate's best by
- * start time; ambiguous ones stay unpaired until later evidence separates them.
+ * the candidate is clearly the reviewer's best and the reviewer clearly the candidate's best (by
+ * model, else by start time); ambiguous ones stay unpaired until later evidence separates them.
  * Returns reviewer key → candidate id.
  */
 export function assignByStartTime<R extends MatchReviewer, C extends MatchCandidate>(
@@ -85,13 +149,13 @@ export function assignByStartTime<R extends MatchReviewer, C extends MatchCandid
   const pairs: Pair[] = [];
   for (const reviewer of reviewers) {
     for (const candidate of candidates) {
-      if (candidate.startedAtMs === undefined) continue;
-      if (!agentsCompatible(reviewer.agent, candidate.agent)) continue;
-      const delta = candidate.startedAtMs - reviewer.startedAtMs;
-      if (!(delta >= -window.beforeMs && delta <= window.afterMs)) continue;
-      const model = compareModels(reviewer.model, candidate.model);
-      if (model < 0 || !compatible(reviewer, candidate)) continue;
-      pairs.push({ reviewer: reviewer.key, candidate: candidate.id, model, distance: Math.abs(delta) });
+      if (!pairable(reviewer, candidate, window) || !compatible(reviewer, candidate)) continue;
+      pairs.push({
+        reviewer: reviewer.key,
+        candidate: candidate.id,
+        model: compareModels(reviewer.model, candidate.model),
+        distance: Math.abs(candidate.startedAtMs! - reviewer.startedAtMs),
+      });
     }
   }
 
@@ -145,12 +209,16 @@ export class CheckoutMatcher {
       this.resolved.set(normalized, real);
     }
     const resolved = await real;
+    // Only a resolution is kept: a path that could not be resolved is tried again next time.
+    if (resolved === undefined) this.resolved.delete(normalized);
     return resolved !== undefined && this.targets.has(path.resolve(resolved));
   }
 
   private init(): Promise<void> {
     this.ready ??= this.fs.realpath(this.checkout).then((real) => {
       if (real) this.targets.add(path.resolve(real));
+      // The checkout could not be resolved: try again on the next call.
+      else this.ready = undefined;
     });
     return this.ready;
   }

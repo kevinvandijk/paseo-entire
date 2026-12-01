@@ -30,6 +30,24 @@ function asTone(value: string | undefined): Tone {
   return value === "success" || value === "warning" || value === "danger" ? value : "neutral";
 }
 
+/**
+ * The judge's line in an expanded live row: waiting, combining the reviews, or finished. A state
+ * this version does not know shows no line.
+ */
+export function rowJudgeText(judge: NonNullable<TimelineRow["judge"]>): string | undefined {
+  switch (judge.state) {
+    case "waiting":
+      return copy.timeline.judgeStarts(judge.label);
+    case "running":
+      return copy.timeline.judgeRunning(judge.label);
+    case "done":
+      // The run can still be finishing (the status command) after the judge ended.
+      return copy.timeline.judgeDone(judge.label);
+    default:
+      return undefined;
+  }
+}
+
 /** The collapsed line of the timeline row. */
 export function rowSummary(row: TimelineRow, nowMs: number): RowSummary {
   const phase = row.phase;

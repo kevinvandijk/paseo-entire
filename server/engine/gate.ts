@@ -38,17 +38,25 @@ export async function runStatusCommand(
     signal: options.signal,
   });
   const checkedAt = options.now().toISOString();
+  // A cancelled run is reported as cancelled whatever else happened to it, so it is never cached.
+  if (result.aborted) {
+    return { aborted: true, gate: { state: "failed", checkedAt, exitCode: null, output: commandFailureReason(result) } };
+  }
   if (result.timedOut) {
     return {
       aborted: false,
       gate: { state: "timeout", checkedAt, exitCode: null, output: preview(result.stdout + result.stderr) },
     };
   }
-  if (result.aborted || result.startError) {
+  if (result.outputIncomplete) {
+    // A descendant kept the output open: what was read may be cut off, even if it parses.
     return {
-      aborted: result.aborted,
-      gate: { state: "failed", checkedAt, exitCode: null, output: commandFailureReason(result) },
+      aborted: false,
+      gate: { state: "failed", checkedAt, exitCode: result.exitCode, output: "The status command's output did not finish." },
     };
+  }
+  if (result.startError) {
+    return { aborted: false, gate: { state: "failed", checkedAt, exitCode: null, output: commandFailureReason(result) } };
   }
   if (!result.truncated) {
     try {
@@ -69,7 +77,11 @@ export async function runStatusCommand(
   };
 }
 
-/** Caches status command results per checkout and command for a minute. */
+/**
+ * Caches status command results per checkout and command for a minute. Only work that cannot be
+ * cancelled is shared: a run's own (abortable) status command runs outside the cache and is
+ * stored here once it completed.
+ */
 export class GateStatusCache {
   private readonly entries = new Map<string, { atMs: number; result: Promise<StatusResult> }>();
 
@@ -78,28 +90,32 @@ export class GateStatusCache {
     private readonly now: () => Date,
   ) {}
 
-  async get(
+  /**
+   * The effective PATH is part of the key: a repository's extra PATH entries change which programs
+   * the command finds, so a result from before a settings change is never reused.
+   */
+  private key(cacheKey: string, argv: readonly string[], env: NodeJS.ProcessEnv): string {
+    return `${cacheKey}\0${argv.join("\0")}\0${env.PATH ?? ""}`;
+  }
+
+  get(
     cacheKey: string,
     argv: readonly string[],
-    options: { cwd: string; env: NodeJS.ProcessEnv; refresh?: boolean; signal?: AbortSignal },
+    options: { cwd: string; env: NodeJS.ProcessEnv; refresh?: boolean },
   ): Promise<StatusResult> {
-    // The effective PATH is part of the key: a repository's extra PATH entries change which
-    // programs the command finds, so a result from before a settings change is never reused.
-    const key = `${cacheKey}\0${argv.join("\0")}\0${options.env.PATH ?? ""}`;
+    const key = this.key(cacheKey, argv, options.env);
     const cached = this.entries.get(key);
     const nowMs = this.now().getTime();
     if (cached && !options.refresh && nowMs - cached.atMs < STATUS_CACHE_MS) return cached.result;
-    const result = runStatusCommand(this.run, argv, {
-      cwd: options.cwd,
-      env: options.env,
-      now: this.now,
-      signal: options.signal,
-    });
-    const entry = { atMs: nowMs, result };
-    this.entries.set(key, entry);
-    const settled = await result;
-    if (settled.aborted && this.entries.get(key) === entry) this.entries.delete(key);
-    return settled;
+    const result = runStatusCommand(this.run, argv, { cwd: options.cwd, env: options.env, now: this.now });
+    this.entries.set(key, { atMs: nowMs, result });
+    return result;
+  }
+
+  /** Shares a completed result that was produced outside the cache. */
+  store(cacheKey: string, argv: readonly string[], options: { env: NodeJS.ProcessEnv }, result: StatusResult): void {
+    if (result.aborted) return;
+    this.entries.set(this.key(cacheKey, argv, options.env), { atMs: this.now().getTime(), result: Promise.resolve(result) });
   }
 }
 

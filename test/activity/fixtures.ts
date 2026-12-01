@@ -112,7 +112,7 @@ export function claudeAssistant(options: {
     message: {
       id: options.id,
       role: "assistant",
-      model: options.model ?? "claude-model-a",
+      model: options.model ?? "claude-model-1",
       content: options.blocks,
       stop_reason: options.stop ?? null,
       usage: options.usage
@@ -190,7 +190,7 @@ export function codexStart(options: {
     {
       timestamp: at(options.offsetMs + 100),
       type: "turn_context",
-      payload: { turn_id: "turn-1", cwd: options.cwd, model: options.model ?? "codex-model-a" },
+      payload: { turn_id: "turn-1", cwd: options.cwd, model: options.model ?? "codex-model-1" },
     },
   ];
 }

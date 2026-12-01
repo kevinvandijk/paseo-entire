@@ -507,6 +507,16 @@ export function ErrorLine({ message }: { message: string }) {
   );
 }
 
+/** A problem that leaves something usable on screen (a kept result): warning colour, announced politely. */
+export function WarningLine({ message }: { message: string }) {
+  const text = useText();
+  return (
+    <Text accessibilityLiveRegion="polite" selectable style={text.warning}>
+      {message}
+    </Text>
+  );
+}
+
 /** A confirmation the person ticks, such as accepting that a send may interrupt an agent. */
 export function CheckRow({ checked, onPress, label }: { checked: boolean; onPress(): void; label: string }) {
   const { theme, compact } = useUi();

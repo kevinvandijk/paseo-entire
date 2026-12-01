@@ -149,6 +149,8 @@ describe("stopProcessTree", () => {
     expect(system.signals.filter(([pid]) => pid > 0)).toEqual([]);
     expect(system.running.has(600)).toBe(true);
     expect(result.survivors).toEqual([]);
+    // Unobserved descendants of the real root may still run.
+    expect(result.discoveryFailed).toBe(true);
   });
 
   it("ignores a listing whose root has another start time", async () => {
@@ -192,5 +194,22 @@ describe("stopProcessTree", () => {
       sleep: async () => {},
     });
     expect(result).toEqual({ survivors: [], unconfirmed: [], discoveryFailed: true });
+  });
+
+  it("bounds every process check by its deadline and reports what it could not check", async () => {
+    const started = Date.now();
+    const result = await stopProcessTree({
+      ownsRoot: () => false,
+      known: () => [{ pid: 900, startedAtMs: 9_000 }],
+      // A check that never answers (a hung ps).
+      processStart: () => new Promise<number | null>(() => {}),
+      signal: () => {},
+      graceMs: 200,
+      pollMs: 50,
+      signalPassMs: 200,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result).toEqual({ survivors: [], unconfirmed: [900], discoveryFailed: false });
   });
 });

@@ -18,6 +18,9 @@ const HARNESS = "paseo-entire-ui-test";
 
 class HarnessRefusal extends Error {}
 
+/** A claim held by another live process, one that cannot be checked, or a pending stale removal. */
+class ClaimRefusal extends HarnessRefusal {}
+
 /** Like realpath, for paths that may not exist yet: resolves the longest existing prefix. */
 function canonical(input) {
   let current = path.resolve(input);
@@ -170,6 +173,46 @@ function normalizePort(value) {
 }
 
 /**
+ * A file read only when it is a regular file with one link at a checked path under `root`,
+ * opened without following a symlink. { missing } when it does not exist, { text } when read,
+ * { reason } otherwise.
+ */
+function readOwnedFile(root, file) {
+  let fd;
+  try {
+    safeTarget(root, file);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return { missing: true };
+    return { reason: `${file} cannot be opened safely (${(error && error.code) || (error && error.message) || error})` };
+  }
+  try {
+    const stats = fs.fstatSync(fd);
+    if (!stats.isFile() || stats.nlink !== 1) return { reason: `${file} is not a regular file with a single link` };
+    return { text: fs.readFileSync(fd, "utf8") };
+  } catch (error) {
+    return { reason: `cannot read ${file} (${(error && error.code) || error})` };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** The state of a record's text: `alive`, `gone` (the process ended, or its pid was reused) or `unknown`. */
+function stateOfRecordText(text) {
+  let record;
+  try {
+    record = JSON.parse(text);
+  } catch {
+    return { state: "unknown" };
+  }
+  if (!record || !Number.isInteger(record.pid) || typeof record.lstart !== "string" || !record.lstart) return { state: "unknown" };
+  const now = processStart(record.pid);
+  if (now.state === "unknown") return { state: "unknown", pid: record.pid };
+  if (now.state === "gone" || now.start !== record.lstart) return { state: "gone", pid: record.pid };
+  return { state: "alive", pid: record.pid, lstart: record.lstart };
+}
+
+/**
  * A recorded process: `alive` (same pid, same start), `gone`, or `unknown`. With `root`, the
  * record must be a checked path under it (no symlinked components): a record reached through a
  * link may belong to another test home, so it is `unknown`, never signalled.
@@ -188,17 +231,7 @@ function recordState(file, root) {
   } catch (error) {
     return { state: error && error.code === "ENOENT" ? "gone" : "unknown" };
   }
-  let record;
-  try {
-    record = JSON.parse(text);
-  } catch {
-    return { state: "unknown" };
-  }
-  if (!record || !Number.isInteger(record.pid) || typeof record.lstart !== "string" || !record.lstart) return { state: "unknown" };
-  const now = processStart(record.pid);
-  if (now.state === "unknown") return { state: "unknown", pid: record.pid };
-  if (now.state === "gone" || now.start !== record.lstart) return { state: "gone", pid: record.pid };
-  return { state: "alive", pid: record.pid };
+  return stateOfRecordText(text);
 }
 
 /**
@@ -212,25 +245,83 @@ function writeRecord(root, file, pid, role, { exclusive = false } = {}) {
 }
 
 /**
- * Claims `file` for process `pid`: creates the record exclusively, so of two claims at once only
- * one succeeds. A record whose process is gone is replaced; a live or unknown one is refused.
- * Returns "claimed", or "held" when `pid` already holds it.
+ * Removes the record at `file` only while it still holds `text`, the record of a process that is
+ * gone. A guard named after that record, created exclusively, lets one process do it: others that
+ * found the same stale record skip it, and a record written there meanwhile (a new claim, a reused
+ * pid's record) is never removed. Returns true when the file no longer holds the stale record.
+ * `hooks` lets tests interleave other claims at the points that matter.
  */
-function claimRecord(root, file, pid, role) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+function removeStaleRecord(root, file, text, hooks = {}) {
+  const guard = `${file}.reclaim-${crypto.createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+  try {
+    safeOps(root).write(guard, `${process.pid}\n`, { flag: "wx" });
+  } catch (error) {
+    if (error && error.code === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    if (hooks.guarded) hooks.guarded();
+    let current;
+    try {
+      current = fs.readFileSync(safeTarget(root, file), "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") return true;
+      throw error;
+    }
+    if (current !== text) return false;
+    fs.rmSync(safeTarget(root, file));
+    return true;
+  } finally {
+    fs.rmSync(safeTarget(root, guard), { force: true });
+  }
+}
+
+/**
+ * Claims `file` for process `pid`: creates the record exclusively, so of two claims at once only
+ * one succeeds. A record whose process is gone is removed through removeStaleRecord (never a
+ * claim made meanwhile) and the claim tried again; a live or unknown one is refused. Returns
+ * "claimed", or "held" when `pid` already holds it. Throws ClaimRefusal when it cannot claim.
+ */
+function claimRecord(root, file, pid, role, hooks = {}) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       writeRecord(root, file, pid, role, { exclusive: true });
       return "claimed";
     } catch (error) {
       if (!error || error.code !== "EEXIST") throw error;
     }
-    const holder = recordState(file, root);
+    let text;
+    try {
+      text = fs.readFileSync(safeTarget(root, file), "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") continue;
+      throw error;
+    }
+    const holder = stateOfRecordText(text);
     if (holder.state === "alive" && holder.pid === pid) return "held";
-    if (holder.state === "alive") throw new HarnessRefusal(`held by process ${holder.pid} (${file})`);
-    if (holder.state === "unknown") throw new HarnessRefusal(`cannot check the process recorded in ${file}`);
-    safeOps(root).remove(file);
+    if (holder.state === "alive") throw new ClaimRefusal(`held by process ${holder.pid} (${file})`);
+    if (holder.state === "unknown") throw new ClaimRefusal(`cannot check the process recorded in ${file}`);
+    if (hooks.judgedStale) hooks.judgedStale();
+    removeStaleRecord(root, file, text, hooks);
   }
-  throw new HarnessRefusal(`cannot claim ${file}`);
+  throw new ClaimRefusal(`another process is claiming ${file}, or a removal of its stale record did not finish (${file}.reclaim-*)`);
+}
+
+/**
+ * Releases a claim: removes `file` only while it is still the record of `pid`, this same process
+ * (pid and start time). A record someone else holds now is left alone.
+ */
+function releaseRecord(root, file, pid) {
+  let text;
+  try {
+    text = fs.readFileSync(safeTarget(root, file), "utf8");
+  } catch {
+    return false;
+  }
+  const holder = stateOfRecordText(text);
+  if (holder.state !== "alive" || holder.pid !== pid) return false;
+  safeOps(root).remove(file);
+  return true;
 }
 
 /**
@@ -250,15 +341,25 @@ function scanRecords(root, dir, { clean = false } = {}) {
   const records = [];
   for (const name of names.filter((entry) => entry.endsWith(".json")).sort()) {
     const file = path.join(dir, name);
-    const state = recordState(file, root);
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") continue;
+      records.push({ state: "unknown", file });
+      continue;
+    }
+    const state = stateOfRecordText(text);
     if (state.state === "gone" && clean) {
       try {
-        safeOps(root).remove(file);
-        continue;
+        // Only that stale record: a record a reused pid wrote there meanwhile stays.
+        if (removeStaleRecord(root, file, text)) continue;
       } catch {
-        records.push({ state: "unknown", file });
-        continue;
+        // Reported below.
       }
+      const now = recordState(file, root);
+      records.push({ state: now.state === "gone" ? "unknown" : now.state, ...(now.pid !== undefined ? { pid: now.pid } : {}), file });
+      continue;
     }
     records.push({ state: state.state, ...(state.pid !== undefined ? { pid: state.pid } : {}), file });
   }
@@ -308,18 +409,20 @@ function harnessContext(fakeFile) {
     writable: (target) => guarded(() => ops.target(target)),
     mkdir: (dir) => guarded(() => ops.mkdir(dir)),
     write: (file, data, options) => guarded(() => ops.write(file, data, options)),
-    /** An exclusive create that reports, instead of refusing, a file that already exists. */
-    create: (file, data) => {
+    /** Claims `file` for this process (see claimRecord): false when another process holds it. */
+    claim(file, role) {
       try {
-        ops.write(file, data, { flag: "wx" });
+        claimRecord(testHome, file, process.pid, role);
         return true;
       } catch (error) {
-        if (error && error.code === "EEXIST") return false;
+        if (error instanceof ClaimRefusal) return false;
         return guarded(() => {
           throw error;
         });
       }
     },
+    /** Releases a claim of this process; leaves a record someone else holds now. */
+    release: (file) => guarded(() => releaseRecord(testHome, file, process.pid)),
     append: (file, data) => guarded(() => ops.append(file, data)),
     remove: (target) => guarded(() => ops.remove(target)),
     /** Records this process (pid and start time) for stop.sh; refuses to run when it cannot. */
@@ -328,7 +431,7 @@ function harnessContext(fakeFile) {
       guarded(() => writeRecord(testHome, file, process.pid, role));
       process.on("exit", () => {
         try {
-          ops.remove(file);
+          releaseRecord(testHome, file, process.pid);
         } catch {
           // Left for stop.sh, which tells a gone process from a running one.
         }
@@ -347,9 +450,13 @@ function gitEnv() {
 }
 
 module.exports = {
+  ClaimRefusal,
   HarnessRefusal,
   canonical,
   claimRecord,
+  readOwnedFile,
+  releaseRecord,
+  removeStaleRecord,
   gitEnv,
   harnessContext,
   isInside,

@@ -21,7 +21,7 @@ import path from "node:path";
 import { chromium } from "playwright";
 
 // The harness's guards: checked writes anchored to the test home, and process records.
-const { claimRecord, normalizePort, recordState, safeOps } = createRequire(import.meta.url)("./fake/harness.cjs");
+const { claimRecord, normalizePort, recordState, releaseRecord, safeOps } = createRequire(import.meta.url)("./fake/harness.cjs");
 
 const env = process.env;
 const TEST_HOME = fs.realpathSync(required("PASEO_TEST_HOME"));
@@ -611,9 +611,10 @@ function registerCapture() {
   }
   process.on("exit", () => {
     try {
-      if (JSON.parse(fs.readFileSync(CAPTURE_FILE, "utf8")).pid === process.pid) safeOps(TEST_HOME).remove(CAPTURE_FILE);
+      // Only while it is still this capture's own record.
+      releaseRecord(TEST_HOME, CAPTURE_FILE, process.pid);
     } catch {
-      // Already gone, or left for stop.sh, which tells a gone process from a running one.
+      // Left for stop.sh, which tells a gone process from a running one.
     }
   });
 }

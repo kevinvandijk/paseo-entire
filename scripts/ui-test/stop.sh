@@ -35,15 +35,24 @@ stop_record() {
 # The capture first, so it starts nothing new. Playwright closes its browser on SIGTERM.
 if [ -e "$CAPTURE_FILE" ]; then
   stop_record "$CAPTURE_FILE" "screenshot capture" 20
-  [ "$(capture_state)" != "gone" ] || helper remove-inside "$TEST_HOME" "$CAPTURE_FILE" || true
+  # Only while it is still the record of a process that is gone: a new capture's claim stays.
+  helper proc-remove-stale "$TEST_HOME" "$CAPTURE_FILE" >/dev/null 2>&1 || true
 fi
 
 # Only a verified state goes on: a daemon that cannot be checked is never reported as stopped.
+# The signal goes to the process daemon-state verified (its pid file is a plain file of the test
+# home, and its listener on the test port is it or its child and answers with the test home's
+# server id), checked again right before; paseo is never asked to read the pid file for a stop.
 # The wait is on that state too, not on the bare pid.
 daemon="$(test_daemon_state)"
 case "$daemon" in
   running\ *)
-    ptest daemon stop --timeout 30 || true
+    status=0
+    helper daemon-signal "$TEST_HOME" "$TEST_PORT" TERM >/dev/null || status=$?
+    case "$status" in
+      0 | 1) ;;
+      *) die "$(unknown_daemon_message "$(test_daemon_state)")" ;;
+    esac
     for _ in $(seq 1 160); do
       daemon="$(test_daemon_state)"
       [ "$daemon" = "stopped" ] && break

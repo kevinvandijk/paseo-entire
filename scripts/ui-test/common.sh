@@ -71,6 +71,9 @@ SYSTEM_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 require_owned_home() {
   helper marker-check "$TEST_HOME" >/dev/null || die "refusing to touch $TEST_HOME"
+  # A pid file that is a symlink or a hard link could point paseo, or a stop, at another daemon
+  # (the regular one): nothing goes on until it is a plain file of this test home.
+  helper pidfile-check "$TEST_HOME" >/dev/null || die "refusing $TEST_HOME/paseo.pid: it is not a regular file of the test home; check what it points to and remove it"
 }
 
 # The PATH the test daemon gets. In fake mode the fake entire comes first, so the plugin's

@@ -21,7 +21,8 @@ require_owned_home
 START_LOCK="$RUN_DIR/start.lock.json"
 helper safe-mkdir "$TEST_HOME" "$RUN_DIR" || die "cannot create $RUN_DIR safely"
 claim="$(helper proc-claim "$TEST_HOME" "$START_LOCK" "$$" "start.sh" 2>&1)" || die "another start is running for $TEST_HOME: ${claim#ui-test: }"
-trap 'helper remove-inside "$TEST_HOME" "$START_LOCK" >/dev/null 2>&1 || true' EXIT
+# Released only while it is still this start's own claim.
+trap 'helper proc-release "$TEST_HOME" "$START_LOCK" "$$" >/dev/null 2>&1 || true' EXIT
 
 # Fake mode only works with the fake Entire CLI first on PATH: without it, the lookup would go
 # on to a real Entire CLI further down the daemon's PATH.

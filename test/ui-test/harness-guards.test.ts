@@ -39,6 +39,63 @@ function helper(...args: string[]) {
   return spawnSync(process.execPath, [HELPER, ...args], { encoding: "utf8" });
 }
 
+/** The helper, asynchronously: needed when a server in this process must answer its probe. */
+function helperAsync(...args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = execFile(process.execPath, [HELPER, ...args], { encoding: "utf8" }, (error, stdout, stderr) =>
+      resolve({ status: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout, stderr }),
+    );
+    child.stdin?.end();
+  });
+}
+
+/** A process's start time as ps prints it (UTC), in milliseconds. */
+function psStartMs(pid: number): number {
+  const start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+    encoding: "utf8",
+    env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+  }).trim();
+  return Date.parse(`${start} UTC`);
+}
+
+/** A free loopback port (released again, so a test can listen on it). */
+async function freeLoopbackPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+/** Code for a node process that answers /api/status with `serverId` on 127.0.0.1:<port>, then prints "ready". */
+function listenerCode(port: number, serverId: string) {
+  return `require("node:http").createServer((q, r) => r.end(JSON.stringify({ serverId: ${JSON.stringify(serverId)} }))).listen(${port}, "127.0.0.1", () => console.log("ready"));`;
+}
+
+/** Waits for a child process to print "ready". */
+function ready(child: ReturnType<typeof spawn>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (chunk.toString().includes("ready")) resolve();
+    });
+    child.once("exit", () => reject(new Error("the process exited before it was ready")));
+  });
+}
+
+/** A process started through a shell that exits at once, so init reaps it (not this test). */
+function detachedSleep(): number {
+  return Number(spawnSync("/bin/sh", ["-c", "sleep 60 >/dev/null 2>&1 & echo $!"], { encoding: "utf8" }).stdout.trim());
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Sources common.sh with a temporary HOME and a stub `paseo`, then prints the test home. */
 function common(env: Record<string, string>) {
   const bin = path.join(root, "bin");
@@ -321,14 +378,14 @@ describe("the fakes", () => {
     });
 
     it("refuses a second round while one runs, keeping its marker", () => {
-      const { gate, lock } = gateHome();
-      mkdirSync(path.dirname(lock), { recursive: true });
+      const { testHome, gate, lock } = gateHome();
       // A round held by a live process (this test).
-      writeFileSync(lock, String(process.pid));
+      expect(helper("proc-write", testHome, lock, String(process.pid), "review-gate round").status).toBe(0);
+      const held = readFileSync(lock, "utf8");
       const second = gate("run");
       expect(second.status).toBe(1);
       expect(second.stderr).toMatch(/already running/);
-      expect(readFileSync(lock, "utf8")).toBe(String(process.pid));
+      expect(readFileSync(lock, "utf8")).toBe(held);
     });
 
     it("ends a round whose fake Entire cannot start as failed, with its marker cleared", () => {
@@ -399,12 +456,22 @@ describe("the test daemon's state", () => {
     writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: dead, startedAt: new Date().toISOString() }));
   }
 
-  it("is running only for a live process whose start time matches the pid file", async () => {
+  it("is running only for a live process whose start time matches the pid file, proven by its listener", async () => {
     const testHome = testHomeWithMarker();
     const port = await freePort();
     configure(testHome, port);
+    writeFileSync(path.join(testHome, "server-id"), "srv_test");
     writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: ownStartIso() }));
-    expect(await state(testHome, port)).toBe(`running ${process.pid}`);
+    // Alive and started in time, but nothing proves it is the test daemon: unknown, never running.
+    expect(await state(testHome, port)).toMatch(new RegExp(`^unknown process ${process.pid} .*is alive, but nothing listens`));
+    // A child of that process listens on the test port and answers with the test home's server id.
+    const listener = spawn(process.execPath, ["-e", listenerCode(port, "srv_test")], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      await ready(listener);
+      expect(await state(testHome, port)).toBe(`running ${process.pid}`);
+    } finally {
+      listener.kill("SIGKILL");
+    }
   });
 
   it("is stopped only for a refused connection on the configured port, or an answer from another server", async () => {
@@ -794,19 +861,23 @@ describe("review round 6 guards", () => {
   it("count a live daemon as running when it took its pid lock later than it started", async () => {
     const testHome = path.join(root, "test-home");
     expect(helper("marker-write", testHome).status).toBe(0);
-    writeFileSync(path.join(testHome, "config.json"), JSON.stringify({ version: 1, daemon: { listen: "127.0.0.1:6899" } }));
-    const start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], {
-      encoding: "utf8",
-      env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
-    }).trim();
-    const startedMs = Date.parse(`${start} UTC`);
-    const daemonState = () => helper("daemon-state", testHome, "6899").stdout.trim();
-    // The lock was taken a minute after the process started (a slow start-up).
-    writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: new Date(startedMs + 60_000).toISOString() }));
-    expect(daemonState()).toBe(`running ${process.pid}`);
-    // A process with that pid that started after the lock was taken cannot be the one that took it.
-    writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: new Date(startedMs - 60_000).toISOString() }));
-    expect(daemonState()).not.toBe(`running ${process.pid}`);
+    const port = await freeLoopbackPort();
+    writeFileSync(path.join(testHome, "config.json"), JSON.stringify({ version: 1, daemon: { listen: `127.0.0.1:${port}` } }));
+    writeFileSync(path.join(testHome, "server-id"), "srv_test");
+    const startedMs = psStartMs(process.pid);
+    const listener = spawn(process.execPath, ["-e", listenerCode(port, "srv_test")], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      await ready(listener);
+      const daemonState = async () => (await helperAsync("daemon-state", testHome, String(port))).stdout.trim();
+      // The lock was taken a minute after the process started (a slow start-up).
+      writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: new Date(startedMs + 60_000).toISOString() }));
+      expect(await daemonState()).toBe(`running ${process.pid}`);
+      // A process with that pid that started after the lock was taken cannot be the one that took it.
+      writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: new Date(startedMs - 60_000).toISOString() }));
+      expect(await daemonState()).not.toBe(`running ${process.pid}`);
+    } finally {
+      listener.kill("SIGKILL");
+    }
   });
 
   it("never read or signal a record reached through a symlinked folder", () => {
@@ -883,5 +954,198 @@ describe("review round 6 guards", () => {
       encoding: "utf8",
     });
     expect(pick.stdout.trim()).toBe("w1");
+  });
+});
+
+describe("the daemon pid file and the stop signal", () => {
+  /** A test home on a free port with a server id, as start.sh leaves it. */
+  async function daemonHome() {
+    const testHome = path.join(root, "test-home");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    const port = await freeLoopbackPort();
+    writeFileSync(path.join(testHome, "config.json"), JSON.stringify({ version: 1, daemon: { listen: `127.0.0.1:${port}` } }));
+    writeFileSync(path.join(testHome, "server-id"), "srv_test");
+    return { testHome, port };
+  }
+
+  it("never follow a pid file that is a symlink or a hard link, and never signal through one", async () => {
+    const { testHome, port } = await daemonHome();
+    const victim = detachedSleep();
+    try {
+      // Another daemon's pid file (the regular one's, say), naming a live process.
+      const elsewhere = path.join(root, "regular-home");
+      mkdirSync(elsewhere, { recursive: true });
+      const foreign = path.join(elsewhere, "paseo.pid");
+      writeFileSync(foreign, JSON.stringify({ pid: victim, startedAt: new Date(psStartMs(victim) + 500).toISOString() }));
+      symlinkSync(foreign, path.join(testHome, "paseo.pid"));
+      expect((await helperAsync("daemon-state", testHome, String(port))).stdout).toMatch(/^unknown .*paseo\.pid cannot be opened safely/);
+      expect(helper("pidfile-check", testHome).status).not.toBe(0);
+      expect((await helperAsync("daemon-signal", testHome, String(port), "TERM")).status).toBe(2);
+      expect(alive(victim)).toBe(true);
+
+      rmSync(path.join(testHome, "paseo.pid"));
+      linkSync(foreign, path.join(testHome, "paseo.pid"));
+      expect((await helperAsync("daemon-state", testHome, String(port))).stdout).toMatch(/^unknown .*not a regular file with a single link/);
+      expect((await helperAsync("daemon-signal", testHome, String(port), "TERM")).status).toBe(2);
+      expect(alive(victim)).toBe(true);
+    } finally {
+      process.kill(victim, "SIGKILL");
+    }
+  });
+
+  it("never take a process that started after the lock for the daemon (a reused pid)", async () => {
+    const { testHome, port } = await daemonHome();
+    const reused = detachedSleep();
+    try {
+      // The lock was stamped 1.5 s before this process started: the old 2 s slack accepted it.
+      writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: reused, startedAt: new Date(psStartMs(reused) - 1_500).toISOString() }));
+      expect((await helperAsync("daemon-state", testHome, String(port))).stdout.trim()).toBe("stopped");
+      expect((await helperAsync("daemon-signal", testHome, String(port), "TERM")).status).toBe(1);
+      expect(alive(reused)).toBe(true);
+    } finally {
+      process.kill(reused, "SIGKILL");
+    }
+  });
+
+  it("leave a start in the lock's own second unknown unless the listener proves it", async () => {
+    const { testHome, port } = await daemonHome();
+    const startedMs = psStartMs(process.pid);
+    writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: new Date(startedMs + 300).toISOString() }));
+    expect((await helperAsync("daemon-state", testHome, String(port))).stdout).toMatch(/^unknown /);
+    // A listener that is not this process's child does not prove it either.
+    const stranger = spawnSync("/bin/sh", ["-c", `"${process.execPath}" -e '${listenerCode(port, "srv_test")}' >/dev/null 2>&1 & echo $!`], { encoding: "utf8" });
+    const strangerPid = Number(stranger.stdout.trim());
+    try {
+      const answers = async () => fetch(`http://127.0.0.1:${port}/api/status`).then(() => true, () => false);
+      for (let attempt = 0; attempt < 50 && !(await answers()); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await answers()).toBe(true);
+      expect((await helperAsync("daemon-state", testHome, String(port))).stdout).toMatch(/^unknown .*neither \d+ nor its child/);
+    } finally {
+      process.kill(strangerPid, "SIGKILL");
+    }
+  });
+
+  it("refuse a pid file that names another listener or server", async () => {
+    const { testHome, port } = await daemonHome();
+    const pidFile = path.join(testHome, "paseo.pid");
+    const startedAt = new Date(psStartMs(process.pid) + 500).toISOString();
+    writeFileSync(pidFile, JSON.stringify({ pid: process.pid, startedAt, listen: "127.0.0.1:6767", serverId: "srv_test" }));
+    expect((await helperAsync("daemon-state", testHome, String(port))).stdout).toMatch(/names the listener "127\.0\.0\.1:6767"/);
+    writeFileSync(pidFile, JSON.stringify({ pid: process.pid, startedAt, listen: `127.0.0.1:${port}`, serverId: "srv_regular" }));
+    expect((await helperAsync("daemon-state", testHome, String(port))).stdout).toMatch(/names server "srv_regular"/);
+  });
+
+  it("signal the verified daemon itself, a supervisor whose worker listens", async () => {
+    const { testHome, port } = await daemonHome();
+    const supervisorCode = `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(listenerCode(port, "srv_test"))}], { stdio: ["ignore", "inherit", "ignore"] }); process.on("SIGTERM", () => { c.kill("SIGKILL"); process.exit(0); });`;
+    const supervisor = spawn(process.execPath, ["-e", supervisorCode], { stdio: ["ignore", "pipe", "ignore"] });
+    const exited = new Promise((resolve) => supervisor.once("exit", resolve));
+    try {
+      await ready(supervisor);
+      const pid = supervisor.pid as number;
+      writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid, startedAt: new Date(psStartMs(pid) + 500).toISOString(), listen: `127.0.0.1:${port}`, serverId: "srv_test" }));
+      expect((await helperAsync("daemon-state", testHome, String(port))).stdout.trim()).toBe(`running ${pid}`);
+      const signalled = await helperAsync("daemon-signal", testHome, String(port), "TERM");
+      expect(signalled.stdout.trim()).toBe(`signalled ${pid}`);
+      await exited;
+    } finally {
+      supervisor.kill("SIGKILL");
+    }
+  });
+
+  it("make stop.sh refuse a linked pid file before anything runs", () => {
+    const testHome = path.join(root, "test-home");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    const victim = detachedSleep();
+    try {
+      const foreign = path.join(root, "regular-paseo.pid");
+      writeFileSync(foreign, JSON.stringify({ pid: victim, startedAt: new Date(psStartMs(victim) + 500).toISOString() }));
+      symlinkSync(foreign, path.join(testHome, "paseo.pid"));
+      const bin = path.join(root, "bin");
+      mkdirSync(bin, { recursive: true });
+      const log = path.join(root, "paseo-calls.log");
+      writeFileSync(path.join(bin, "paseo"), `#!/bin/sh\necho "$@" >> '${log}'\nexit 0\n`);
+      chmodSync(path.join(bin, "paseo"), 0o755);
+      const env = { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, PASEO_TEST_HOME: testHome };
+      const result = spawnSync("/bin/bash", [path.join(HARNESS, "stop.sh")], { encoding: "utf8", env, timeout: 60_000 });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(/paseo\.pid: it is not a regular file of the test home/);
+      expect(existsSync(log)).toBe(false);
+      expect(alive(victim)).toBe(true);
+    } finally {
+      process.kill(victim, "SIGKILL");
+    }
+  });
+});
+
+describe("claims with a stale holder", () => {
+  const harness = () => createRequire(__filename)(path.join(HARNESS, "fake", "harness.cjs"));
+
+  /** A claim file holding the record of a process that is gone. */
+  function staleClaim(): string {
+    const file = path.join(root, "run", "start.lock.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ pid: spawnSync("/usr/bin/true").pid, lstart: "Thu Jan  1 00:00:00 1970", role: "start.sh" }));
+    return file;
+  }
+
+  it("never remove a claim made while another claimer was deciding the old one was stale", () => {
+    const h = harness();
+    const file = staleClaim();
+    const other = detachedSleep();
+    try {
+      // A finds the stale record; before it acts, B takes the claim over.
+      expect(() =>
+        h.claimRecord(root, file, process.pid, "a", {
+          judgedStale: () => expect(h.claimRecord(root, file, other, "b")).toBe("claimed"),
+        }),
+      ).toThrow(new RegExp(`held by process ${other}`));
+      expect(JSON.parse(readFileSync(file, "utf8")).pid).toBe(other);
+    } finally {
+      process.kill(other, "SIGKILL");
+    }
+  });
+
+  it("let only the claimer holding the removal guard take a stale claim over", () => {
+    const h = harness();
+    const file = staleClaim();
+    const other = detachedSleep();
+    try {
+      // While A holds the guard for that stale record, B gets nowhere; A then claims.
+      expect(
+        h.claimRecord(root, file, process.pid, "a", {
+          guarded: () => expect(() => h.claimRecord(root, file, other, "b")).toThrow(/another process is claiming/),
+        }),
+      ).toBe("claimed");
+      expect(JSON.parse(readFileSync(file, "utf8")).pid).toBe(process.pid);
+      expect(readdirSync(path.dirname(file)).filter((name) => name.includes(".reclaim-"))).toEqual([]);
+    } finally {
+      process.kill(other, "SIGKILL");
+    }
+  });
+
+  it("release only a claim that is still the releaser's own", () => {
+    const h = harness();
+    const file = path.join(root, "run", "capture.json");
+    expect(h.claimRecord(root, file, process.pid, "capture")).toBe("claimed");
+    expect(helper("proc-release", root, file, "999999").stdout.trim()).toBe("kept");
+    expect(existsSync(file)).toBe(true);
+    expect(h.releaseRecord(root, file, process.pid)).toBe(true);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("give a stale claim to exactly one of many processes racing for it", async () => {
+    const file = staleClaim();
+    const pids = Array.from({ length: 8 }, detachedSleep);
+    try {
+      const results = await Promise.all(pids.map((pid) => helperAsync("proc-claim", root, file, String(pid), "start.sh")));
+      const winners = results.filter((result) => result.status === 0 && result.stdout.trim() === "claimed");
+      expect(winners).toHaveLength(1);
+      const holder = JSON.parse(readFileSync(file, "utf8")).pid;
+      expect(pids).toContain(holder);
+      expect(readdirSync(path.dirname(file)).filter((name) => name.includes(".reclaim-"))).toEqual([]);
+    } finally {
+      for (const pid of pids) process.kill(pid, "SIGKILL");
+    }
   });
 });

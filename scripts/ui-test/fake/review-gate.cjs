@@ -12,7 +12,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const FAKE_DIR = path.dirname(path.dirname(fs.realpathSync(__filename)));
-const { harnessContext, gitEnv, processStart } = require(path.join(FAKE_DIR, "lib", "harness.cjs"));
+const { harnessContext, gitEnv } = require(path.join(FAKE_DIR, "lib", "harness.cjs"));
 const harness = harnessContext(__filename);
 const cwd = harness.checkout(process.cwd());
 
@@ -33,26 +33,6 @@ function readState() {
   }
 }
 
-/**
- * Takes the round marker for this run, created exclusively: a second run while one is going is
- * refused instead of replacing the first one's marker. A marker left by a run that is gone is
- * replaced.
- */
-function claimRound() {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (harness.create(lockFile, String(process.pid))) return true;
-    let holder;
-    try {
-      holder = Number(fs.readFileSync(lockFile, "utf8").trim());
-    } catch {
-      continue;
-    }
-    if (!Number.isInteger(holder) || holder <= 0 || processStart(holder).state !== "gone") return false;
-    harness.remove(lockFile);
-  }
-  return false;
-}
-
 const [command] = process.argv.slice(2);
 if (command === "status") {
   const state = readState();
@@ -71,8 +51,10 @@ if (command === "status") {
   );
 } else if (command === "run") {
   harness.register("review-gate run");
-  if (!claimRound()) {
-    process.stderr.write("review-gate: a round is already running in this checkout\n");
+  // The round marker is this run's claim (pid and start time), created exclusively: a second run
+  // while one is going is refused, and a marker left by a run that is gone is taken over safely.
+  if (!harness.claim(lockFile, "review-gate round")) {
+    process.stderr.write("review-gate: a round is already running in this checkout, or its marker cannot be checked\n");
     process.exit(1);
   }
   const child = spawn(path.join(FAKE_DIR, "bin", "entire"), ["review"], { cwd, stdio: "inherit" });
@@ -84,11 +66,7 @@ if (command === "status") {
     // round's result as this one's. Only this run's own marker is removed.
     const state = readState();
     harness.write(stateFile, JSON.stringify({ rounds: (state.rounds ?? 0) + 1, passed: code === 0, finishedAt: new Date().toISOString() }));
-    try {
-      if (fs.readFileSync(lockFile, "utf8").trim() === String(process.pid)) harness.remove(lockFile);
-    } catch {
-      // Already gone.
-    }
+    harness.release(lockFile);
     process.exit(code);
   };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {

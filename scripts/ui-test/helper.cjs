@@ -24,6 +24,13 @@
 //                                          not a checked path under <root> is "unknown"
 //   proc-signal <root> <file> <signal>     signals the recorded process after checking, right before,
 //                                          that it is still the same one (exit 1 gone, 2 unknown)
+//   proc-release <root> <file> <pid>       removes the claim only while it is still <pid>'s
+//   proc-remove-stale <root> <file>        removes the record only while it is still of a gone process
+//   pidfile-check <home>                   fails when <home>/paseo.pid exists but is not a regular file
+//                                          with a single link (a symlink, a hard link, a folder)
+//   daemon-signal <home> <port> <signal>   signals the test daemon only when daemon-state verifies it
+//                                          as running, rechecking its start right before (exit 1
+//                                          stopped, 2 unknown)
 //   proc-scan <root> <dir> [--clean]       one "<alive <pid>|gone|unknown> <file>" line per record; exits
 //                                          2 with "failed <reason>" when <dir> cannot be listed. With
 //                                          --clean, records of processes that are gone are deleted
@@ -35,12 +42,16 @@
 //   listen <config.json>                   prints daemon.listen from a Paseo config
 //   identity <port> <home>                 succeeds when 127.0.0.1:<port> is the daemon of <home>
 
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
   HarnessRefusal,
   canonical,
   claimRecord,
+  readOwnedFile,
+  releaseRecord,
+  removeStaleRecord,
   isInside,
   normalizePort,
   processStart,
@@ -94,87 +105,215 @@ function configuredListener(home) {
   return { host: "127.0.0.1", port };
 }
 
-/**
- * Whether anything answers on the test home's configured listener as its daemon. Counts toward
- * "stopped" only: a refused connection, or an answer naming another server id. Everything else is
- * "unknown": an answer naming this daemon, an answer that cannot be read (malformed JSON, no
- * server id, a body that times out), a test home without a readable server id when something
- * answers, or a connection that fails in another way.
- */
-async function probeTestDaemon(home, requestedPort) {
-  const requested = normalizePort(requestedPort);
-  if (!requested || requested === 6767) return `unknown no valid test daemon port to check (${requestedPort ?? "none"})`;
-  const listener = configuredListener(home);
-  if (listener.reason) return `unknown ${listener.reason}`;
-  if (listener.port !== requested) {
-    return `unknown the test home is configured for 127.0.0.1:${listener.port}, but port ${requested} was requested`;
-  }
-  let expected;
+/** The test home's server id, read only from a regular single-link file in it. */
+function expectedServerId(home) {
+  const read = readOwnedFile(home, path.join(home, "server-id"));
+  if (read.reason) return { reason: read.reason };
+  return { id: read.missing ? undefined : read.text.trim() || undefined };
+}
+
+/** What 127.0.0.1:<port> answers at /api/status: { serverId }, { refused } or { reason }. */
+async function askListener(port) {
+  const where = `127.0.0.1:${port}`;
   try {
-    expected = fs.readFileSync(path.join(home, "server-id"), "utf8").trim() || undefined;
-  } catch (error) {
-    if (!error || error.code !== "ENOENT") return `unknown cannot read ${path.join(home, "server-id")}`;
-  }
-  const where = `127.0.0.1:${listener.port}`;
-  let status;
-  try {
-    // The signal bounds the whole exchange, the body included.
-    // A redirect is not an answer from the configured listener: it fails, and so is unknown.
+    // The signal bounds the whole exchange, the body included. A redirect is not an answer from
+    // the configured listener: it fails, and so is a reason, never "refused".
     const response = await fetch(`http://${where}/api/status`, { signal: AbortSignal.timeout(3_000), redirect: "error" });
-    status = JSON.parse(await response.text());
+    const status = JSON.parse(await response.text());
+    const serverId = status && typeof status === "object" ? status.serverId : undefined;
+    if (typeof serverId !== "string" || !serverId) return { reason: `${where} answered without a server id` };
+    return { serverId };
   } catch (error) {
     const code = error && error.cause && error.cause.code;
-    if (code === "ECONNREFUSED") return "stopped";
-    if (error instanceof SyntaxError) return `unknown ${where} answered with something that is not JSON`;
-    return `unknown cannot check ${where} (${code || (error && error.name) || "no answer"})`;
+    if (code === "ECONNREFUSED") return { refused: true };
+    if (error instanceof SyntaxError) return { reason: `${where} answered with something that is not JSON` };
+    return { reason: `cannot check ${where} (${code || (error && error.name) || "no answer"})` };
   }
-  const serverId = status && typeof status === "object" ? status.serverId : undefined;
-  if (typeof serverId !== "string" || !serverId) return `unknown ${where} answered without a server id`;
-  if (!expected) return `unknown ${where} answers as server ${serverId}, and the test home has no server id to compare with`;
-  if (serverId === expected) return `unknown ${where} answers as this test daemon, but its pid file does not match a live process`;
+}
+
+/** Pids with a socket listening on 127.0.0.1:<port>, from /proc (Linux without lsof). */
+function procListenerPids(port) {
+  const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+  const inodes = new Set();
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text;
+    try {
+      text = fs.readFileSync(table, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n").slice(1)) {
+      const columns = line.trim().split(/\s+/);
+      if (columns.length < 10 || columns[3] !== "0A") continue;
+      const [address, localPort] = columns[1].split(":");
+      if (localPort !== hexPort) continue;
+      if (address !== "0100007F" && address !== "0000000000000000FFFF00000100007F") continue;
+      inodes.add(columns[9]);
+    }
+  }
+  if (inodes.size === 0) return { pids: [] };
+  const pids = [];
+  for (const entry of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    let fds;
+    try {
+      fds = fs.readdirSync(`/proc/${entry}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      let link;
+      try {
+        link = fs.readlinkSync(`/proc/${entry}/fd/${fd}`);
+      } catch {
+        continue;
+      }
+      const match = /^socket:\[(\d+)\]$/.exec(link);
+      if (match && inodes.has(match[1])) {
+        pids.push(Number(entry));
+        break;
+      }
+    }
+  }
+  // A listening socket no visible process holds: not something this check can vouch for.
+  return pids.length > 0 ? { pids } : { reason: `cannot tell which process listens on 127.0.0.1:${port}` };
+}
+
+/** Pids listening on 127.0.0.1:<port>: { pids } (empty when none), or { reason } when unknown. */
+function listenerPids(port) {
+  for (const lsof of ["/usr/sbin/lsof", "/usr/bin/lsof"]) {
+    if (!fs.existsSync(lsof)) continue;
+    const result = spawnSync(lsof, ["-nP", `-iTCP@127.0.0.1:${port}`, "-sTCP:LISTEN", "-t"], {
+      encoding: "utf8",
+      env: { PATH: "/usr/sbin:/usr/bin:/bin", LC_ALL: "C" },
+      timeout: 5_000,
+      killSignal: "SIGKILL",
+    });
+    if (!result || result.error || result.signal) return { reason: "lsof could not check the listener" };
+    const pids = String(result.stdout || "")
+      .trim()
+      .split(/\s+/)
+      .filter((value) => /^\d+$/.test(value))
+      .map(Number);
+    if (result.status === 0 && pids.length > 0) return { pids };
+    if (result.status === 1 && pids.length === 0) return { pids: [] };
+    return { reason: "lsof could not check the listener" };
+  }
+  if (process.platform === "linux") return procListenerPids(port);
+  return { reason: "no way to tell which process listens (lsof is missing)" };
+}
+
+/** The parent pid of `pid`, or undefined. */
+function parentPid(pid) {
+  const result = spawnSync("/bin/ps", ["-o", "ppid=", "-p", String(pid)], {
+    encoding: "utf8",
+    env: { PATH: "/bin:/usr/bin", LC_ALL: "C" },
+    timeout: 5_000,
+    killSignal: "SIGKILL",
+  });
+  if (!result || result.error || result.signal || result.status !== 0) return undefined;
+  const value = String(result.stdout || "").trim();
+  return /^\d+$/.test(value) ? Number(value) : undefined;
+}
+
+/**
+ * Proof that `pid` is the test daemon: whatever listens on 127.0.0.1:<port> is that process or its
+ * child (Paseo's supervisor writes the pid file; its worker listens), and answers with the test
+ * home's server id. Returns true, or why it is not proven.
+ */
+async function confirmIdentity(pid, port, expected) {
+  if (!expected) return "the test home has no server id to confirm it with";
+  const listening = listenerPids(port);
+  if (listening.reason) return listening.reason;
+  if (listening.pids.length === 0) return `nothing listens on 127.0.0.1:${port}`;
+  for (const listener of listening.pids) {
+    if (listener !== pid && parentPid(listener) !== pid) {
+      return `127.0.0.1:${port} is held by process ${listener}, which is neither ${pid} nor its child`;
+    }
+  }
+  const answer = await askListener(port);
+  if (answer.serverId !== expected) return `127.0.0.1:${port} does not answer as this test daemon`;
+  return true;
+}
+
+/**
+ * Whether anything answers on the configured listener as the test home's daemon, when no live
+ * daemon process backs the pid file. Counts toward "stopped" only: a refused connection, or an
+ * answer naming another server id. Everything else is "unknown".
+ */
+async function probeTestDaemon(port, expected) {
+  const where = `127.0.0.1:${port}`;
+  const answer = await askListener(port);
+  if (answer.refused) return "stopped";
+  if (answer.reason) return `unknown ${answer.reason}`;
+  if (!expected) return `unknown ${where} answers as server ${answer.serverId}, and the test home has no server id to compare with`;
+  if (answer.serverId === expected) return `unknown ${where} answers as this test daemon, but its pid file does not match a live process`;
   return "stopped";
 }
 
 /**
- * The test daemon's state, verified: "running <pid>", "stopped" or "unknown <reason>". Only a
- * verified state lets stop and remove go on; whatever cannot be checked (an unreadable pid file,
- * a ps that fails or hangs, start times that cannot be compared, a listener that cannot be
- * verified) is unknown.
+ * The test daemon's state, verified: { text: "running <pid>", pid, start }, { text: "stopped" } or
+ * { text: "unknown <reason>" }. Only a verified state lets stop and remove go on.
+ *
+ * - The pid file is read only as a regular file with one link directly in the canonical test
+ *   home, never through a symlink: a link to another home's pid file (the regular daemon's) is
+ *   unknown. Its own listener and server id, when it names them, must be this test home's.
+ * - Its time is when the daemon took its pid lock, after it started. A process with that pid that
+ *   started later (to the second `ps` gives) cannot have taken it: the pid was reused.
+ * - Running needs proof on top: the listener on the test port is that process or its child, and
+ *   answers with this test home's server id. Without it the state is unknown, never running.
  */
-async function daemonState(home, port) {
+async function verifyDaemon(home, port) {
+  const requested = normalizePort(port);
+  if (!requested || requested === 6767) return { text: `unknown no valid test daemon port to check (${port ?? "none"})` };
   const pidFile = path.join(home, "paseo.pid");
-  let raw;
-  try {
-    raw = fs.readFileSync(pidFile, "utf8");
-  } catch (error) {
-    if (!error || error.code !== "ENOENT") return `unknown cannot read ${pidFile} (${(error && error.code) || "error"})`;
-  }
-  if (raw !== undefined) {
-    let record;
+  const read = readOwnedFile(home, pidFile);
+  if (read.reason) return { text: `unknown ${read.reason}` };
+  let record;
+  if (!read.missing) {
     try {
-      record = JSON.parse(raw);
+      record = JSON.parse(read.text);
     } catch {
-      return `unknown ${pidFile} is not valid JSON`;
+      return { text: `unknown ${pidFile} is not valid JSON` };
     }
-    if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return `unknown ${pidFile} has no valid pid`;
+    if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return { text: `unknown ${pidFile} has no valid pid` };
+  }
+  const listener = configuredListener(home);
+  if (listener.reason) return { text: `unknown ${listener.reason}` };
+  if (listener.port !== requested) {
+    return { text: `unknown the test home is configured for 127.0.0.1:${listener.port}, but port ${requested} was requested` };
+  }
+  const server = expectedServerId(home);
+  if (server.reason) return { text: `unknown ${server.reason}` };
+  if (record) {
+    if (record.listen !== undefined && record.listen !== `127.0.0.1:${requested}`) {
+      return { text: `unknown ${pidFile} names the listener ${JSON.stringify(record.listen)}, not 127.0.0.1:${requested}` };
+    }
+    if (record.serverId !== undefined && record.serverId !== server.id) {
+      return { text: `unknown ${pidFile} names server ${JSON.stringify(record.serverId)}, not this test home's` };
+    }
     const now = processStart(record.pid);
-    if (now.state === "unknown") return `unknown ps could not check process ${record.pid} from ${pidFile}`;
+    if (now.state === "unknown") return { text: `unknown ps could not check process ${record.pid} from ${pidFile}` };
     if (now.state === "alive") {
-      // The pid file's time is when the daemon took its pid lock, some time after it started.
-      // A process with that pid that started no later than that is the one that wrote it: a pid
-      // is only reused after its process ended, so a reused pid has a later start. `ps` prints
-      // the start to the second (here in UTC); the slack covers that and the clocks' rounding.
       const lockedMs = Date.parse(record.startedAt ?? "");
       const psMs = Date.parse(`${now.start} UTC`);
       if (!Number.isFinite(lockedMs) || !Number.isFinite(psMs)) {
-        return `unknown cannot compare the start time of process ${record.pid} with ${pidFile}`;
+        return { text: `unknown cannot compare the start time of process ${record.pid} with ${pidFile}` };
       }
-      if (psMs <= lockedMs + 2_000) return `running ${record.pid}`;
-      // Another process has that pid now: the recorded daemon is gone.
+      if (psMs <= lockedMs) {
+        const identity = await confirmIdentity(record.pid, requested, server.id);
+        if (identity === true) return { text: `running ${record.pid}`, pid: record.pid, start: now.start };
+        return { text: `unknown process ${record.pid} from ${pidFile} is alive, but ${identity}` };
+      }
+      // Started after the lock was taken: another process has that pid now.
     }
   }
   // No live daemon behind the pid file: nothing may answer on the configured listener as it either.
-  return probeTestDaemon(home, port);
+  return { text: await probeTestDaemon(requested, server.id) };
+}
+
+async function daemonState(home, port) {
+  return (await verifyDaemon(home, port)).text;
 }
 
 function rootOf(arg) {
@@ -310,6 +449,54 @@ switch (command) {
     });
     break;
   }
+  case "proc-release": {
+    const [rootArg, file, pid] = args;
+    console.log(checked(() => releaseRecord(rootOf(rootArg), file ?? fail("proc-release needs a file"), Number(pid))) ? "released" : "kept");
+    break;
+  }
+  case "proc-remove-stale": {
+    const [rootArg, file] = args;
+    const root = rootOf(rootArg);
+    let text;
+    try {
+      text = fs.readFileSync(file ?? fail("proc-remove-stale needs a file"), "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") break;
+      fail(`cannot read ${file}`);
+    }
+    if (recordState(file, root).state !== "gone") break;
+    console.log(checked(() => removeStaleRecord(root, file, text)) ? "removed" : "kept");
+    break;
+  }
+  case "pidfile-check": {
+    const home = canonical(args[0] ?? "");
+    const read = readOwnedFile(home, path.join(home, "paseo.pid"));
+    if (read.reason) fail(`refusing: ${read.reason}`);
+    break;
+  }
+  case "daemon-signal": {
+    const [homeArg, portArg, signal = "SIGTERM"] = args;
+    verifyDaemon(canonical(homeArg ?? ""), portArg).then(
+      (verified) => {
+        if (verified.text === "stopped") process.exit(1);
+        if (verified.pid === undefined) {
+          process.stderr.write(`ui-test: ${verified.text}\n`);
+          process.exit(2);
+        }
+        // The verified process, once more right before the signal: same pid, same start.
+        const again = processStart(verified.pid);
+        if (again.state !== "alive" || again.start !== verified.start) process.exit(2);
+        try {
+          process.kill(verified.pid, signal.startsWith("SIG") ? signal : `SIG${signal}`);
+          console.log(`signalled ${verified.pid}`);
+        } catch (error) {
+          process.exit(error && error.code === "ESRCH" ? 1 : 2);
+        }
+      },
+      () => process.exit(2),
+    );
+    break;
+  }
   case "proc-signal": {
     const [rootArg, file, signal = "SIGTERM"] = args;
     const state = recordState(file ?? "", rootOf(rootArg));
@@ -346,12 +533,10 @@ switch (command) {
     const port = normalizePort(portArg);
     if (!port || port === 6767) fail(`refusing port ${portArg}`);
     const home = canonical(homeArg ?? "");
-    let expected;
-    try {
-      expected = fs.readFileSync(path.join(home, "server-id"), "utf8").trim();
-    } catch {
-      fail(`${home} has no server-id yet`);
-    }
+    const server = expectedServerId(home);
+    if (server.reason) fail(`refusing: ${server.reason}`);
+    const expected = server.id;
+    if (!expected) fail(`${home} has no server-id yet`);
     fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(5_000), redirect: "error" })
       .then((response) => response.json())
       .then((status) => {

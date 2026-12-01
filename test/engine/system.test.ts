@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
   chmodSync,
+  createReadStream,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,10 +12,12 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { lstat, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { compareCheckouts, porcelainEntries, snapshotCheckout } from "../../server/engine/checkout";
+import { compareCheckouts, diskFingerprint, porcelainEntries, snapshotCheckout } from "../../server/engine/checkout";
 import { killCommandTree, psOutputFromFailure, runCommand } from "../../server/engine/command";
 import { GateStatusCache, runStatusCommand } from "../../server/engine/gate";
 import {
@@ -705,6 +708,88 @@ describe("checkout snapshots", () => {
     }
   });
 
+  /** File system calls whose `lstat` waits `lstatMs` (or forever), counting stream reads. */
+  function slowFs(lstatMs: number | null) {
+    const counts = { lstat: 0, streams: 0 };
+    const fs = {
+      lstat: (async (file: string) => {
+        counts.lstat += 1;
+        if (lstatMs === null) return new Promise(() => {});
+        await new Promise((resolve) => setTimeout(resolve, lstatMs));
+        return lstat(file);
+      }) as unknown as typeof lstat,
+      readlink: (file: string) => readlink(file),
+      createReadStream: ((...args: Parameters<typeof createReadStream>) => {
+        counts.streams += 1;
+        return createReadStream(...args);
+      }) as typeof createReadStream,
+    };
+    return { fs, counts };
+  }
+
+  it("ends a pending lstat when stopped, without hashing afterwards", async () => {
+    writeFileSync(path.join(repo, "probe.txt"), "probe\n");
+    try {
+      const { fs, counts } = slowFs(500);
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 10);
+      const started = Date.now();
+      const fingerprint = await diskFingerprint(
+        path.join(repo, "probe.txt"),
+        { deadline: Number.POSITIVE_INFINITY, bytesLeft: Number.POSITIVE_INFINITY, signal: controller.signal },
+        fs,
+      );
+      expect(fingerprint).toBe("?");
+      expect(Date.now() - started).toBeLessThan(300);
+      // After the lstat would have finished, nothing was hashed.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(counts.streams).toBe(0);
+    } finally {
+      rmSync(path.join(repo, "probe.txt"));
+    }
+  });
+
+  it("ends a pending lstat at the deadline, without hashing afterwards", async () => {
+    writeFileSync(path.join(repo, "probe.txt"), "probe\n");
+    try {
+      const { fs, counts } = slowFs(500);
+      const started = Date.now();
+      const fingerprint = await diskFingerprint(
+        path.join(repo, "probe.txt"),
+        { deadline: performance.now() + 15, bytesLeft: Number.POSITIVE_INFINITY },
+        fs,
+      );
+      expect(fingerprint).toBe("?");
+      expect(Date.now() - started).toBeLessThan(300);
+      // After the lstat would have finished, nothing was hashed.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(counts.streams).toBe(0);
+    } finally {
+      rmSync(path.join(repo, "probe.txt"));
+    }
+  });
+
+  it("reports a snapshot stopped during a file check as interrupted and incomplete", async () => {
+    writeFileSync(path.join(repo, "probe-one.txt"), "1\n");
+    writeFileSync(path.join(repo, "probe-two.txt"), "2\n");
+    try {
+      const { fs, counts } = slowFs(null);
+      const controller = new AbortController();
+      const pending = snapshotCheckout(runCommand, repo, { signal: controller.signal, fs });
+      // Wait until the snapshot reached the file checks, then stop it there.
+      await waitFor(() => counts.lstat > 0);
+      controller.abort();
+      const snapshot = await pending;
+      expect(snapshot).toMatchObject({ incomplete: true, interrupted: true });
+      expect([...(snapshot.entries?.values() ?? [])].every((value) => value.endsWith("\0?"))).toBe(true);
+      expect(counts.lstat).toBe(1);
+      expect(counts.streams).toBe(0);
+    } finally {
+      rmSync(path.join(repo, "probe-one.txt"));
+      rmSync(path.join(repo, "probe-two.txt"));
+    }
+  });
+
   it("ends early when stopped or out of time", async () => {
     const controller = new AbortController();
     controller.abort();
@@ -713,6 +798,7 @@ describe("checkout snapshots", () => {
       head: null,
       entries: null,
       incomplete: true,
+      interrupted: true,
     });
     expect((await snapshotCheckout(runCommand, repo, { timeMs: 0 })).incomplete).toBe(true);
     expect(Date.now() - started).toBeLessThan(2_000);

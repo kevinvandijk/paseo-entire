@@ -107,7 +107,9 @@ interface RunRecord {
    * Set when Stop came after Entire produced its result: what it ended. The run still ends as
    * done.
    */
-  stoppedWhileFinishing?: "command" | "status-command";
+  stoppedWhileFinishing?: FinishingStep | "command";
+  /** The step after the command exited that is running now, so Stop can name what it ends. */
+  finishingStep?: FinishingStep;
   /** Ends the status command when the run is stopped while finishing. */
   abort: AbortController;
   /** Ending the process tree; the run stays stopping until it completes. */
@@ -139,6 +141,15 @@ interface RunRecord {
   /** Where a `cd '…' && codex` command should point, from the checks. */
   codexTrustPath?: string;
 }
+
+/** Steps after the review command exited: Entire's records, the status command, the checkout comparison. */
+type FinishingStep = "records" | "status-command" | "checkout";
+
+const FINISHING_STEP_NAMES: Record<FinishingStep, { ending: string; stopped: string }> = {
+  records: { ending: "Ending the final checks", stopped: "The final checks were" },
+  "status-command": { ending: "Ending the status command", stopped: "The status command was" },
+  checkout: { ending: "Ending the checkout comparison", stopped: "The checkout comparison was" },
+};
 
 type ContextResult = { ok: true; context: WorkspaceContext } | { ok: false; failure: RpcFailure };
 
@@ -292,8 +303,9 @@ export class ReviewEngine {
     // Entire's result already exists when the run is finishing, or when its completion was parsed
     // before the phase caught up.
     if (state.phase === "finishing" || record.parser?.complete === true) {
-      record.stoppedWhileFinishing = rootRunning ? "command" : "status-command";
-      state.subStep = rootRunning ? `Ending ${command}` : "Ending the status command";
+      const step = record.finishingStep ?? "status-command";
+      record.stoppedWhileFinishing = rootRunning ? "command" : step;
+      state.subStep = rootRunning ? `Ending ${command}` : FINISHING_STEP_NAMES[step].ending;
     } else if (state.phase === "checking") {
       state.subStep = "Stopping before the review starts";
     } else {
@@ -548,6 +560,7 @@ export class ReviewEngine {
     this.touch(record);
 
     const manifestExpected = record.sawEntire;
+    record.finishingStep = "records";
     const manifestFound = exit.startError ? false : await this.applyRunManifest(record).catch(() => false);
     const parser = record.parser;
     const hasResult = Boolean(parser?.counts || parser?.complete) || manifestFound;
@@ -555,6 +568,7 @@ export class ReviewEngine {
     // The status command runs once after every run, unless the user stopped the run.
     let statusStopped = false;
     if (!exit.startError && !record.stopRequested && context.settings?.statusCommand) {
+      record.finishingStep = "status-command";
       state.subStep = `Running ${formatCommandLine(context.settings.statusCommand)}`;
       this.touch(record);
       statusStopped = await this.refreshGate(record);
@@ -562,8 +576,16 @@ export class ReviewEngine {
 
     let checkoutChange: CheckoutChange | null = null;
     if (record.checkoutBefore && !exit.startError) {
-      const after = await this.deps.snapshotCheckout(context.cwd).catch(() => undefined);
-      if (after) checkoutChange = compareCheckouts(record.checkoutBefore, after);
+      record.finishingStep = "checkout";
+      if (state.phase === "finishing") {
+        state.subStep = "Comparing the checkout";
+        this.touch(record);
+      }
+      // Stop ends the comparison at once; the result then says the checkout could not be compared.
+      const after = await this.deps.snapshotCheckout(context.cwd, record.abort.signal).catch(() => undefined);
+      checkoutChange = after
+        ? compareCheckouts(record.checkoutBefore, after)
+        : { changedPaths: [], incomplete: true };
     }
     if (checkoutChange) record.changedPaths = checkoutChange.changedPaths;
     if (statusStopped) record.stoppedWhileFinishing ??= "status-command";
@@ -600,7 +622,10 @@ export class ReviewEngine {
           code: "stopped-while-finishing",
           severity: "warning",
           title: "Stopped while finishing",
-          detail: `${stoppedWhileFinishing === "command" ? command : "The status command"} was stopped before it finished. Entire's results are shown; the gate status may be out of date.`,
+          detail:
+            stoppedWhileFinishing === "command"
+              ? `${command} was stopped before it finished. Entire's results are shown; the gate status may be out of date.`
+              : `${FINISHING_STEP_NAMES[stoppedWhileFinishing].stopped} stopped before finishing. Entire's results are shown${stoppedWhileFinishing === "status-command" ? "; the gate status may be out of date" : ""}.`,
         });
       } else if (ended) {
         state.problems.push({

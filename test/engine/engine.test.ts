@@ -1014,4 +1014,42 @@ describe("findings from the review of the run engine", () => {
     ]);
     expect((await run(engine, id)).reviewers.map((reviewer) => reviewer.status)).toEqual(["finished", "running"]);
   });
+
+  it("ends a run promptly when Stop arrives during the checkout comparison", async () => {
+    const system = new FakeSystem();
+    let afterSignal: AbortSignal | undefined;
+    let comparing = false;
+    let calls = 0;
+    const engine = system.engine({
+      snapshotCheckout: (_cwd, signal) => {
+        calls += 1;
+        if (calls === 1) return Promise.resolve({ head: "0123456789abcdef", entries: new Map(), incomplete: false });
+        afterSignal = signal;
+        comparing = true;
+        // The comparison only ends when Stop aborts it.
+        return new Promise((resolve) => {
+          signal?.addEventListener("abort", () =>
+            resolve({ head: "0123456789abcdef", entries: null, incomplete: true, interrupted: true }),
+          );
+        });
+      },
+    });
+    const id = await started(system, engine);
+    system.lastLaunch.print(REVIEW_STDOUT);
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
+    system.lastLaunch.exit({ exitCode: 0 });
+    await settle(() => comparing);
+    expect(await run(engine, id)).toMatchObject({ phase: "finishing", subStep: "Comparing the checkout" });
+    expect(afterSignal).toBeDefined();
+
+    expect(await engine.stop(id)).toMatchObject({ ok: true, run: { phase: "stopping", subStep: "Ending the checkout comparison" } });
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    const state = await run(engine, id);
+    expect(state.phase).toBe("done");
+    expect(state.verdict).toBe("approve");
+    const problems = Object.fromEntries(state.problems.map((problem) => [problem.code, problem]));
+    expect(problems["stopped-while-finishing"]?.detail).toMatch(/^The checkout comparison was stopped before finishing/);
+    expect(problems["checkout-unverified"]).toMatchObject({ title: "The checkout could not be compared" });
+  });
 });

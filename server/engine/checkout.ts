@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, readlink } from "node:fs/promises";
+import { createReadStream as nodeCreateReadStream } from "node:fs";
+import { lstat as nodeLstat, readlink as nodeReadlink } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { gitEnvironment } from "../git";
@@ -24,7 +24,18 @@ export interface CheckoutState {
    * time or byte budget ran out), so an equal comparison is not proof that nothing changed.
    */
   incomplete: boolean;
+  /** True when the snapshot was cut short by its abort signal or deadline. */
+  interrupted?: boolean;
 }
+
+/** The file system calls a snapshot makes; replaceable in tests. */
+export interface SnapshotFs {
+  lstat: typeof nodeLstat;
+  readlink: (file: string) => Promise<string>;
+  createReadStream: typeof nodeCreateReadStream;
+}
+
+const nodeFs: SnapshotFs = { lstat: nodeLstat, readlink: (file) => nodeReadlink(file), createReadStream: nodeCreateReadStream };
 
 export interface SnapshotOptions {
   maxEntries?: number;
@@ -34,6 +45,7 @@ export interface SnapshotOptions {
   timeMs?: number;
   /** Stops the snapshot early (for example when the run is stopped). */
   signal?: AbortSignal;
+  fs?: SnapshotFs;
 }
 
 const IGNORED_PREFIX = ".entire/";
@@ -72,27 +84,62 @@ export function stagedBlobs(output: string): Map<string, string> {
   return blobs;
 }
 
-interface Budget {
+export interface Budget {
   deadline: number;
   bytesLeft: number;
   signal?: AbortSignal;
 }
 
+/** Cancelled or out of time: nothing more should start. */
+function interrupted(budget: Budget): boolean {
+  return budget.signal?.aborted === true || performance.now() >= budget.deadline;
+}
+
 function budgetSpent(budget: Budget): boolean {
-  return budget.signal?.aborted === true || performance.now() >= budget.deadline || budget.bytesLeft <= 0;
+  return interrupted(budget) || budget.bytesLeft <= 0;
+}
+
+const CUT_SHORT = Symbol("cut short");
+
+/**
+ * Waits for one step, but no longer than the budget's deadline and not past its abort signal. The
+ * listener and timer are in place before the wait, so a cancellation during the step ends it.
+ */
+function withinBudget<T>(step: Promise<T>, budget: Budget): Promise<T | typeof CUT_SHORT> {
+  if (interrupted(budget)) {
+    step.catch(() => {});
+    return Promise.resolve(CUT_SHORT);
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      budget.signal?.removeEventListener("abort", stop);
+      settle();
+    };
+    const stop = () => finish(() => resolve(CUT_SHORT));
+    const timer = setTimeout(stop, Math.max(0, budget.deadline - performance.now()));
+    budget.signal?.addEventListener("abort", stop, { once: true });
+    step.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error)),
+    );
+  });
 }
 
 /**
  * The SHA-256 of a file's first `size` bytes (its size when it was examined, so a file that grows
  * while it is read is not followed), or null when the budget ran out first.
  */
-function hashFile(file: string, size: number, budget: Budget): Promise<string | null> {
-  if (size > budget.bytesLeft) return Promise.resolve(null);
+function hashFile(file: string, size: number, budget: Budget, fs: SnapshotFs): Promise<string | null> {
+  if (size > budget.bytesLeft || interrupted(budget)) return Promise.resolve(null);
   const hash = createHash("sha256");
   if (size === 0) return Promise.resolve(hash.digest("hex"));
   return new Promise((resolve) => {
     let settled = false;
-    const stream = createReadStream(file, { start: 0, end: size - 1 });
+    const stream = fs.createReadStream(file, { start: 0, end: size - 1 });
     const done = (value: string | null) => {
       if (settled) return;
       settled = true;
@@ -118,15 +165,20 @@ function hashFile(file: string, size: number, budget: Budget): Promise<string | 
  * What is on disk at a path: a symlink by its target (not the file it points to), a file by its
  * content, a missing path as such. Failures and an exhausted budget affect only this path.
  */
-export async function diskFingerprint(file: string, budget?: Budget): Promise<string> {
+export async function diskFingerprint(file: string, budget?: Budget, fs: SnapshotFs = nodeFs): Promise<string> {
   const limits = budget ?? { deadline: Number.POSITIVE_INFINITY, bytesLeft: Number.POSITIVE_INFINITY };
   try {
-    const info = await lstat(file);
-    if (info.isSymbolicLink()) return `link:${await readlink(file)}`;
+    // Every step is bounded by the deadline and the signal, and nothing starts after either.
+    const info = await withinBudget(fs.lstat(file), limits);
+    if (info === CUT_SHORT || interrupted(limits)) return UNREADABLE;
+    if (info.isSymbolicLink()) {
+      const target = await withinBudget(fs.readlink(file), limits);
+      return target === CUT_SHORT ? UNREADABLE : `link:${target}`;
+    }
     if (info.isDirectory()) return "directory";
     if (!info.isFile()) return `other:${info.mode}`;
     if (info.size > MAX_HASHED_FILE_BYTES) return `large:${info.size}:${info.mtimeMs}`;
-    const hash = await hashFile(file, info.size, limits);
+    const hash = await hashFile(file, info.size, limits, fs);
     return hash === null ? UNREADABLE : `file:${hash}`;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : UNREADABLE;
@@ -151,13 +203,14 @@ export async function snapshotCheckout(
     maxOutputBytes: 8 * 1024 * 1024,
     signal: options.signal,
   });
-  if (budgetSpent(budget)) return { head: null, entries: null, incomplete: true };
+  if (interrupted(budget)) return { head: null, entries: null, incomplete: true, interrupted: true };
   const [head, status, staged] = await Promise.all([
     run(["git", "rev-parse", "HEAD"], gitOptions()),
     run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], gitOptions()),
     run(["git", "diff", "--cached", "--no-renames", "--raw", "-z", "--abbrev=40"], gitOptions()),
   ]);
   const headValue = head.exitCode === 0 ? head.stdout.trim() : null;
+  if (interrupted(budget)) return { head: headValue, entries: null, incomplete: true, interrupted: true };
   if (status.exitCode !== 0 || status.truncated) return { head: headValue, entries: null, incomplete: true };
 
   const all = porcelainEntries(status.stdout).filter((entry) => !entry.path.startsWith(IGNORED_PREFIX));
@@ -166,14 +219,16 @@ export async function snapshotCheckout(
   const blobs = stagedOk ? stagedBlobs(staged.stdout) : new Map<string, string>();
   let incomplete = all.length > listed.length || !stagedOk;
 
+  const fs = options.fs ?? nodeFs;
   const entries = new Map<string, string>();
   for (const entry of listed) {
     // Content fingerprints catch edits to files that were already modified before the review.
-    const disk = budgetSpent(budget) ? UNREADABLE : await diskFingerprint(path.join(cwd, entry.path), budget);
+    // Paths not examined because of the budget, the deadline or Stop are marked unknown.
+    const disk = budgetSpent(budget) ? UNREADABLE : await diskFingerprint(path.join(cwd, entry.path), budget, fs);
     if (disk === UNREADABLE) incomplete = true;
     entries.set(entry.path, [entry.status, blobs.get(entry.path) ?? "-", disk].join(SEPARATOR));
   }
-  return { head: headValue, entries, incomplete };
+  return { head: headValue, entries, incomplete, ...(interrupted(budget) ? { interrupted: true } : {}) };
 }
 
 export interface CheckoutChange {
@@ -182,6 +237,8 @@ export interface CheckoutChange {
   changedPaths: string[];
   /** Some paths could not be compared: the checkout may have changed in ways not listed. */
   incomplete?: boolean;
+  /** A snapshot was cut short (by Stop or its deadline) rather than unable to read something. */
+  interrupted?: boolean;
 }
 
 /**
@@ -204,6 +261,7 @@ export function compareCheckouts(before: CheckoutState, after: CheckoutState): C
   const headMoved = before.head !== null && after.head !== null && before.head !== after.head;
   const changedPaths: string[] = [];
   let incomplete = before.incomplete || after.incomplete || !before.entries || !after.entries;
+  const cutShort = before.interrupted === true || after.interrupted === true;
   if (before.entries && after.entries) {
     for (const [file, value] of after.entries) {
       const previous = before.entries.get(file);
@@ -224,5 +282,6 @@ export function compareCheckouts(before: CheckoutState, after: CheckoutState): C
     ...(headMoved ? { headBefore: before.head as string, headAfter: after.head as string } : {}),
     changedPaths: changedPaths.sort(),
     ...(incomplete ? { incomplete } : {}),
+    ...(cutShort ? { interrupted: true } : {}),
   };
 }

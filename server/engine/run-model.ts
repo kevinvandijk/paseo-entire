@@ -364,13 +364,23 @@ export function postRunProblems(input: {
   }
   const change = input.checkoutChange;
   if (change && change.incomplete && change.changedPaths.length === 0 && !change.headBefore) {
-    problems.push({
-      code: "checkout-unverified",
-      severity: "info",
-      title: "Not every changed file could be checked",
-      detail:
-        "The checkout had more changed files than the plugin compares, or some could not be read, so changes made during the review may not be listed.",
-    });
+    problems.push(
+      change.interrupted
+        ? {
+            code: "checkout-unverified",
+            severity: "info",
+            title: "The checkout could not be compared",
+            detail:
+              "The comparison with the checkout before the review was stopped before it finished, so changes made during the review are not listed.",
+          }
+        : {
+            code: "checkout-unverified",
+            severity: "info",
+            title: "Not every changed file could be checked",
+            detail:
+              "The checkout had more changed files than the plugin compares, or some could not be read, so changes made during the review may not be listed.",
+          },
+    );
   } else if (change) {
     const count = change.changedPaths.length;
     const parts = [

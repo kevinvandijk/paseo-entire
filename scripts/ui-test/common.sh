@@ -60,6 +60,9 @@ ISOLATED_HOME="$TEST_HOME/home"
 TEST_TMP="$TEST_HOME/tmp"
 RUN_DIR="$TEST_HOME/run"
 CAPTURE_FILE="$RUN_DIR/capture.json"
+# Held by start.sh, and by remove.sh through the deletion: a start never launches into a home
+# that is being removed.
+START_LOCK="$RUN_DIR/start.lock.json"
 PROCS_DIR="$RUN_DIR/procs"
 # Set by start.sh: "fake" (fake agent homes, fake entire first on PATH) or "real".
 AGENTS_FILE="$TEST_HOME/harness-agents"
@@ -155,7 +158,7 @@ unknown_daemon_message() {
 # A process record's state: "alive <pid>", "gone" or "unknown" (verified by pid and start time,
 # and by the record's own location: under the test home, no symlinked folders).
 record_state() {
-  helper proc-state "$TEST_HOME" "$1" 2>/dev/null || echo unknown
+  helper proc-state "$TEST_HOME" "$1" ${2:+"$2"} 2>/dev/null || echo unknown
 }
 
 # The running screenshot capture's pid, verified by its start time (empty when gone or unknown;
@@ -166,8 +169,9 @@ capture_pid() {
   case "$state" in alive\ *) echo "${state#alive }" ;; esac
 }
 
+# The capture record's state, from the record check itself: a missing record is "gone", and one
+# that is not a plain file of the test home (a dangling symlink, say) is "unknown".
 capture_state() {
-  [ -e "$CAPTURE_FILE" ] || { echo gone; return; }
   record_state "$CAPTURE_FILE"
 }
 
@@ -199,14 +203,18 @@ unknown_records() {
   [ "$(capture_state)" != "unknown" ] || echo "$CAPTURE_FILE"
 }
 
-# Waits up to $2 seconds for the process recorded in $1 to end: by its recorded identity (pid
-# and start time), so a reused pid does not count as the process still running. Prints "alive"
+# Waits up to $2 seconds (elapsed time; one check can take up to 5 s past it) for the process
+# recorded in $1 to end: by its recorded identity (pid and start time), so a reused pid does not
+# count as the process still running. With $3, a record digest from proc-signal, it waits for
+# that record only: a record written there since counts as that one being gone. Prints "alive"
 # or "unknown" when it did not end in time, nothing when it did.
 wait_record_gone() {
-  local record="$1" seconds="$2" state
-  for _ in $(seq 1 $((seconds * 4))); do
-    state="$(record_state "$record")"
+  local record="$1" seconds="$2" digest="${3:-}" deadline state
+  deadline=$(($(date +%s) + seconds))
+  while :; do
+    state="$(record_state "$record" "$digest")"
     [ "$state" = "gone" ] && return 0
+    [ "$(date +%s)" -lt "$deadline" ] || break
     sleep 0.25
   done
   echo "${state%% *}"
@@ -241,7 +249,8 @@ fixture_workspace_id() {
 # One idle mock agent in the scratch repository's workspace, for /entire-review and the timeline row.
 start_example_agent() {
   local workspace
-  workspace="$(fixture_workspace_id)"
+  # A failed lookup stops here: --cwd (which may create a workspace) is only for one not there.
+  workspace="$(fixture_workspace_id)" || return 1
   if [ -n "$workspace" ]; then
     ptest agent run "Make list parsing trim its items." --provider mock/ten-second-stream --workspace "$workspace" --title "Example agent" --no-wait >/dev/null
   else

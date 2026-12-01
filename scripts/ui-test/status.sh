@@ -36,9 +36,11 @@ case "$(capture_state)" in
 esac
 records="$(fake_records_readonly)"
 fakes="$(printf '%s\n' "$records" | awk '$1 == "alive" { print $2 }' | tr '\n' ' ')"
-unchecked="$(printf '%s\n' "$records" | awk '$1 == "unknown" { print $2 }' | tr '\n' ' ')"
 [ -z "${fakes// /}" ] || echo "Fakes:       $fakes"
-[ -z "${unchecked// /}" ] || echo "Unchecked:   $unchecked"
+# One line each, with the whole path (it may contain spaces).
+printf '%s\n' "$records" | sed -n 's/^unknown //p' | while IFS= read -r unchecked; do
+  echo "Unchecked:   $unchecked"
+done
 if [ -n "$pid" ]; then
   echo
   ptest plugin ls "$PLUGIN_ID" 2>/dev/null || echo "Plugin $PLUGIN_ID is not installed."

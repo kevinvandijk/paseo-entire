@@ -12,7 +12,8 @@
 //   --real-repo <path>      also run one real Entire review in that checkout (profile mode); the
 //                           daemon must run with --real-agents and the path must be a project
 //   --profile <name>        the Entire profile for --real-repo (default: review); a checkout
-//                           already set up with another profile is refused, not changed
+//                           already set up with another profile (or a custom command) is
+//                           refused, not changed, whether or not --profile is given
 //   --real-timeout <min>    how long to wait for the real review (default: 30)
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -91,10 +92,8 @@ function parseArgs(argv) {
     if (flag === "--states") args.states = value().split(",");
     else if (flag === "--views") args.views = value().split(",");
     else if (flag === "--real-repo") args.realRepo = path.resolve(value());
-    else if (flag === "--profile") {
-      args.profile = value();
-      args.profileGiven = true;
-    } else if (flag === "--real-timeout") {
+    else if (flag === "--profile") args.profile = value();
+    else if (flag === "--real-timeout") {
       const minutes = Number(value());
       if (!Number.isFinite(minutes) || minutes <= 0) throw new Error(`--real-timeout needs a positive number of minutes, not ${argv[index]}`);
       args.realTimeoutMin = minutes;
@@ -566,8 +565,9 @@ async function realRun(views, args) {
     await saveRepoForm(main);
     await openWorkspace(main, workspace, REAL_WORKSPACE_ID);
     await openPanel(main);
-  } else if (args.profileGiven) {
-    // Already set up: run only with the profile asked for, never silently with another one.
+  } else {
+    // Already set up: run only with the profile asked for (the default included), never
+    // silently with another one.
     const subtitle = panel(main).getByText(new RegExp(` · ${escapeRegExp(`Profile: ${args.profile}`)}$`)).first();
     const matches = await subtitle.waitFor({ timeout: 15_000 }).then(() => true, () => false);
     if (!matches) throw new Error(`${args.realRepo} is set up with another profile or a custom command; change it in the settings to use --profile ${args.profile}`);

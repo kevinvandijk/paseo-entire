@@ -110,7 +110,16 @@ function safeOps(root) {
       this.mkdir(path.dirname(file));
       const destination = safeTarget(root, file);
       if (options.flag === "wx") {
-        fs.writeFileSync(destination, data, { flag: "wx", ...(options.mode !== undefined ? { mode: options.mode } : {}) });
+        // Published complete or not at all: the whole file is written privately first, then
+        // linked into place, which fails when the destination exists (no partial claim is ever
+        // left behind by a failed write).
+        const temporary = safeTarget(root, path.join(path.dirname(destination), `.${path.basename(destination)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`));
+        try {
+          fs.writeFileSync(temporary, data, { flag: "wx", ...(options.mode !== undefined ? { mode: options.mode } : {}) });
+          fs.linkSync(temporary, safeTarget(root, destination));
+        } finally {
+          fs.rmSync(temporary, { force: true });
+        }
         return;
       }
       replaceFile(root, destination, (temporary) => fs.writeFileSync(temporary, data, { flag: "wx" }), options.mode);
@@ -174,14 +183,15 @@ function normalizePort(value) {
 
 /**
  * A file read only when it is a regular file with one link at a checked path under `root`,
- * opened without following a symlink. { missing } when it does not exist, { text } when read,
- * { reason } otherwise.
+ * opened without following a symlink and without blocking (a FIFO there must not hang the
+ * check; its type is refused right after the open). { missing } when it does not exist, { text }
+ * when read, { reason } otherwise.
  */
 function readOwnedFile(root, file) {
   let fd;
   try {
     safeTarget(root, file);
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   } catch (error) {
     if (error && error.code === "ENOENT") return { missing: true };
     return { reason: `${file} cannot be opened safely (${(error && error.code) || (error && error.message) || error})` };
@@ -449,8 +459,14 @@ function gitEnv() {
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 }
 
+/** A short fingerprint of a record's text, to tell one record from a later one at the same path. */
+function recordDigest(text) {
+  return crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
 module.exports = {
   ClaimRefusal,
+  recordDigest,
   HarnessRefusal,
   canonical,
   claimRecord,

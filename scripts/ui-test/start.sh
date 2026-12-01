@@ -18,7 +18,6 @@ require_owned_home
 
 # One start at a time per test home: the state check, the mode it writes and the launch belong
 # together, so a concurrent start in the other mode cannot change the mode under this one.
-START_LOCK="$RUN_DIR/start.lock.json"
 helper safe-mkdir "$TEST_HOME" "$RUN_DIR" || die "cannot create $RUN_DIR safely"
 claim="$(helper proc-claim "$TEST_HOME" "$START_LOCK" "$$" "start.sh" 2>&1)" || die "another start is running for $TEST_HOME: ${claim#ui-test: }"
 # Released only while it is still this start's own claim.

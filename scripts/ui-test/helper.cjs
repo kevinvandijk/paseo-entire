@@ -20,10 +20,14 @@
 //   proc-write <root> <file> <pid> <role>  records a process with its start time; fails when it cannot
 //   proc-claim <root> <file> <pid> <role>  records it exclusively (a lock): prints "claimed" or "held",
 //                                          fails while another live or uncheckable process holds it
-//   proc-state <root> <file>               prints "alive <pid>", "gone" or "unknown"; a record that is
-//                                          not a checked path under <root> is "unknown"
-//   proc-signal <root> <file> <signal>     signals the recorded process after checking, right before,
-//                                          that it is still the same one (exit 1 gone, 2 unknown)
+//   proc-state <root> <file> [<digest>]    prints "alive <pid>", "gone" or "unknown"; a record that is
+//                                          not a checked path under <root> is "unknown". With a
+//                                          digest, a record other than that one counts as gone
+//   proc-signal <root> <file> <signal> [<digest>]
+//                                          signals the recorded process after checking, right before,
+//                                          that it is still the same one (exit 1 gone, 2 unknown);
+//                                          prints "signalled <pid> <digest>". With a digest, only
+//                                          while the file still holds that very record
 //   proc-release <root> <file> <pid>       removes the claim only while it is still <pid>'s
 //   proc-remove-stale <root> <file>        removes the record only while it is still of a gone process
 //   pidfile-check <home>                   fails when <home>/paseo.pid exists but is not a regular file
@@ -50,9 +54,11 @@ const {
   canonical,
   claimRecord,
   readOwnedFile,
+  recordDigest,
   releaseRecord,
   removeStaleRecord,
   isInside,
+  safeTarget,
   normalizePort,
   processStart,
   recordState,
@@ -316,6 +322,16 @@ async function daemonState(home, port) {
   return (await verifyDaemon(home, port)).text;
 }
 
+/** The digest of the record at `file` (a checked path under `root`): "missing" or "unknown" when there is none to read. */
+function currentDigest(root, file) {
+  try {
+    safeTarget(root, file);
+    return recordDigest(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    return error && error.code === "ENOENT" ? "missing" : "unknown";
+  }
+}
+
 function rootOf(arg) {
   if (!arg) fail("a root folder is required");
   const root = canonical(arg);
@@ -405,8 +421,14 @@ switch (command) {
     break;
   }
   case "proc-state": {
-    const [rootArg, file] = args;
-    const state = recordState(file ?? "", rootOf(rootArg));
+    const [rootArg, file, digest] = args;
+    const root = rootOf(rootArg);
+    // Waiting for one record's process: once the file holds another record, that one is gone.
+    if (digest && currentDigest(root, file) !== digest) {
+      console.log(currentDigest(root, file) === "unknown" ? "unknown" : "gone");
+      break;
+    }
+    const state = recordState(file ?? "", root);
     console.log(state.state === "alive" ? `alive ${state.pid}` : state.state);
     break;
   }
@@ -498,13 +520,17 @@ switch (command) {
     break;
   }
   case "proc-signal": {
-    const [rootArg, file, signal = "SIGTERM"] = args;
-    const state = recordState(file ?? "", rootOf(rootArg));
+    const [rootArg, file, signal = "SIGTERM", digest] = args;
+    const root = rootOf(rootArg);
+    const before = currentDigest(root, file);
+    // Bound to one record: a process that claimed the file since is not the one meant.
+    if (digest && before !== digest) process.exit(before === "unknown" ? 2 : 1);
+    const state = recordState(file ?? "", root);
     if (state.state === "gone") process.exit(1);
     if (state.state !== "alive") process.exit(2);
     try {
       process.kill(state.pid, signal.startsWith("SIG") ? signal : `SIG${signal}`);
-      console.log(`signalled ${state.pid}`);
+      console.log(`signalled ${state.pid} ${before}`);
     } catch (error) {
       process.exit(error && error.code === "ESRCH" ? 1 : 2);
     }

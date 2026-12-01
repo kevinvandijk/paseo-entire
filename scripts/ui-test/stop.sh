@@ -12,10 +12,12 @@ require_owned_home
 left=""
 
 # Signals the recorded process (checked right before), waits for that process (by pid and start
-# time, not a pid that may be reused) to end, then forces it once.
+# time, not a pid that may be reused) to end, then forces it once. The wait and the force are
+# bound to the very record TERM went to (its digest): a process that claimed the file since,
+# such as a new capture, is neither waited for nor killed.
 stop_record() {
-  local record="$1" label="$2" seconds="$3" pid status=0
-  pid="$(helper proc-signal "$TEST_HOME" "$record" TERM 2>/dev/null)" || status=$?
+  local record="$1" label="$2" seconds="$3" out pid digest status=0
+  out="$(helper proc-signal "$TEST_HOME" "$record" TERM 2>/dev/null)" || status=$?
   case "$status" in
     0) ;;
     1) return 0 ;;
@@ -24,11 +26,13 @@ stop_record() {
       return 0
       ;;
   esac
-  pid="${pid#signalled }"
+  out="${out#signalled }"
+  pid="${out%% *}"
+  digest="${out#* }"
   echo "Stopping $label (pid $pid)"
-  if [ -n "$(wait_record_gone "$record" "$seconds")" ]; then
-    helper proc-signal "$TEST_HOME" "$record" KILL >/dev/null 2>&1 || true
-    [ -z "$(wait_record_gone "$record" 5)" ] || left="$left $label:$pid"
+  if [ -n "$(wait_record_gone "$record" "$seconds" "$digest")" ]; then
+    helper proc-signal "$TEST_HOME" "$record" KILL "$digest" >/dev/null 2>&1 || true
+    [ -z "$(wait_record_gone "$record" 5 "$digest")" ] || left="$left $label:$pid"
   fi
 }
 
@@ -53,9 +57,12 @@ case "$daemon" in
       0 | 1) ;;
       *) die "$(unknown_daemon_message "$(test_daemon_state)")" ;;
     esac
-    for _ in $(seq 1 160); do
+    # Up to 40 s of elapsed time (a check that cannot get an answer takes a few seconds).
+    deadline=$(($(date +%s) + 40))
+    while :; do
       daemon="$(test_daemon_state)"
       [ "$daemon" = "stopped" ] && break
+      [ "$(date +%s)" -lt "$deadline" ] || break
       sleep 0.25
     done
     case "$daemon" in

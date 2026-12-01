@@ -14,6 +14,12 @@ if [ ! -e "$TEST_HOME" ]; then
 fi
 require_owned_home
 
+# One at a time with start.sh, held through the deletion: a start cannot launch a daemon into a
+# home that is being deleted (it fails on this lock, or on the marker removed first below).
+helper safe-mkdir "$TEST_HOME" "$RUN_DIR" || die "cannot create $RUN_DIR safely"
+claim="$(helper proc-claim "$TEST_HOME" "$START_LOCK" "$$" "remove.sh" 2>&1)" || die "a start is running for $TEST_HOME: ${claim#ui-test: }"
+trap 'helper proc-release "$TEST_HOME" "$START_LOCK" "$$" >/dev/null 2>&1 || true' EXIT
+
 pid="$(capture_pid)"
 [ -z "$pid" ] || die "a screenshot capture is running (pid $pid); wait for it or run stop.sh first"
 daemon="$(test_daemon_state)"
@@ -38,6 +44,8 @@ unknown="$(unknown_records | tr '\n' ' ')"
 [ -z "${unknown// /}" ] || die "cannot check the processes recorded in: $unknown; not deleting $TEST_HOME"
 
 require_owned_home
+# The marker first: from here on no script takes this folder for a test home.
+helper remove-inside "$TEST_HOME" "$TEST_HOME/.paseo-entire-ui-test" || die "cannot remove the marker of $TEST_HOME"
 rm -rf "$TEST_HOME" || die "could not delete all of $TEST_HOME"
 echo "Deleted $TEST_HOME"
 echo "Done. The regular Paseo daemon, ~/.paseo and your agent folders were not touched."

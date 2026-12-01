@@ -102,7 +102,8 @@ export function parseProfileList(output: string): ReviewProfile[] {
       }
       continue;
     }
-    const name = /^\s+(\S+)\s*$/.exec(line);
+    // Entire marks the default profile with a `(default)` suffix.
+    const name = /^\s+(\S+)(?:\s+\(default\))?\s*$/.exec(line);
     if (name) {
       current = { name: name[1] as string, reviewerAgents: [] };
       profiles.push(current);

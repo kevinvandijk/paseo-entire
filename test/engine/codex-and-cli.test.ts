@@ -3,6 +3,7 @@ import {
   codexConfigPath,
   codexTrustPath,
   evaluateCodexTrust,
+  headerEnd,
   hookIdentifiers,
   parseTableHeader,
   readTomlTables,
@@ -34,6 +35,12 @@ describe("Codex config reading", () => {
     ]);
     expect(parseTableHeader(" projects . 'literal key' ")).toEqual(["projects", "literal key"]);
     expect(parseTableHeader('bad."unclosed')).toBeNull();
+    expect(headerEnd('[projects."/tmp/a]b"] # note [local]')).toBe(20);
+    expect(
+      readTomlTables('[projects."/tmp/example-repo"] # note [local]\ntrust_level = "trusted"').get(
+        '["projects","/tmp/example-repo"]',
+      ),
+    ).toEqual(new Map([["trust_level", "trusted"]]));
     expect(parseTableHeader("a..b")).toBeNull();
   });
 
@@ -140,6 +147,20 @@ describe("Entire CLI output", () => {
   it("reads status warnings from plain output", () => {
     expect(plainStatusWarnings(STATUS_PLAIN_WARNINGS)).toEqual([
       "Claude Code hooks out of date · run 'entire doctor'",
+    ]);
+  });
+
+  it("reads the default profile's suffix without making it part of the name", () => {
+    const output = [
+      "Profiles:",
+      "  solo",
+      "    reviewers: claude-code · model-a",
+      "  quick  (default)",
+      "    reviewers: claude-code · model-a, codex · model-b.1",
+    ].join("\n");
+    expect(parseProfileList(output)).toEqual([
+      { name: "solo", reviewerAgents: ["claude-code"] },
+      { name: "quick", reviewerAgents: ["claude-code", "codex"] },
     ]);
   });
 

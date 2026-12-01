@@ -98,6 +98,11 @@ describe("resolveExecutable", () => {
     expect(await resolveExecutable("missing", options)).toBeNull();
   });
 
+  it("resolves relative PATH entries against the checkout, not the daemon's directory", async () => {
+    expect(await resolveExecutable("entire", { pathValue: "bin", cwd: root })).toBe(path.join(bin, "entire"));
+    expect(await resolveExecutable("entire", { pathValue: "bin", cwd: "/" })).toBeNull();
+  });
+
   it("resolves paths with a slash against the checkout", async () => {
     expect(await resolveExecutable("scripts/review-gate", { pathValue: "", cwd: root })).toBe(
       path.join(root, "scripts", "review-gate"),

@@ -54,22 +54,34 @@ function normalizeVerdict(value: string): string {
 }
 
 /**
- * A reviewer's or the judge's verdict, normalized like `approve-with-nits`: the last explicit
- * `Verdict: …` line, else the last line that starts with a verdict word (`approve — …`).
+ * Follows the verdict of text that grows line by line: the last explicit `Verdict: …` line, else
+ * the last line that starts with a verdict word (`approve — …`).
  */
-export function parseVerdict(text: string): string | undefined {
-  let labelled: string | undefined;
-  let worded: string | undefined;
-  for (const line of text.split("\n")) {
+export class VerdictScanner {
+  private labelled?: string;
+  private worded?: string;
+
+  push(line: string): string | undefined {
     const label = VERDICT_LABEL.exec(line);
     if (label?.[1]) {
-      labelled = normalizeVerdict(label[1]);
-      continue;
+      this.labelled = normalizeVerdict(label[1]);
+    } else {
+      const words = VERDICT_WORDS.exec(line);
+      if (words?.[1]) this.worded = normalizeVerdict(words[1]);
     }
-    const words = VERDICT_WORDS.exec(line);
-    if (words?.[1]) worded = normalizeVerdict(words[1]);
+    return this.verdict;
   }
-  return labelled ?? worded;
+
+  get verdict(): string | undefined {
+    return this.labelled ?? this.worded;
+  }
+}
+
+/** A reviewer's or the judge's verdict, normalized like `approve-with-nits`. */
+export function parseVerdict(text: string): string | undefined {
+  const scanner = new VerdictScanner();
+  for (const line of text.split("\n")) scanner.push(line);
+  return scanner.verdict;
 }
 
 /** `Reviewing <branch> vs <base>: 3 commits, 7 files changed, 2 uncommitted`. */
@@ -140,6 +152,7 @@ export class ReviewOutputParser {
   readonly notes: string[] = [];
   tail = "";
   private mode: Mode = "start";
+  private readonly sectionScanners: VerdictScanner[] = [];
 
   /** True once Entire printed the summary line or started the judge: all reviewers are done. */
   get reviewersDone(): boolean {
@@ -154,7 +167,10 @@ export class ReviewOutputParser {
     const line = cleanLine(rawLine);
     this.tail = (this.tail + line + "\n").slice(-MAX_TAIL_CHARS);
 
-    const findings = FINDINGS.exec(line);
+    // Markers count only where Entire prints them, so a reviewer quoting one cannot end its own
+    // section early or replace the findings handle.
+    const findings =
+      this.mode === "summary" || this.mode === "judge" || this.mode === "complete" ? FINDINGS.exec(line) : null;
     if (findings) {
       this.findingsHandle = findings[1] ?? findings[2] ?? findings[3];
       return;
@@ -175,10 +191,11 @@ export class ReviewOutputParser {
         model: section[3],
         text: "",
       });
+      this.sectionScanners.push(new VerdictScanner());
       this.mode = "section";
       return;
     }
-    const counts = COUNTS.exec(line);
+    const counts = this.mode === "start" || this.mode === "section" ? COUNTS.exec(line) : null;
     if (counts) {
       this.counts = {
         done: Number(counts[1]),
@@ -189,13 +206,14 @@ export class ReviewOutputParser {
       this.mode = "summary";
       return;
     }
-    const generating = GENERATING.exec(line);
+    // Entire prints it right after the summary line; the judge process shows judging otherwise.
+    const generating = this.mode === "summary" ? GENERATING.exec(line) : null;
     if (generating) {
       this.judge = { agent: (generating[1] as string).trim(), model: generating[2]?.trim() };
       this.mode = "judge";
       return;
     }
-    if (COMPLETE.test(line)) {
+    if ((this.mode === "summary" || this.mode === "judge") && COMPLETE.test(line)) {
       this.complete = true;
       this.mode = "complete";
       return;
@@ -203,9 +221,15 @@ export class ReviewOutputParser {
 
     if (this.mode === "section") {
       const current = this.sections[this.sections.length - 1];
-      if (current) {
+      const scanner = this.sectionScanners[this.sectionScanners.length - 1];
+      if (current && scanner) {
+        const before = current.text.length;
         current.text = appendCapped(current.text, line, MAX_SECTION_CHARS);
-        current.verdict = parseVerdict(current.text);
+        // Only text that was kept counts, one line at a time.
+        if (current.text.length !== before) {
+          const verdict = scanner.push(line);
+          if (verdict) current.verdict = verdict;
+        }
       }
     } else if (this.mode === "judge") {
       this.judgeText = appendCapped(this.judgeText, line, MAX_JUDGE_CHARS);

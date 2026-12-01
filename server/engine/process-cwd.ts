@@ -10,7 +10,9 @@ import type { CommandRunner } from "./command";
 export function parseLsofCwd(output: string): Map<number, string> {
   const cwds = new Map<number, string>();
   let pid: number | undefined;
-  for (const line of output.split("\n")) {
+  // Only newline-terminated fields are complete; a cut-off path must not name another directory.
+  const complete = output.slice(0, output.lastIndexOf("\n") + 1);
+  for (const line of complete.split("\n")) {
     if (line.startsWith("p")) {
       const value = Number(line.slice(1));
       pid = Number.isInteger(value) ? value : undefined;

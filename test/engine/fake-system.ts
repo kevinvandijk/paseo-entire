@@ -76,6 +76,13 @@ export class FakeSystem {
   startFailures = new Map<number, number>();
   /** When true, listing processes fails. */
   psFails = false;
+  /** Processes that survive every signal. */
+  unkillable = new Set<number>();
+  /** Workspaces whose directory is the checkout. */
+  workspaces = new Set(["ws-example"]);
+  /** Marker checks and tracker polls wait for these. */
+  markerGate: Promise<void> = Promise.resolve();
+  pollGate: Promise<void> = Promise.resolve();
   markers = new Set<string>();
   executables = new Set(["entire"]);
   settings: EntireSettings = entireSettingsSchema.parse({
@@ -198,7 +205,7 @@ export class FakeSystem {
         return this.processes.find((entry) => entry.pid === pid)?.startedAtMs ?? null;
       },
       readProcessCwds: async (pids) => new Map(pids.flatMap((pid) => (this.cwds.has(pid) ? [[pid, this.cwds.get(pid) as string]] : []))),
-      workspaceDirectory: async (workspaceId) => (workspaceId === "ws-example" ? CHECKOUT : null),
+      workspaceDirectory: async (workspaceId) => (this.workspaces.has(workspaceId) ? CHECKOUT : null),
       resolveRepo: async (cwd) => {
         this.listings.repo += 1;
         const toplevel = [...this.toplevels.keys()].find((prefix) => cwd === prefix || cwd.startsWith(`${prefix}/`));
@@ -209,13 +216,18 @@ export class FakeSystem {
       readFile: async (file) => this.files[file] ?? null,
       resolveExecutable: async (program) =>
         this.executables.has(program) ? (program.includes("/") ? path.resolve(CHECKOUT, program) : `/opt/tools/bin/${program}`) : null,
-      markerExists: async (gitDir, markerFile) => this.markers.has(path.join(gitDir, markerFile)),
-      snapshotCheckout: async () => this.checkouts.shift() ?? { head: "0123456789abcdef", entries: new Map() },
+      markerExists: async (gitDir, markerFile) => {
+        await this.markerGate;
+        return this.markers.has(path.join(gitDir, markerFile));
+      },
+      snapshotCheckout: async () =>
+        this.checkouts.shift() ?? { head: "0123456789abcdef", entries: new Map(), incomplete: false },
       signal: (pid, signal) => {
         this.signals.push([pid, signal]);
         const targets = pid < 0 ? [-pid, ...(this.groups.get(-pid) ?? [])] : [pid];
         for (const target of targets) {
           if (signal === "SIGTERM" && this.ignoresTerm.has(target)) continue;
+          if (this.unkillable.has(target)) continue;
           this.kill(target);
           for (const launch of this.launches) if (launch.pid === target) launch.exit({ exitCode: null, signal: signal as NodeJS.Signals });
         }
@@ -227,7 +239,10 @@ export class FakeSystem {
       createActivityTracker: (options) => {
         this.trackers.push(options);
         return {
-          poll: async () => new Map(this.activity),
+          poll: async () => {
+            await this.pollGate;
+            return new Map(this.activity);
+          },
           close: () => {
             this.trackerClosed += 1;
           },

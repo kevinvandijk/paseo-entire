@@ -158,8 +158,8 @@ describe("a profile run from start to done", () => {
   it("reports a checkout that changed during the review", async () => {
     const system = new FakeSystem();
     system.checkouts = [
-      { head: "aaaaaaaaaaaaaaaa", entries: new Map([["src/a.ts", " M 1"]]) },
-      { head: "bbbbbbbbbbbbbbbb", entries: new Map([["src/a.ts", " M 2"], ["src/new.ts", "?? 3"]]) },
+      { head: "aaaaaaaaaaaaaaaa", entries: new Map([["src/a.ts", " M 1"]]), incomplete: false },
+      { head: "bbbbbbbbbbbbbbbb", entries: new Map([["src/a.ts", " M 2"], ["src/new.ts", "?? 3"]]), incomplete: false },
     ];
     const engine = system.engine();
     const id = await started(system, engine);
@@ -613,7 +613,7 @@ describe("reviews started outside Paseo", () => {
     const listed = await engine.listRuns("ws-example");
     expect(listed.ok && listed.runs.map((entry) => [entry.origin, entry.pid, entry.phase])).toEqual([["external", 5000, "starting"]]);
     const id = (listed.ok && listed.runs[0]?.id) as string;
-    expect(id).toMatch(/^outside-5000-/);
+    expect(id).toMatch(/^outside-ws-example-5000-/);
     expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "run_active" } });
 
     await engine.tick();
@@ -728,7 +728,8 @@ describe("reviews started outside Paseo", () => {
 
   it("share one in-flight process snapshot between concurrent queries", async () => {
     const system = new FakeSystem();
-    const engine = system.engine({ workspaceDirectory: async () => CHECKOUT });
+    system.workspaces.add("ws-other").add("ws-third");
+    const engine = system.engine();
     await Promise.all([engine.listRuns("ws-example"), engine.listRuns("ws-other"), engine.listRuns("ws-third")]);
     expect(system.listings.ps).toBe(1);
   });
@@ -739,7 +740,8 @@ describe("reviews started outside Paseo", () => {
       system.files[`${COMMON_DIR}/entire-sessions/00000000-0000-4000-8000-${String(index).padStart(12, "0")}.json`] =
         sessionStateJson({ phase: "ended", ended_at: "2026-01-02T04:05:00+01:00" });
     }
-    const engine = system.engine({ workspaceDirectory: async () => CHECKOUT });
+    system.workspaces.add("ws-other").add("ws-third");
+    const engine = system.engine();
     await engine.listRuns("ws-example");
     await engine.listRuns("ws-other");
     expect(system.listings.ps).toBe(1);
@@ -807,5 +809,159 @@ describe("checks and gate status", () => {
   it("has no gate status without a status command", async () => {
     const system = new FakeSystem();
     expect(await system.engine().gateStatus("ws-example", false)).toEqual({ ok: true, gate: null });
+  });
+});
+
+describe("findings from the review of the run engine", () => {
+  it("keeps Entire's result when Stop arrives after the result was parsed but before the phase changed", async () => {
+    const system = new FakeSystem();
+    commandMode(system, { markerFile: "review-gate/round.lock" });
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.lastLaunch.print(REVIEW_STDOUT);
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(30_000);
+    let releaseMarker!: () => void;
+    system.markerGate = new Promise((resolve) => {
+      releaseMarker = resolve;
+    });
+    // The tick parses "Review complete." and then waits on the marker check.
+    const tick = engine.tick();
+    await settle();
+    await engine.stop(id);
+    releaseMarker();
+    await tick;
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    const state = await run(engine, id);
+    expect(state.phase).toBe("done");
+    expect(state.problems.map((problem) => problem.code)).toContain("stopped-while-finishing");
+  });
+
+  it("finishes a stopped run whose root survives SIGKILL, and reports the survivor", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.unkillable.add(pid);
+    await engine.tick();
+    await engine.stop(id);
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    const state = await run(engine, id);
+    expect(state.phase).toBe("stopped");
+    expect(state.problems).toEqual([
+      expect.objectContaining({ code: "incomplete-shutdown", detail: `Still running after SIGKILL: ${pid}.` }),
+    ]);
+    // The surviving review still occupies the checkout.
+    system.cwds.set(pid, CHECKOUT);
+    expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "run_active" } });
+  });
+
+  it("does not hand a run's cancelled status command to another caller", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    let runStatusStarted = false;
+    system.on(
+      (argv) => argv.join(" ") === "scripts/review-gate status",
+      (_argv, options) => {
+        if (!options.signal) return { exitCode: 0, stdout: '{"outcome":"pass"}' };
+        runStatusStarted = true;
+        return new Promise((resolve) => {
+          options.signal?.addEventListener("abort", () => resolve({ exitCode: null, aborted: true }));
+        });
+      },
+    );
+    const engine = system.engine();
+    const id = await started(system, engine);
+    system.lastLaunch.exit({ exitCode: 0 });
+    await settle(() => runStatusStarted);
+    const query = engine.gateStatus("ws-example", false);
+    await engine.stop(id);
+    expect(await query).toMatchObject({ ok: true, gate: { state: "ok", json: { outcome: "pass" } } });
+  });
+
+  it("takes a fresh process snapshot for Start's check", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine({ detectionIntervalMs: 60_000 });
+    await engine.listRuns("ws-example");
+    // A review starts outside Paseo right after the shared snapshot was taken.
+    system.process(5000, 1, "entire review --profile quick", 0);
+    system.cwds.set(5000, CHECKOUT);
+    expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "run_active" } });
+  });
+
+  it("shows an outside review in every workspace on the same checkout", async () => {
+    const system = new FakeSystem();
+    system.workspaces.add("ws-other");
+    system.process(5000, 1, "entire review --profile quick", 3);
+    system.cwds.set(5000, CHECKOUT);
+    const engine = system.engine();
+    const first = await engine.listRuns("ws-example");
+    const second = await engine.listRuns("ws-other");
+    expect(first.ok && first.runs.map((entry) => entry.pid)).toEqual([5000]);
+    expect(second.ok && second.runs.map((entry) => entry.pid)).toEqual([5000]);
+    expect((await engine.listRuns("ws-other")).ok && (await engine.listRuns("ws-other") as { runs: RunState[] }).runs).toHaveLength(1);
+  });
+
+  it("does not start a second review on a checkout another workspace is reviewing", async () => {
+    const system = new FakeSystem();
+    system.workspaces.add("ws-other");
+    const engine = system.engine();
+    await started(system, engine);
+    expect(await engine.start({ workspaceId: "ws-other" })).toMatchObject({ ok: false, error: { code: "run_active" } });
+  });
+
+  it("gives marker-only runs their own ids per workspace", async () => {
+    const system = new FakeSystem();
+    system.workspaces.add("ws-other");
+    commandMode(system, { markerFile: "review-gate/round.lock" });
+    system.markers.add(`${COMMON_DIR}/review-gate/round.lock`);
+    const engine = system.engine();
+    const [first, second] = await Promise.all([engine.listRuns("ws-example"), engine.listRuns("ws-other")]);
+    const firstIds = first.ok ? first.runs.map((entry) => entry.id) : [];
+    const secondIds = second.ok ? second.runs.map((entry) => entry.id) : [];
+    expect(firstIds).toHaveLength(1);
+    expect(secondIds).toHaveLength(1);
+    expect(firstIds[0]).not.toBe(secondIds[0]);
+    expect((engine.getRun(firstIds[0] as string) as { run: RunState }).run.workspaceId).toBe("ws-example");
+  });
+
+  it("accepts a review in a checkout directory whose name starts with two dots", async () => {
+    const system = new FakeSystem();
+    system.process(5000, 1, "entire review --profile quick", 3);
+    system.cwds.set(5000, `${CHECKOUT}/..drafts`);
+    const engine = system.engine();
+    const listed = await engine.listRuns("ws-example");
+    expect(listed.ok && listed.runs.map((entry) => entry.pid)).toEqual([5000]);
+  });
+
+  it("ignores activity results that arrive after the run ended", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 4);
+    let releasePoll!: () => void;
+    system.pollGate = new Promise((resolve) => {
+      releasePoll = resolve;
+    });
+    const tick = engine.tick();
+    await settle();
+    system.kill(pid + 1);
+    system.kill(pid);
+    system.lastLaunch.print(REVIEW_STDOUT);
+    system.advance(30_000);
+    system.lastLaunch.exit({ exitCode: 0 });
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    system.activity.set("claude-code:model-a", {
+      linkedBy: "heuristic",
+      activity: { summary: "late", updatedAt: new Date(system.nowMs).toISOString() },
+    });
+    releasePoll();
+    await tick;
+    expect((await run(engine, id)).reviewers[0]?.activity).toBeUndefined();
   });
 });

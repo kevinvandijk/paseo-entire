@@ -13,7 +13,7 @@ import {
   refreshProblemLine,
   setupLine,
 } from "../../client/run-view";
-import { previewIsCurrent } from "../../client/send-view";
+import { previewDisplay, previewIsCurrent, previewProblem } from "../../client/send-view";
 import { rowJudgeText } from "../../client/timeline-view";
 import { FindingsService } from "../../server/findings";
 import { APPEND_TIMEOUT_MS, RETRY_WINDOW_MS, TimelinePublisher } from "../../server/timeline";
@@ -68,7 +68,7 @@ describe("history focus", () => {
 describe("manual refreshes and RPC failures", () => {
   it("turns every RPC result into data, a rejection included", async () => {
     expect(await settleRpc(async () => ({ ok: true as const, gate: null }))).toEqual({ ok: true, value: { ok: true, gate: null } });
-    expect(await settleRpc(async () => rpcFailure("internal", "The daemon is busy."))).toEqual({ ok: false, message: "The daemon is busy." });
+    expect(await settleRpc(async () => rpcFailure("internal", "The daemon is busy."))).toEqual({ ok: false, message: "The daemon is busy.", code: "internal" });
     expect(await settleRpc(async () => Promise.reject(new Error("socket closed")))).toEqual({ ok: false, message: "socket closed" });
     expect(await settleRpc(() => Promise.reject("gone"))).toEqual({ ok: false, message: "gone" });
   });
@@ -128,7 +128,7 @@ describe("send findings dialog", () => {
     const dialog = source("client/send-findings.tsx");
     expect(dialog).toContain("setSelected((current) => keptSelection(current, list))");
     expect(dialog).toContain("settleRpc(() => client.rpc(previewFindingsRpc");
-    expect(dialog).toContain("setPreviewError(copy.send.previewFailed(outcome.message))");
+    expect(dialog).toContain("setPreviewError(previewProblem(outcome))");
     expect(dialog).toContain("setPreviewAttempt((attempt) => attempt + 1)");
     // The effect starts over (and clears the error) when the note changes or on Try again.
     expect(dialog).toContain("[open, runId, note, previewAttempt]");
@@ -233,6 +233,13 @@ describe("refresh problems next to a kept result", () => {
     expect(refreshProblemLine({ subject: "gate", message: "socket closed", kept: true, now }).text).toBe(
       "Could not refresh the gate status: socket closed. Showing the last result.",
     );
+    // A result from just now is just the last result.
+    expect(refreshProblemLine({ subject: "gate", message: "socket closed", kept: true, checkedAt: new Date(now - 3_000).toISOString(), now }).text).toBe(
+      "Could not refresh the gate status: socket closed. Showing the last result.",
+    );
+    expect(refreshProblemLine({ subject: "gate", message: "socket closed", kept: true, checkedAt: new Date(now - 40_000).toISOString(), now }).text).toBe(
+      "Could not refresh the gate status: socket closed. Showing the result from 40s ago.",
+    );
     expect(refreshProblemLine({ subject: "gate", message: "socket closed", kept: false, now })).toEqual({
       tone: "danger",
       text: "Could not get the gate status: socket closed",
@@ -253,26 +260,68 @@ describe("refresh problems next to a kept result", () => {
     expect(source("client/panel/run-card.tsx")).toContain("accessibilityLabel={copy.tryAgainResults}");
     expect(source("client/send-findings.tsx")).toContain("accessibilityLabel={copy.send.tryAgainPreview}");
   });
+
+  it("names every Try again after what it retries", () => {
+    const files = ["client/panel/run-card.tsx", "client/panel/reviews-panel.tsx", "client/panel/gate-card.tsx", "client/panel/setup.tsx", "client/send-findings.tsx"];
+    let buttons = 0;
+    for (const file of files) {
+      const lines = source(file).split("\n");
+      lines.forEach((line, index) => {
+        if (!line.includes("label={copy.tryAgain}")) return;
+        buttons += 1;
+        const button = `${line}\n${lines[index + 1] ?? ""}`;
+        expect(button, `${file}:${index + 1}`).toMatch(/accessibilityLabel=\{copy\.(send\.)?tryAgain[A-Z]\w*\}/);
+      });
+    }
+    expect(buttons).toBe(8);
+    expect(source("client/panel/run-card.tsx")).toContain("accessibilityLabel={copy.tryAgainStart}");
+  });
 });
 
 describe("sending only what the preview shows", () => {
-  it("waits for the preview composed for the current note", () => {
-    expect(previewIsCurrent(null, "", false)).toBe(false);
-    expect(previewIsCurrent({ text: "message", note: "" }, "", false)).toBe(true);
+  const composed = (runId: string, note = "") => ({ runId, text: `${note ? `${note}\n\n` : ""}Entire review of ${runId}`, note });
+
+  it("waits for the preview composed for this run and the current note", () => {
+    expect(previewIsCurrent(null, "run-a", "", false)).toBe(false);
+    expect(previewIsCurrent(composed("run-a"), "run-a", "", false)).toBe(true);
     // A blank note composes as no note.
-    expect(previewIsCurrent({ text: "message", note: "" }, "   ", false)).toBe(true);
+    expect(previewIsCurrent(composed("run-a"), "run-a", "   ", false)).toBe(true);
     // The note changed since: the preview on screen is not what would be sent.
-    expect(previewIsCurrent({ text: "message", note: "" }, "Fix it.", false)).toBe(false);
-    expect(previewIsCurrent({ text: "Fix it.\n\nmessage", note: "Fix it." }, "Fix it.", false)).toBe(true);
-    expect(previewIsCurrent({ text: "message", note: "" }, "", true)).toBe(false);
+    expect(previewIsCurrent(composed("run-a"), "run-a", "Fix it.", false)).toBe(false);
+    expect(previewIsCurrent(composed("run-a", "Fix it."), "run-a", "Fix it.", false)).toBe(true);
+    expect(previewIsCurrent(composed("run-a"), "run-a", "", true)).toBe(false);
     expect(source("client/send-findings.tsx")).toContain("disabled={!target || !previewShown || (needsConfirmation && !confirmed)}");
+  });
+
+  it("does not let a dialog reused for the next run send it with the last run's preview", () => {
+    // The panel moved from run A to run B with the dialog mounted and the same (empty) note.
+    expect(previewIsCurrent(composed("run-a"), "run-b", "", false)).toBe(false);
+    expect(previewDisplay(composed("run-a"), "run-b", "")).toEqual({ kind: "composing", text: "Composing the message…" });
+    expect(source("client/send-findings.tsx")).toContain("setPreview({ runId, text: outcome.value.text, note: forNote })");
+    expect(source("client/send-findings.tsx")).toContain("previewIsCurrent(preview, runId, note, previewError !== null)");
+  });
+
+  it("dims the previous note's message until the new one arrives", () => {
+    expect(previewDisplay(composed("run-a"), "run-a", "")).toEqual({ kind: "current", text: "Entire review of run-a" });
+    expect(previewDisplay(composed("run-a"), "run-a", "Fix it.")).toEqual({ kind: "stale", text: "Entire review of run-a" });
+    expect(previewDisplay(null, "run-a", "")).toEqual({ kind: "composing", text: "Composing the message…" });
+    expect(source("client/send-findings.tsx")).toContain('shown.kind === "stale" ? { opacity: 0.5 } : null');
+  });
+
+  it("offers no retry when the run is gone", () => {
+    expect(previewProblem({ message: "Run run-0001 was not found.", code: "run_not_found" })).toEqual({
+      text: "The full output of this run is no longer available.",
+      retryable: false,
+    });
+    expect(previewProblem({ message: "socket closed", code: "internal" })).toEqual({ text: "Could not compose the message: socket closed", retryable: true });
+    expect(previewProblem({ message: "socket closed" }).retryable).toBe(true);
   });
 });
 
 describe("results of a run the daemon no longer has", () => {
   it("say so without a retry that cannot help, and other failures keep theirs", () => {
     expect(detailLoadProblem(Object.assign(new Error("Run run-0001 was not found."), { code: "run_not_found" }))).toEqual({
-      text: "The results of this run are no longer available.",
+      text: "The full output of this run is no longer available.",
       retryable: false,
     });
     expect(detailLoadProblem(Object.assign(new Error("socket closed"), { code: "internal" }))).toEqual({
@@ -448,6 +497,31 @@ describe("TimelinePublisher when the host fails or stalls", () => {
       expect(host.shown.at(-1)).toBe("done");
       expect(host.publisher.size).toBe(0);
       // The stalled "judging" applies now, over "done".
+      host.land(outcome);
+      await settle();
+      expect(host.shown.at(-1)).toBe("judging");
+      await host.publisher.tick();
+      expect(host.shown.at(-1)).toBe("done");
+      expect(host.publisher.size).toBe(0);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it.each(["ok", "fail"] as const)("repairs with the row a poll saw during backoff, after eviction (%s)", async (outcome) => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const host = recordingHost();
+      await host.publisher.track(run());
+      host.stall();
+      host.set(run({ phase: "judging" }));
+      // Times out: the next attempt waits for the backoff.
+      await host.publisher.tick();
+      // A poll during the backoff sees the run done, but may not send it yet.
+      host.set(doneRun());
+      await host.publisher.tick();
+      expect(host.shown.at(-1)).toBe("reviewing");
+      host.evict();
       host.land(outcome);
       await settle();
       expect(host.shown.at(-1)).toBe("judging");

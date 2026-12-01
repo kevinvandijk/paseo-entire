@@ -257,6 +257,11 @@ export class TimelinePublisher {
     const row = run ? fitToBudget(projectRun(run, new Date(nowMs).toISOString())) : tracked.row;
     if (!row) return "unchanged";
     const final = run ? isTerminalPhase(run.phase) : true;
+    // The newest row is kept before anything can skip sending it (not due, backoff): a repair
+    // after the run is evicted sends this one, never an older one.
+    tracked.row = row;
+    const unsettled = this.unsettled.get(runId);
+    if (unsettled) unsettled.row = row;
     const structure = JSON.stringify({
       ...row,
       updatedAt: undefined,
@@ -272,9 +277,6 @@ export class TimelinePublisher {
       if (!due) return "unchanged";
     }
     if (tracked.retryAtMs !== undefined && nowMs < tracked.retryAtMs) return "waiting";
-    tracked.row = row;
-    const unsettled = this.unsettled.get(runId);
-    if (unsettled) unsettled.row = row;
     try {
       await this.appendWithin(runId, tracked.agentId, {
         id: timelineRowId(runId),
@@ -355,7 +357,7 @@ export class TimelinePublisher {
     if (tracked) {
       tracked.structure = undefined;
       tracked.retryAtMs = undefined;
-      tracked.row ??= entry.row;
+      tracked.row = entry.row;
     } else {
       this.tracked.set(runId, { agentId: entry.agentId, failures: 0, row: entry.row });
     }

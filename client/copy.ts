@@ -27,6 +27,8 @@ export const copy = {
   checksFailed: (message: string) => `Could not check the setup: ${message}`,
   checksRefreshFailed: (message: string) => `Could not check the setup again: ${message}`,
   tryAgainChecks: "Try again to check the setup",
+  tryAgainReviews: "Try again to load the reviews",
+  tryAgainStart: "Try again to start the review",
   /** After a failed refresh that keeps the last result: `5m ago`, `just now`, or a clock time. */
   showingResultFrom: (when: string) => `Showing the result from ${when}.`,
   showingLastResult: "Showing the last result.",
@@ -121,7 +123,7 @@ export const copy = {
   stoppedOutside: "The review was stopped. Entire did not finish, so there are no results.",
   loadingResults: "Loading results…",
   resultsFailed: (message: string) => `Could not load the results: ${message}`,
-  resultsGone: "The results of this run are no longer available.",
+  resultsGone: "The full output of this run is no longer available.",
   tryAgainResults: "Try again to load the results",
   showMore: "Show more",
   showAll: "Show all",
@@ -149,6 +151,7 @@ export const copy = {
   gateUnavailable: (message: string) => `Could not get the gate status: ${message}`,
   gateRefreshFailed: (message: string) => `Could not refresh the gate status: ${message}`,
   tryAgainGate: "Try again to get the gate status",
+  tryAgainStatusCommand: "Try again to run the status command",
   gateDuringRun: "Updates when the review finishes.",
   gateDetails: "Details",
   gateRawJson: "Raw JSON",
@@ -207,6 +210,7 @@ export const copy = {
     loadingPreview: "Composing the message…",
     previewFailed: (message: string) => `Could not compose the message: ${message}`,
     tryAgainPreview: "Try again to compose the message",
+    tryAgainAgents: "Try again to load the agents",
     status: { idle: "Idle", running: "Working", attention: "Needs input" },
   },
 

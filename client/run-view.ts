@@ -366,7 +366,10 @@ export function refreshProblemLine(input: {
     return { tone: "danger", text: input.subject === "checks" ? copy.checksFailed(message) : copy.gateUnavailable(message) };
   }
   const failed = input.subject === "checks" ? copy.checksRefreshFailed(message) : copy.gateRefreshFailed(message);
-  const when = input.checkedAt ? formatRelative(input.checkedAt, input.now) : "";
+  // "From just now" says nothing: a fresh (or undated) result is just "the last result".
+  const checkedMs = input.checkedAt ? Date.parse(input.checkedAt) : Number.NaN;
+  const dated = Number.isFinite(checkedMs) && input.now - checkedMs >= 10_000;
+  const when = dated && input.checkedAt ? formatRelative(input.checkedAt, input.now) : "";
   return { tone: "warning", text: `${failed}. ${when ? copy.showingResultFrom(when) : copy.showingLastResult}` };
 }
 
@@ -376,7 +379,9 @@ export function refreshProblemLine(input: {
  */
 export function detailLoadProblem(error: unknown): { text: string; retryable: boolean } {
   if ((error as { code?: unknown } | null)?.code === "run_not_found") return { text: copy.resultsGone, retryable: false };
-  return { text: copy.resultsFailed(error instanceof Error ? error.message : String(error)), retryable: true };
+  const message =
+    error instanceof Error ? error.message : typeof (error as { message?: unknown } | null)?.message === "string" ? (error as { message: string }).message : String(error);
+  return { text: copy.resultsFailed(message), retryable: true };
 }
 
 /**

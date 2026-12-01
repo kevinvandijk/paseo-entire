@@ -217,7 +217,7 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
       ) : panel.isError && !state ? (
         <View style={{ gap: 8 }}>
           <ErrorLine message={copy.loadFailed(panel.error instanceof Error ? panel.error.message : String(panel.error))} />
-          <Button label={copy.tryAgain} icon="RefreshCw" onPress={() => void panel.refetch()} />
+          <Button label={copy.tryAgain} accessibilityLabel={copy.tryAgainReviews} icon="RefreshCw" onPress={() => void panel.refetch()} />
         </View>
       ) : state && repo ? (
         <>

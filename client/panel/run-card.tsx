@@ -608,7 +608,7 @@ function FailedBody({
       <CardRow>
         <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
           {run.origin === "plugin" ? (
-            <Button label={copy.tryAgain} icon="RefreshCw" busy={busy} onPress={() => void retry()} />
+            <Button label={copy.tryAgain} accessibilityLabel={copy.tryAgainStart} icon="RefreshCw" busy={busy} onPress={() => void retry()} />
           ) : null}
           {showSettings ? <Button label={copy.openSettingsButton} onPress={() => openRepoSettings()} /> : null}
         </View>

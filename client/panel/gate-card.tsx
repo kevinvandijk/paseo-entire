@@ -71,7 +71,7 @@ export function GateCard({
               {copy.gateFailed(gate.exitCode)}
             </Text>
             {gate.output ? <CodeBlock text={gate.output} /> : null}
-            <Button label={copy.tryAgain} icon="RefreshCw" onPress={onRefresh} />
+            <Button label={copy.tryAgain} accessibilityLabel={copy.tryAgainStatusCommand} icon="RefreshCw" onPress={onRefresh} />
           </View>
         ) : gate.state === "not-json" ? (
           <View style={{ gap: 6 }}>

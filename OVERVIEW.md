@@ -57,20 +57,22 @@ Codex.
 - **Runs:** only the commands you configured, in the workspace's checkout. Besides those it runs
   `entire version`, `entire status`, `entire status --json` and `entire review --list` to check
   the setup, `entire session list --json` to link reviewers to their sessions, read-only `git`
-  commands (`rev-parse`, `status`, `hash-object`, `config --get remote.origin.url`, and
+  commands (`rev-parse`, `status`, `diff --cached`, `config --get remote.origin.url`, and
   `config --file` for `core.worktree` and `core.bare` to find the main checkout), and `ps` (plus
   `lsof` on macOS) to find the review's processes and reviews started outside Paseo.
 - **Reads:** Entire's files in the git directory (`entire-sessions/`, `entire-review/manifests/`)
   and in the checkout (`.entire/logs/entire.log`, `.entire/settings*.json`), the checkout's
-  `.codex/hooks.json` and Codex's `config.toml` for hook trust, and the reviewers' session files:
-  Claude Code's under `~/.claude` (or `$CLAUDE_CONFIG_DIR`) and Codex's under `~/.codex` (or
+  `.codex/hooks.json` and Codex's `config.toml` for hook trust, the checkout's changed files before
+  and after a review (to notice changes made during it), and the reviewers' session files: Claude
+  Code's under `~/.claude` (or `$CLAUDE_CONFIG_DIR`) and Codex's under `~/.codex` (or
   `$CODEX_HOME`).
 - **Stores:** the repository settings on the Paseo host. The review command's output goes to a
   temporary `paseo-entire-run-*` folder, removed when the run ends; folders left behind are removed
   when the plugin starts, once unchanged for a day. The panel's run history is kept in memory, up
   to 20 runs per workspace, and is gone when the plugin reloads or restarts. A review started from
   an agent also gets a summary row in that agent's timeline in Paseo, which Paseo 0.15 keeps in
-  the daemon's memory.
+  the daemon's memory. That row can outlast the plugin's history; sending its findings then says
+  "The full output of this run is no longer available."
 - **Sends:** the plugin itself sends nothing over the network. Entire and its reviewer agents send
   your code, prompts and tool results to their own services, under their own accounts and
   settings. Findings you send to an agent become part of that agent's conversation, so they go to
@@ -84,18 +86,23 @@ These come from Entire, not from the plugin:
   Entire's session data with your next push.
 - Entire copies reviewer transcripts into `.entire/metadata/` in the checkout.
 - Once you trust a project in Codex, Codex reviewers run with a workspace-write sandbox instead of
-  read-only (network stays off), so they can change files in the workspace. The plugin reports it
-  when the checkout changed during a review.
+  read-only, so they can change files in the workspace. The plugin reports it when the checkout
+  changed during a review. Their network access follows your Codex sandbox settings (in
+  `$CODEX_HOME`, default `~/.codex`) and is off by default; the plugin does not change it.
 
 ## Known limits
 
 - Live activity reads the internal session formats of Claude Code and Codex. If a format changes,
   a reviewer shows "live activity unavailable"; the review itself still runs and finishes.
 - Reviews started outside Paseo are shown but cannot be stopped from Paseo.
-- On macOS, a process id could be reused in the few milliseconds between the plugin's check and
-  its stop signal.
-- If the review's root process exits while Stop is listing its processes, a reviewer that is still
-  running can go unreported.
-- When a custom command is cleaned up, a process check that times out can count as finding no
-  processes, and cleanup can take longer than its 1 second budget.
+- A process id could be reused in the few milliseconds between the plugin's check and its stop
+  signal.
+- If the review's root process exits while Stop is listing its processes, the plugin cannot see
+  every reviewer, and reports that the review's processes may still be running.
+- If a review's process survives Stop, the plugin reports it, and a new review in that checkout
+  cannot start until that process ends.
+- The checkout comparison after a review is limited in time and size. Stopping a review while it
+  finishes ends the comparison too. In both cases the result says which changes may be missing.
+- When the plugin cleans up a command it ran, such as the status command, a detached child it
+  cannot check within the 1 second cleanup budget is left running.
 - Entire keeps the session state of reviewers ended by Stop marked as active.

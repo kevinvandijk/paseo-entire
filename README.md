@@ -65,11 +65,13 @@ interpret (pipes, redirects, variables, globs, `~`).
 
 - Live activity reads the internal session formats of Claude Code and Codex, which can change.
 - Reviews started outside Paseo cannot be stopped from Paseo.
-- On macOS a process id could be reused between the stop check and the signal (milliseconds).
-- If the review's root process exits while Stop lists its processes, a still-running reviewer can
-  go unreported.
-- During custom-command cleanup, a timed-out process check can count as empty, and cleanup can
-  exceed its 1 s budget.
+- A process id could be reused between the stop check and the signal (milliseconds).
+- If the review's root process exits while Stop lists its processes, Stop cannot see every
+  reviewer and reports that processes may still be running.
+- A review process that survives Stop blocks new reviews in that checkout until it ends.
+- The checkout comparison is limited in time and size, and Stop ends it; the result then says
+  changes may be missing.
+- Command cleanup leaves a detached child running when it cannot check it within its 1 s budget.
 - Entire keeps the session state of reviewers ended by Stop marked as active.
 
 ## License

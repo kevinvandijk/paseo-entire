@@ -79,6 +79,12 @@ export function repoFromDraft(draft: RepoDraft): RepoDraftResult {
       .filter((entry) => entry !== ""),
   };
 
+  // A review cannot start without a profile in profile mode (Entire may begin its setup), so the
+  // editor asks for one before saving.
+  if (draft.mode === "profile" && candidate.profile === undefined) {
+    errors.profile = "Enter the Entire review profile to run.";
+  }
+
   const parsed = repoSettingsSchema.safeParse(candidate);
   if (!parsed.success) {
     for (const issue of parsed.error.issues) {

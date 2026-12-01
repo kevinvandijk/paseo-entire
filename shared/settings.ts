@@ -71,7 +71,10 @@ export const repoSettingsSchema = z
   .object({
     /** `profile` runs `entire review [--profile <profile>]`; `command` runs `command`. */
     mode: reviewModeSchema.default("profile"),
-    /** Entire review profile. Without one, Entire uses its default reviewers. */
+    /**
+     * Entire review profile. Optional here so an empty entry parses, but required to start a review:
+     * without one Entire may begin its interactive setup.
+     */
     profile: profileNameSchema.optional(),
     /** Custom run command (for example a gate that wraps `entire review`). */
     command: argvSchema.optional(),

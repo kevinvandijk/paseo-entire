@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { checkResultSchema, runStateSchema } from "./run-state";
+import { checkResultSchema, gateStateSchema, runStateSchema } from "./run-state";
 import { isAbsolutePath } from "./settings";
 
 /**
@@ -12,6 +12,9 @@ import { isAbsolutePath } from "./settings";
 
 export const rpcErrorCodeSchema = z.enum([
   "not_implemented",
+  "invalid_input",
+  "invalid_settings",
+  "not_supported",
   "workspace_not_found",
   "not_a_git_repo",
   "git_unavailable",
@@ -80,11 +83,15 @@ export const resolveRepoRpc = defineRpc({
   output: resultSchema({ repo: repoLocationSchema }),
 });
 
-/** Run the checks that come before a review, without starting one. */
+/** Run the checks that come before a review, without starting one. Cached for a minute. */
 export const runChecksRpc = defineRpc({
   name: "checks.run",
-  input: z.object({ workspaceId: workspaceIdSchema }),
-  output: resultSchema({ checks: z.array(checkResultSchema) }),
+  input: z.object({ workspaceId: workspaceIdSchema, refresh: z.boolean().optional() }),
+  output: resultSchema({
+    checks: z.array(checkResultSchema),
+    entireVersion: z.string().optional(),
+    checkedAt: z.iso.datetime({ offset: true }),
+  }),
 });
 
 export const startReviewRpc = defineRpc({
@@ -93,12 +100,24 @@ export const startReviewRpc = defineRpc({
     workspaceId: workspaceIdSchema,
     /** The agent that asked for the review; it gets the live timeline row. */
     startingAgentId: agentIdSchema.optional(),
-    /** Extra instructions for the reviewers, passed as one argument (never through a shell). */
+    /**
+     * Extra instructions for the reviewers, passed to `entire review --prompt` as one argument
+     * (never through a shell). Only for repositories that run an Entire profile.
+     */
     extraPrompt: z.string().max(20_000).optional(),
   }),
   output: resultSchema({ run: runStateSchema }),
 });
 
+/** The gate's status command output for a workspace. Cached for a minute unless `refresh` is set. */
+export const gateStatusRpc = defineRpc({
+  name: "gate.status",
+  input: z.object({ workspaceId: workspaceIdSchema, refresh: z.boolean().optional() }),
+  /** `gate` is null when the repository has no status command configured. */
+  output: resultSchema({ gate: gateStateSchema.nullable() }),
+});
+
+/** Stop a run the plugin started. Runs detected outside the plugin cannot be stopped. */
 export const stopReviewRpc = defineRpc({
   name: "review.stop",
   input: z.object({ runId: runIdSchema }),
@@ -116,6 +135,23 @@ export const getRunRpc = defineRpc({
   name: "runs.get",
   input: z.object({ runId: runIdSchema }),
   output: resultSchema({ run: runStateSchema }),
+});
+
+export const runDetailSchema = z.object({
+  /** Each reviewer's output (Markdown), by reviewer key. */
+  reviewerOutputs: z.record(z.string(), z.string()),
+  judgeText: z.string().optional(),
+  outputTail: z.string().optional(),
+  /** Paths that changed in the checkout during the review. */
+  changedPaths: z.array(z.string()),
+});
+export type RunDetail = z.infer<typeof runDetailSchema>;
+
+/** The large parts of one run, fetched on demand: reviewer outputs and changed paths. */
+export const getRunDetailRpc = defineRpc({
+  name: "runs.detail",
+  input: z.object({ runId: runIdSchema }),
+  output: resultSchema({ detail: runDetailSchema }),
 });
 
 /** Send a run's findings to an agent as a prompt, for example to the implementer. */

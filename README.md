@@ -9,8 +9,10 @@ This project is not affiliated with or endorsed by Entire.
 
 Early development. This version stores per-repository review settings (an Entire review profile
 or a custom review command, an optional status command, an optional "round running" marker file
-and extra `PATH` entries). Starting, following and stopping reviews come in later versions. See
-[docs/plan.md](docs/plan.md) for the plan.
+and extra `PATH` entries) and has the daemon-side run engine: checks before a review, starting,
+following and stopping reviews, reading Entire's output and manifests, and detecting reviews
+started outside Paseo. The workspace panel that uses it comes next. See [docs/plan.md](docs/plan.md)
+for the plan.
 
 ## Requirements
 

@@ -567,7 +567,9 @@ describe("review round 1 regressions", () => {
     expect(pendingRunFocus("ws-elsewhere", 0, 1_500)).toBeUndefined();
   });
 
-  it("ranks candidates by start time only, so an unknown model is not passed over for a distant match", async () => {
+  it("prefers a session of the reviewer's model over a closer one whose model is unknown", async () => {
+    // A session file without a model only competes once it settled or is final (see the tracker),
+    // so by then a matching model is the stronger evidence.
     const { assignByStartTime } = await import("../../server/activity/link");
     const assigned = assignByStartTime(
       [{ key: "codex:a", agent: "codex", startedAtMs: 0, model: "model-a" }],
@@ -577,7 +579,7 @@ describe("review round 1 regressions", () => {
       ],
       { beforeMs: 1_500, afterMs: 3_000 },
     );
-    expect(assigned.get("codex:a")).toBe("unknown-model");
+    expect(assigned.get("codex:a")).toBe("same-model");
   });
 });
 

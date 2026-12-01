@@ -124,24 +124,20 @@ interface Pair {
   distance: number;
 }
 
-/** Closest start first. Models only rule pairs out (see `clearlyBetter`), so they do not rank. */
 function rank(a: Pair, b: Pair): number {
-  return a.distance - b.distance;
+  return b.model - a.model || a.distance - b.distance;
 }
 
-/**
- * Whether `best` wins over `next` by a clear start-time difference. Models only rule pairs out:
- * a matching model does not beat an unknown one, which may still turn out to be the same.
- */
+/** Whether `best` wins over `next` by model or by a clear start-time difference. */
 function clearlyBetter(best: Pair, next: Pair | undefined): boolean {
-  return !next || next.distance - best.distance >= AMBIGUITY_MARGIN_MS;
+  return !next || best.model > next.model || next.distance - best.distance >= AMBIGUITY_MARGIN_MS;
 }
 
 /**
  * Pairs reviewers with candidates of the same agent that started within `window` of them. A
  * different model rules a pair out, and `compatible` can rule out more. A pair is made only when
- * the candidate is clearly the reviewer's best and the reviewer clearly the candidate's best by
- * start time; ambiguous ones stay unpaired until later evidence separates them.
+ * the candidate is clearly the reviewer's best and the reviewer clearly the candidate's best (by
+ * model, else by start time); ambiguous ones stay unpaired until later evidence separates them.
  * Returns reviewer key → candidate id.
  */
 export function assignByStartTime<R extends MatchReviewer, C extends MatchCandidate>(

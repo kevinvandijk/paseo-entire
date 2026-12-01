@@ -370,16 +370,14 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
       }
       const matched = head ? await match(filePath, head) : undefined;
       if (matched) verdicts.set(filePath, matched);
-      // A head still being written but already complete enough (session metadata, start time) is
-      // a candidate; its model may come later, so it competes as unknown until then.
-      if (matched && matched !== "reject") {
-        candidates.push(matched);
+      // A final head, or one that stopped changing long enough ago (it will not gain a model now),
+      // is a candidate when it matches.
+      if (status === "final" || settled) {
+        if (matched && matched !== "reject") candidates.push(matched);
         continue;
       }
-      // Too little to judge yet: it could still become a competitor for a pending reviewer.
-      if (status === "partial" && !settled && matched !== "reject" && inWindow(head?.startedAtMs)) {
-        complete = false;
-      }
+      // Unfinished: could still become a competitor for a pending reviewer.
+      if (!settled && matched !== "reject" && inWindow(head?.startedAtMs)) complete = false;
     }
     return { candidates, verdicts, complete };
   }

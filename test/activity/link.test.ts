@@ -60,23 +60,27 @@ describe("assignByStartTime with unknown models", () => {
     expect(Object.fromEntries(assigned)).toEqual({ a: "s1", b: "s2" });
   });
 
-  it("rules a session out only for the reviewer whose model differs", () => {
-    const assigned = assignByStartTime(
-      [reviewer("alias", 0, "opusplan"), reviewer("opus", 0, "claude-opus-4-1")],
-      [session("sonnet-session", 300, "claude-sonnet-4-5-20250929")],
-      ENTIRE_START_WINDOW,
-    );
-    expect(Object.fromEntries(assigned)).toEqual({ alias: "sonnet-session" });
-  });
-
-  it("does not let a known model beat an alias that may run the same one", () => {
-    // `opusplan` may run Opus as well: with equal start times neither session is clearly whose.
+  it("lets a known model decide, and the alias take what is left", () => {
     const assigned = assignByStartTime(
       [reviewer("alias", 0, "opusplan"), reviewer("opus", 0, "claude-opus-4-1")],
       [session("sonnet-session", 300, "claude-sonnet-4-5-20250929"), session("opus-session", 400, "claude-opus-4-1-20250805")],
       ENTIRE_START_WINDOW,
     );
-    expect(assigned.size).toBe(0);
+    expect(Object.fromEntries(assigned)).toEqual({ alias: "sonnet-session", opus: "opus-session" });
+  });
+
+  it("gives each reviewer the session of its model before an alias reviewer takes what is closer", () => {
+    // By start time alone, `default` would take the Opus session and leave the Opus reviewer out.
+    const assigned = assignByStartTime(
+      [reviewer("opus", 0, "claude-opus-4-1"), reviewer("sonnet", 1_000, "claude-sonnet-4-5"), reviewer("default", 2_000, "default")],
+      [
+        session("opus-session", 2_100, "claude-opus-4-1-20250805"),
+        session("sonnet-session", 1_100, "claude-sonnet-4-5-20250929"),
+        session("haiku-session", 3_200, "claude-3-5-haiku-20241022"),
+      ],
+      ENTIRE_START_WINDOW,
+    );
+    expect(Object.fromEntries(assigned)).toEqual({ opus: "opus-session", sonnet: "sonnet-session", default: "haiku-session" });
   });
 
   it("leaves alias reviewers unpaired when start times cannot tell them apart", () => {

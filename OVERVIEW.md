@@ -102,7 +102,8 @@ These come from Entire, not from the plugin:
 - If a review's process survives Stop, the plugin reports it, and a new review in that checkout
   cannot start until that process ends.
 - The checkout comparison after a review is limited in time and size. Stopping a review while it
-  finishes ends the comparison too. In both cases the result says which changes may be missing.
+  finishes ends the comparison too. In both cases the result says that changes made during the
+  review may not be listed.
 - When the plugin cleans up a command it ran, such as the status command, a detached child it
   cannot check within the 1 second cleanup budget is left running.
 - Entire keeps the session state of reviewers ended by Stop marked as active.

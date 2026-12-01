@@ -74,6 +74,14 @@ export function compareModels(reviewer: string | undefined, candidate: string | 
   return -1;
 }
 
+/** Whether a candidate can be the reviewer's at all: same agent, started within `window`, no other model. */
+export function pairable(reviewer: MatchReviewer, candidate: MatchCandidate, window: MatchWindow): boolean {
+  if (candidate.startedAtMs === undefined || !agentsCompatible(reviewer.agent, candidate.agent)) return false;
+  const delta = candidate.startedAtMs - reviewer.startedAtMs;
+  if (!(delta >= -window.beforeMs && delta <= window.afterMs)) return false;
+  return compareModels(reviewer.model, candidate.model) >= 0;
+}
+
 /** Start times closer than this cannot tell two candidates (or two reviewers) apart. */
 export const AMBIGUITY_MARGIN_MS = 500;
 
@@ -109,13 +117,13 @@ export function assignByStartTime<R extends MatchReviewer, C extends MatchCandid
   const pairs: Pair[] = [];
   for (const reviewer of reviewers) {
     for (const candidate of candidates) {
-      if (candidate.startedAtMs === undefined) continue;
-      if (!agentsCompatible(reviewer.agent, candidate.agent)) continue;
-      const delta = candidate.startedAtMs - reviewer.startedAtMs;
-      if (!(delta >= -window.beforeMs && delta <= window.afterMs)) continue;
-      const model = compareModels(reviewer.model, candidate.model);
-      if (model < 0 || !compatible(reviewer, candidate)) continue;
-      pairs.push({ reviewer: reviewer.key, candidate: candidate.id, model, distance: Math.abs(delta) });
+      if (!pairable(reviewer, candidate, window) || !compatible(reviewer, candidate)) continue;
+      pairs.push({
+        reviewer: reviewer.key,
+        candidate: candidate.id,
+        model: compareModels(reviewer.model, candidate.model),
+        distance: Math.abs(candidate.startedAtMs! - reviewer.startedAtMs),
+      });
     }
   }
 

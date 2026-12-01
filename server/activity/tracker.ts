@@ -33,6 +33,7 @@ import {
   ENTIRE_START_WINDOW,
   SESSION_FILE_START_WINDOW,
   assignByStartTime,
+  pairable,
   type MatchCandidate,
   type MatchReviewer,
   type MatchWindow,
@@ -331,6 +332,8 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
   /** The session files of one agent that could be a pending reviewer's, and whether all were seen. */
   interface Discovery {
     candidates: FileCandidate[];
+    /** What the heads read in this pass say, by path: a candidate, or `reject`. */
+    verdicts: Map<string, FileCandidate | "reject">;
     /**
      * False while a relevant file is unread (budget) or its head is unfinished but may still turn
      * into a candidate. Heuristic links are only made from a complete set.
@@ -351,6 +354,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
   ): Promise<Discovery> {
     let complete = true;
     const candidates: FileCandidate[] = [];
+    const verdicts = new Map<string, FileCandidate | "reject">();
     const inWindow = (time: number | undefined) =>
       time === undefined ||
       pending.some(
@@ -365,6 +369,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         continue;
       }
       const matched = head ? await match(filePath, head) : undefined;
+      if (matched) verdicts.set(filePath, matched);
       // A final head, or one that stopped changing long enough ago (it will not gain a model now),
       // is a candidate when it matches.
       if (status === "final" || settled) {
@@ -374,7 +379,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
       // Unfinished: could still become a competitor for a pending reviewer.
       if (!settled && matched !== "reject" && inWindow(head?.startedAtMs)) complete = false;
     }
-    return { candidates, complete };
+    return { candidates, verdicts, complete };
   }
 
   async function discoverCodex(pending: Reviewer[]): Promise<Discovery> {
@@ -429,12 +434,17 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     const claimed = (sessionId: string | undefined, transcriptPath: string | undefined) =>
       (sessionId !== undefined && claimedSessions.has(sessionId)) ||
       (transcriptPath !== undefined && claimedPaths.has(transcriptPath));
-    // A session or session file goes to one reviewer only: a proposal for a claimed one is refused.
-    const propose = (key: string, proposal: Proposal): boolean => {
+    // A session or session file goes to one reviewer only, strongest link first: a proposal whose
+    // session or file another reviewer already claimed is refused. The file is the one the link
+    // will follow, also when it is not in the evidence but kept from an earlier poll or found by
+    // the session's id.
+    const propose = async (reviewer: Reviewer, proposal: Proposal): Promise<boolean> => {
       if (claimed(proposal.sessionId, proposal.transcriptPath)) return false;
-      proposals.set(key, proposal);
+      const transcriptPath = proposal.transcriptPath ?? (await transcriptFor(reviewer, proposal));
+      if (claimed(proposal.sessionId, transcriptPath)) return false;
+      proposals.set(reviewer.key, { ...proposal, transcriptPath });
       if (proposal.sessionId) claimedSessions.add(proposal.sessionId);
-      if (proposal.transcriptPath) claimedPaths.add(proposal.transcriptPath);
+      if (transcriptPath) claimedPaths.add(transcriptPath);
       return true;
     };
     /** The session file a link to this record would follow: the record's, else the one Entire's log names. */
@@ -453,7 +463,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
       const owned = records
         .filter((record) => ownedBy(reviewer, record) && !claimed(record.sessionId, pathOf(record)))
         .sort((a, b) => (b.startedAtMs ?? 0) - (a.startedAtMs ?? 0));
-      if (owned[0]) propose(reviewer.key, fromEntire(owned[0], 3));
+      for (const record of owned) if (await propose(reviewer, fromEntire(record, 3))) break;
     }
 
     // 2: a review session of the same agent and model that started just after the reviewer.
@@ -485,7 +495,7 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
       );
       for (const reviewer of byTime) {
         const candidate = candidates.find((entry) => entry.id === assigned.get(reviewer.key));
-        if (candidate) propose(reviewer.key, fromEntire(candidate.record, 2));
+        if (candidate) await propose(reviewer, fromEntire(candidate.record, 2));
       }
     }
 
@@ -512,19 +522,26 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
         for (const reviewer of group) {
           const candidate = candidates.find((entry) => entry.id === assigned.get(reviewer.key));
           if (candidate) {
-            propose(reviewer.key, fileProposal(reviewer, { sessionId: candidate.sessionId, transcriptPath: candidate.id, model: candidate.model }));
+            await propose(reviewer, fileProposal(reviewer, { sessionId: candidate.sessionId, transcriptPath: candidate.id, model: candidate.model }));
           }
         }
         continue;
       }
       // Not everything is read yet: keep earlier file links that nothing contradicts, add none.
       // That includes file links Entire's record of the same session upgraded: they still rest
-      // on the file match.
+      // on the file match, so a file read again that no longer matches (replaced by another
+      // session's or commit's file) drops them.
       for (const reviewer of group) {
         const link = links.get(reviewer.key);
         if (!link?.fileBacked || !link.transcriptPath) continue;
         if (claimed(link.sessionId, link.transcriptPath) || !allowed(reviewer, link.sessionId)) continue;
-        propose(reviewer.key, fileProposal(reviewer, { sessionId: link.sessionId, transcriptPath: link.transcriptPath, model: link.model }));
+        const verdict = discovery.verdicts.get(link.transcriptPath);
+        const contradicted =
+          verdict === "reject" ||
+          (verdict !== undefined &&
+            (verdict.sessionId !== link.sessionId || !pairable(reviewer, verdict, SESSION_FILE_START_WINDOW)));
+        if (contradicted) continue;
+        await propose(reviewer, fileProposal(reviewer, { sessionId: link.sessionId, transcriptPath: link.transcriptPath, model: link.model }));
       }
     }
 
@@ -563,20 +580,32 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
     }
   }
 
+  /**
+   * The session file a proposal without one would follow: the one the reviewer's link to the same
+   * session already follows, else the one found by the session's id.
+   */
+  async function transcriptFor(reviewer: Reviewer, proposal: Proposal): Promise<string | undefined> {
+    const existing = links.get(reviewer.key);
+    if (existing?.transcriptPath && existing.sessionId !== undefined && existing.sessionId === proposal.sessionId) {
+      return existing.transcriptPath;
+    }
+    return findTranscript(proposal, reviewer);
+  }
+
   /** Where a session's file is when Entire's record does not say. */
-  async function findTranscript(link: Link, reviewer: Reviewer): Promise<string | undefined> {
-    const sessionId = link.sessionId;
+  async function findTranscript(proposal: Proposal, reviewer: Reviewer): Promise<string | undefined> {
+    const sessionId = proposal.sessionId;
     if (!sessionId) return undefined;
     const fromLog = log.sessions.get(sessionId)?.transcriptPath;
     if (fromLog) return fromLog;
-    const agent = normalizeAgentName(link.entire?.agent ?? reviewer.agent);
+    const agent = normalizeAgentName(proposal.record?.agent ?? reviewer.agent);
     if (agent === "claude-code") {
       for (const directory of await claudeProjectDirectories(fs, claudeHome, await checkoutMatcher.paths())) {
         const filePath = path.join(directory, `${sessionId}.jsonl`);
         if ((await fs.stat(filePath))?.isFile) return filePath;
       }
     } else if (agent === "codex") {
-      const times = [link.entire?.startedAtMs, reviewer.startedAtMs].filter(
+      const times = [proposal.record?.startedAtMs, reviewer.startedAtMs].filter(
         (time): time is number => time !== undefined && Number.isFinite(time),
       );
       for (const directory of codexDayDirectories(codexHome, times)) {
@@ -589,9 +618,8 @@ export function createActivityTracker(options: ActivityTrackerOptions): Activity
 
   async function follow(reviewer: Reviewer): Promise<void> {
     const link = links.get(reviewer.key);
-    if (!link) return;
-    link.transcriptPath ??= await findTranscript(link, reviewer);
-    if (!link.transcriptPath) return;
+    // Links get their file in relink(), where each file goes to one reviewer only.
+    if (!link?.transcriptPath) return;
     link.tail ??= new JsonlTail(link.transcriptPath, fs);
     const fallbackTime = now();
     const { bytesRead } = await link.tail.read({

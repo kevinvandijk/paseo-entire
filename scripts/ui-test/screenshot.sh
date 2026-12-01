@@ -7,7 +7,12 @@
 source "$(dirname "$0")/common.sh"
 
 require_owned_home
-[ -n "$(test_daemon_pid)" ] || die "the test daemon is not running; run scripts/ui-test/start.sh"
+daemon="$(test_daemon_state)"
+case "$daemon" in
+  running\ *) ;;
+  stopped) die "the test daemon is not running; run scripts/ui-test/start.sh" ;;
+  *) die "$(unknown_daemon_message "$daemon")" ;;
+esac
 helper identity "$TEST_PORT" "$TEST_HOME" || die "127.0.0.1:$TEST_PORT is not the test daemon"
 [ -z "$(capture_pid)" ] || die "another screenshot capture is running (pid $(capture_pid))"
 [ -d "$REPO_DIR/node_modules/playwright" ] || die "playwright is missing; run npm install"

@@ -17,7 +17,13 @@ require_owned_home
 listen="$(helper listen "$TEST_HOME/config.json")"
 [ "$listen" = "127.0.0.1:$TEST_PORT" ] || die "$TEST_HOME/config.json listens on $listen, not 127.0.0.1:$TEST_PORT"
 
-pid="$(test_daemon_pid)"
+daemon="$(test_daemon_state)"
+case "$daemon" in
+  running\ * | stopped) ;;
+  *) die "$(unknown_daemon_message "$daemon")" ;;
+esac
+pid="${daemon#running }"
+[ "$daemon" != "stopped" ] || pid=""
 if [ -n "$pid" ]; then
   [ "$(current_agents_mode)" = "$mode" ] || die "the test daemon is running with $(current_agents_mode) agents; run stop.sh first"
   helper identity "$TEST_PORT" "$TEST_HOME" || die "pid $pid owns the test home's pid file, but the port does not answer as the test daemon"

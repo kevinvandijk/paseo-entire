@@ -21,7 +21,7 @@
 //   proc-state <file>                      prints "alive <pid>", "gone" or "unknown"
 //   proc-signal <file> <signal>            signals the recorded process after checking, right before,
 //                                          that it is still the same one (exit 1 gone, 2 unknown)
-//   daemon-pid <home>                      prints the test daemon's pid when its pid file matches a live process
+//   daemon-state <home> <port>             prints "running <pid>", "stopped" or "unknown <reason>"
 //   listen <config.json>                   prints daemon.listen from a Paseo config
 //   identity <port> <home>                 succeeds when 127.0.0.1:<port> is the daemon of <home>
 
@@ -52,6 +52,72 @@ function checked(action) {
   } catch (error) {
     fail(error instanceof HarnessRefusal ? `refusing: ${error.message}` : String(error && error.message ? error.message : error));
   }
+}
+
+/**
+ * Whether anything answers on 127.0.0.1:<port> as the test daemon of <home>. "stopped" when
+ * nothing does (connection refused, another server, or the home never ran a daemon), "unknown"
+ * when it answers as this daemon or the answer cannot be had.
+ */
+async function probeTestDaemon(home, port) {
+  if (!/^\d+$/.test(port ?? "") || port === "6767") return `unknown no valid test daemon port to check (${port ?? "none"})`;
+  let expected;
+  try {
+    expected = fs.readFileSync(path.join(home, "server-id"), "utf8").trim();
+  } catch (error) {
+    if (error && error.code === "ENOENT") return "stopped";
+    return `unknown cannot read ${path.join(home, "server-id")}`;
+  }
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(3_000) });
+    const status = await response.json().catch(() => undefined);
+    if (status && status.serverId === expected) {
+      return `unknown 127.0.0.1:${port} answers as this test daemon, but its pid file does not match a live process`;
+    }
+    return "stopped";
+  } catch (error) {
+    const code = error && error.cause && error.cause.code;
+    if (code === "ECONNREFUSED") return "stopped";
+    return `unknown cannot check 127.0.0.1:${port} (${code || (error && error.name) || "no answer"})`;
+  }
+}
+
+/**
+ * The test daemon's state, verified: "running <pid>", "stopped" or "unknown <reason>". Only a
+ * verified state lets stop and remove go on; whatever cannot be checked (an unreadable pid file,
+ * a ps that fails or hangs, start times that cannot be compared) is unknown.
+ */
+async function daemonState(home, port) {
+  const pidFile = path.join(home, "paseo.pid");
+  let raw;
+  try {
+    raw = fs.readFileSync(pidFile, "utf8");
+  } catch (error) {
+    if (!error || error.code !== "ENOENT") return `unknown cannot read ${pidFile} (${(error && error.code) || "error"})`;
+  }
+  if (raw !== undefined) {
+    let record;
+    try {
+      record = JSON.parse(raw);
+    } catch {
+      return `unknown ${pidFile} is not valid JSON`;
+    }
+    if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return `unknown ${pidFile} has no valid pid`;
+    const now = processStart(record.pid);
+    if (now.state === "unknown") return `unknown ps could not check process ${record.pid} from ${pidFile}`;
+    if (now.state === "alive") {
+      // `ps` prints the start to the second, here in UTC; the pid file has it in ISO.
+      const startedMs = Date.parse(record.startedAt ?? "");
+      const psMs = Date.parse(`${now.start} UTC`);
+      if (!Number.isFinite(startedMs) || !Number.isFinite(psMs)) {
+        return `unknown cannot compare the start time of process ${record.pid} with ${pidFile}`;
+      }
+      if (Math.abs(startedMs - psMs) <= 2_000) return `running ${record.pid}`;
+      // Another process has that pid now: the recorded daemon is gone.
+    }
+  }
+  // No live daemon behind the pid file: nothing may answer on the port as this daemon either.
+  return probeTestDaemon(home, port);
 }
 
 function rootOf(arg) {
@@ -158,21 +224,11 @@ switch (command) {
     }
     break;
   }
-  case "daemon-pid": {
-    const home = canonical(args[0] ?? "");
-    let record;
-    try {
-      record = JSON.parse(fs.readFileSync(path.join(home, "paseo.pid"), "utf8"));
-    } catch {
-      process.exit(1);
-    }
-    const now = processStart(record?.pid);
-    if (now.state !== "alive") process.exit(1);
-    // `ps` prints the start to the second, here in UTC; the pid file has it in ISO.
-    const startedMs = Date.parse(record?.startedAt ?? "");
-    const psMs = Date.parse(`${now.start} UTC`);
-    if (!Number.isFinite(startedMs) || !Number.isFinite(psMs) || Math.abs(startedMs - psMs) > 2_000) process.exit(1);
-    console.log(record.pid);
+  case "daemon-state": {
+    daemonState(canonical(args[0] ?? ""), args[1]).then(
+      (state) => console.log(state),
+      (error) => console.log(`unknown ${error && error.message ? error.message : String(error)}`),
+    );
     break;
   }
   case "listen": {

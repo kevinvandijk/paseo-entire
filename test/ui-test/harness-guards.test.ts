@@ -1,6 +1,6 @@
 // Guards of the UI test harness (scripts/ui-test): it must never reach a real Paseo home, the
 // user's folders or processes it did not start. Everything here runs in temporary folders.
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -16,6 +16,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const HARNESS = path.resolve(__dirname, "../../scripts/ui-test");
@@ -292,5 +294,98 @@ describe("the fakes", () => {
     const registration = run(agent, ["-p", "--model", "m"], checkout, env);
     expect(registration.status).toBe(3);
     expect(readdirSync(outside)).toEqual([]);
+  });
+});
+
+describe("the test daemon's state", () => {
+  function testHomeWithMarker() {
+    const testHome = path.join(root, "test-home");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    return testHome;
+  }
+
+  /** This process's start time in the pid file's ISO form. */
+  function ownStartIso(): string {
+    const start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], {
+      encoding: "utf8",
+      env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+    return new Date(Date.parse(`${start} UTC`)).toISOString();
+  }
+
+  async function freePort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    return port;
+  }
+
+  /** Asynchronous, so a test server in this process can answer the helper's probe. */
+  function state(testHome: string, port: number): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile(process.execPath, [HELPER, "daemon-state", testHome, String(port)], { encoding: "utf8" }, (error, stdout) =>
+        error ? reject(error) : resolve(stdout.trim()),
+      );
+    });
+  }
+
+  it("is running only for a live process whose start time matches the pid file", async () => {
+    const testHome = testHomeWithMarker();
+    const port = await freePort();
+    writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: process.pid, startedAt: ownStartIso() }));
+    expect(await state(testHome, port)).toBe(`running ${process.pid}`);
+  });
+
+  it("is stopped only when that is verified: no pid file, or a gone process and nothing answering as it", async () => {
+    const testHome = testHomeWithMarker();
+    const port = await freePort();
+    expect(await state(testHome, port)).toBe("stopped");
+    const dead = spawnSync("/usr/bin/true").pid as number;
+    writeFileSync(path.join(testHome, "paseo.pid"), JSON.stringify({ pid: dead, startedAt: new Date().toISOString() }));
+    writeFileSync(path.join(testHome, "server-id"), "srv_test\n");
+    expect(await state(testHome, port)).toBe("stopped");
+  });
+
+  it("is unknown when the pid file, the process or the port cannot be checked", async () => {
+    const testHome = testHomeWithMarker();
+    const port = await freePort();
+    const pidFile = path.join(testHome, "paseo.pid");
+    writeFileSync(pidFile, "{ not json");
+    expect(await state(testHome, port)).toMatch(/^unknown .*not valid JSON/);
+    writeFileSync(pidFile, JSON.stringify({ pid: "1234", startedAt: new Date().toISOString() }));
+    expect(await state(testHome, port)).toMatch(/^unknown .*no valid pid/);
+    writeFileSync(pidFile, JSON.stringify({ pid: process.pid, startedAt: "not a time" }));
+    expect(await state(testHome, port)).toMatch(/^unknown cannot compare the start time/);
+
+    // The pid file names a gone process, but the port still answers as this test daemon.
+    writeFileSync(path.join(testHome, "server-id"), "srv_test\n");
+    const dead = spawnSync("/usr/bin/true").pid as number;
+    writeFileSync(pidFile, JSON.stringify({ pid: dead, startedAt: new Date().toISOString() }));
+    const server = createServer((_request, response) => response.end(JSON.stringify({ serverId: "srv_test" })));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const answering = (server.address() as AddressInfo).port;
+      expect(await state(testHome, answering)).toMatch(/^unknown .*answers as this test daemon/);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("makes stop.sh and remove.sh refuse, and keep the test home, while the daemon's state is unknown", () => {
+    const testHome = testHomeWithMarker();
+    writeFileSync(path.join(testHome, "paseo.pid"), "{ unreadable");
+    const bin = path.join(root, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, "paseo"), "#!/bin/sh\nexit 0\n");
+    chmodSync(path.join(bin, "paseo"), 0o755);
+    const env = { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, PASEO_TEST_HOME: testHome };
+    for (const script of ["stop.sh", "remove.sh"]) {
+      const result = spawnSync("/bin/bash", [path.join(HARNESS, script), ...(script === "remove.sh" ? ["--yes"] : [])], { encoding: "utf8", env });
+      expect(result.status, script).not.toBe(0);
+      expect(result.stderr, script).toMatch(/cannot verify whether the test daemon is running: .*paseo\.pid is not valid JSON/);
+      expect(result.stderr, script).toMatch(/paseo daemon status --home/);
+      expect(existsSync(path.join(testHome, ".paseo-entire-ui-test")), script).toBe(true);
+    }
   });
 });

@@ -107,6 +107,9 @@ function processStart(pid) {
   const result = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
     encoding: "utf8",
     env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+    // A ps that hangs is an answer we cannot use: unknown.
+    timeout: 5_000,
+    killSignal: "SIGKILL",
   });
   if (result.error) return { state: "unknown" };
   const out = (result.stdout || "").trim();

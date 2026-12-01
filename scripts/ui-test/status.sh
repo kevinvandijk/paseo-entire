@@ -9,9 +9,15 @@ if ! helper marker-check "$TEST_HOME" >/dev/null 2>&1; then
   echo "Setup:       none (run scripts/ui-test/setup.sh)"
   exit 0
 fi
-pid="$(test_daemon_pid)"
-if [ -z "$pid" ]; then
+daemon="$(test_daemon_state)"
+pid=""
+case "$daemon" in
+  running\ *) pid="${daemon#running }" ;;
+esac
+if [ "$daemon" = "stopped" ]; then
   echo "Daemon:      not running"
+elif [ -z "$pid" ]; then
+  echo "Daemon:      unknown: ${daemon#unknown }"
 else
   echo "Daemon:      running, pid $pid, $(current_agents_mode) agents"
   if helper identity "$TEST_PORT" "$TEST_HOME" 2>/dev/null; then

@@ -42,6 +42,11 @@ The test daemon never touches a regular Paseo setup or your agent folders:
   cannot be recorded does not run. `stop.sh` signals only a process whose start time still matches,
   checked again right before each signal. A record that cannot be checked is kept and reported,
   and `remove.sh` refuses to delete anything while one exists.
+- The test daemon's state is one of three, each verified: running (its pid file matches a live
+  process started at that time), stopped (no live process behind the pid file, and nothing
+  answers on the port as this daemon), or unknown (the pid file, `ps` or the port could not be
+  checked). `start.sh`, `stop.sh` and `remove.sh` refuse while it is unknown and say what could
+  not be checked; `remove.sh` deletes the test home only after a verified stop.
 
 ## Requirements
 
@@ -176,7 +181,8 @@ Nothing else is written outside the test home, except by a real review (see abov
 scripts/ui-test/remove.sh --yes
 ```
 
-This refuses while a screenshot capture runs. Otherwise it stops the test daemon and the fake
+This refuses while a screenshot capture runs or the test daemon's state cannot be verified.
+Otherwise it stops the test daemon and the fake
 processes, waits for them, checks that none of them still runs, and deletes the test home (only
 a folder with the harness's marker). By hand:
 

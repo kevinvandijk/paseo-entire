@@ -33,13 +33,23 @@ if [ -e "$CAPTURE_FILE" ]; then
   [ "$(capture_state)" != "gone" ] || helper remove-inside "$TEST_HOME" "$CAPTURE_FILE" || true
 fi
 
-pid="$(test_daemon_pid)"
-if [ -n "$pid" ]; then
-  ptest daemon stop --timeout 30 || true
-  [ -z "$(wait_gone "$pid" 40)" ] || left="$left daemon:$pid"
-else
-  echo "The test daemon is not running."
-fi
+# Only a verified state goes on: a daemon that cannot be checked is never reported as stopped.
+daemon="$(test_daemon_state)"
+case "$daemon" in
+  running\ *)
+    pid="${daemon#running }"
+    ptest daemon stop --timeout 30 || true
+    [ -z "$(wait_gone "$pid" 40)" ] || left="$left daemon:$pid"
+    daemon="$(test_daemon_state)"
+    case "$daemon" in
+      stopped) ;;
+      unknown\ *) die "$(unknown_daemon_message "$daemon")" ;;
+      *) left="$left daemon:${daemon#running }" ;;
+    esac
+    ;;
+  stopped) echo "The test daemon is not running." ;;
+  *) die "$(unknown_daemon_message "$daemon")" ;;
+esac
 
 # fake_records prints "alive <pid> <record>" or "unknown <record>".
 while read -r state rest; do

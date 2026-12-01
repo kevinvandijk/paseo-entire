@@ -25,8 +25,11 @@ helper() {
   "$NODE_BIN" "$HARNESS_DIR/helper.cjs" "$@"
 }
 
-REAL_HOME="$(helper canonical "$HOME")"
-TEST_HOME="$(helper canonical "${PASEO_TEST_HOME:-$REAL_HOME/.paseo-test}")"
+# Every check here fails explicitly: these scripts may be sourced in a context where `set -e` is
+# off (bash 4 and later ignore it inside `source file && ...`), and a guard must still stop them.
+REAL_HOME="$(helper canonical "$HOME")" || die "cannot resolve HOME ($HOME)"
+TEST_HOME="$(helper canonical "${PASEO_TEST_HOME:-$REAL_HOME/.paseo-test}")" || die "cannot resolve the test home"
+[ -n "$REAL_HOME" ] && [ -n "$TEST_HOME" ] || die "cannot resolve HOME or the test home"
 TEST_PORT="${PASEO_TEST_PORT:-6871}"
 PLUGIN_ID="${PASEO_TEST_PLUGIN_ID:-paseo-entire-ui-test}"
 
@@ -41,7 +44,7 @@ esac
 helper guard-home "$TEST_HOME" \
   --not-containing "$REAL_HOME" "$REAL_HOME/Library" "$REAL_HOME/.config" \
   --not-within "$REAL_HOME/.paseo" "${PASEO_HOME:-$REAL_HOME/.paseo}" "$REAL_HOME/.claude" "$REAL_HOME/.codex" \
-  "$REAL_HOME/.agents" "$REAL_HOME/Library" "$REPO_DIR" >/dev/null
+  "$REAL_HOME/.agents" "$REAL_HOME/Library" "$REPO_DIR" >/dev/null || die "not using $TEST_HOME as the test home"
 
 FAKE_DIR="$TEST_HOME/fake"
 FIXTURES_DIR="$TEST_HOME/fixtures"
@@ -124,9 +127,16 @@ listening_pid() {
   lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1 || true
 }
 
-# The test daemon's pid, only when its pid file matches a live process started at that time.
-test_daemon_pid() {
-  helper daemon-pid "$TEST_HOME" 2>/dev/null || true
+# The test daemon's verified state: "running <pid>" (its pid file matches a live process started
+# at that time), "stopped" (no live process behind the pid file, and nothing answers on the port
+# as this daemon), or "unknown <reason>" when either cannot be checked.
+test_daemon_state() {
+  helper daemon-state "$TEST_HOME" "$TEST_PORT" 2>/dev/null || echo "unknown the state check itself failed"
+}
+
+# What to tell the person when the test daemon's state is unknown.
+unknown_daemon_message() {
+  echo "cannot verify whether the test daemon is running: ${1#unknown }. Check it with \"paseo daemon status --home $TEST_HOME\"; if it runs, stop it with \"paseo daemon stop --home $TEST_HOME\"; then run this again"
 }
 
 # A process record's state: "alive <pid>", "gone" or "unknown" (verified by pid and start time).

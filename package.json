@@ -1,0 +1,49 @@
+{
+  "name": "@kevinvandijk/paseo-entire",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Start Entire code reviews from Paseo and follow them live.",
+  "license": "MIT",
+  "author": "Kevin van Dijk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kevinvandijk/paseo-entire.git"
+  },
+  "homepage": "https://github.com/kevinvandijk/paseo-entire#readme",
+  "bugs": {
+    "url": "https://github.com/kevinvandijk/paseo-entire/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "entire",
+    "code-review"
+  ],
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.client.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check:client": "node scripts/check-client.mjs"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.15.0",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^24.19.2",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.0",
+    "zod": "^4.4.3"
+  }
+}

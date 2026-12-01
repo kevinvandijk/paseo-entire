@@ -25,7 +25,7 @@ export interface ReviewSection {
   verdict?: string;
 }
 
-const MAX_SECTION_CHARS = 64 * 1024;
+export const MAX_SECTION_CHARS = 64 * 1024;
 const MAX_JUDGE_CHARS = 16 * 1024;
 const MAX_NOTES = 50;
 const MAX_NOTE_CHARS = 1000;
@@ -223,11 +223,12 @@ export class ReviewOutputParser {
       const current = this.sections[this.sections.length - 1];
       const scanner = this.sectionScanners[this.sectionScanners.length - 1];
       if (current && scanner) {
-        const before = current.text.length;
+        const before = current.text;
         current.text = appendCapped(current.text, line, MAX_SECTION_CHARS);
-        // Only text that was kept counts, one line at a time.
-        if (current.text.length !== before) {
-          const verdict = scanner.push(line);
+        // Only text that was kept counts: when the cap cut this line, just its kept start.
+        if (current.text.length !== before.length) {
+          const kept = current.text.slice(before === "" ? 0 : before.length + 1);
+          const verdict = scanner.push(kept);
           if (verdict) current.verdict = verdict;
         }
       }

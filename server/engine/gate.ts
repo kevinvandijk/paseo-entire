@@ -38,6 +38,10 @@ export async function runStatusCommand(
     signal: options.signal,
   });
   const checkedAt = options.now().toISOString();
+  // A cancelled run is reported as cancelled whatever else happened to it, so it is never cached.
+  if (result.aborted) {
+    return { aborted: true, gate: { state: "failed", checkedAt, exitCode: null, output: commandFailureReason(result) } };
+  }
   if (result.timedOut) {
     return {
       aborted: false,
@@ -51,11 +55,8 @@ export async function runStatusCommand(
       gate: { state: "failed", checkedAt, exitCode: result.exitCode, output: "The status command's output did not finish." },
     };
   }
-  if (result.aborted || result.startError) {
-    return {
-      aborted: result.aborted,
-      gate: { state: "failed", checkedAt, exitCode: null, output: commandFailureReason(result) },
-    };
+  if (result.startError) {
+    return { aborted: false, gate: { state: "failed", checkedAt, exitCode: null, output: commandFailureReason(result) } };
   }
   if (!result.truncated) {
     try {
@@ -76,7 +77,6 @@ export async function runStatusCommand(
   };
 }
 
-/** Caches status command results per checkout and command for a minute. */
 /**
  * Caches status command results per checkout and command for a minute. Only work that cannot be
  * cancelled is shared: a run's own (abortable) status command runs outside the cache and is

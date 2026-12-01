@@ -62,7 +62,7 @@ export function createReviewEngine(options: {
     },
     resolveExecutable,
     markerExists,
-    snapshotCheckout: (cwd) => snapshotCheckout(runCommand, cwd),
+    snapshotCheckout: (cwd, signal) => snapshotCheckout(runCommand, cwd, { signal }),
     signal: signalProcess,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     createActivityTracker: options.createActivityTracker,

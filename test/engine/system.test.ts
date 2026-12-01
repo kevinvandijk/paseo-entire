@@ -289,6 +289,30 @@ describe("status command", () => {
     ).toBe("timeout");
   });
 
+  it("never shares a cancelled result, even one whose output was also cut off", async () => {
+    let calls = 0;
+    const run = async () => {
+      calls += 1;
+      return {
+        exitCode: null,
+        signal: null,
+        stdout: '{"outcome":"pass"}',
+        stderr: "",
+        timedOut: false,
+        aborted: calls === 1,
+        truncated: false,
+        outputIncomplete: calls === 1,
+      };
+    };
+    const cancelled = await runStatusCommand(run, ["scripts/review-gate", "status"], options);
+    expect(cancelled.aborted).toBe(true);
+    const cache = new GateStatusCache(run, now);
+    cache.store("/", ["scripts/review-gate", "status"], cancelled);
+    const fresh = await cache.get("/", ["scripts/review-gate", "status"], { cwd: "/", env });
+    expect(calls).toBe(2);
+    expect(fresh).toMatchObject({ aborted: false, gate: { state: "ok" } });
+  });
+
   it("shares only completed, uncancelled results", async () => {
     const cache = new GateStatusCache(runCommand, now);
     const script = node('console.log("{}")');
@@ -652,9 +676,45 @@ describe("checkout snapshots", () => {
   });
 
   it("never reports a capped snapshot as unchanged", async () => {
-    const before = await snapshotCheckout(runCommand, repo, { maxEntries: 1 });
-    expect(before.incomplete).toBe(true);
-    const after = await snapshotCheckout(runCommand, repo, { maxEntries: 1 });
-    expect(compareCheckouts(before, after)).toEqual({ changedPaths: [], incomplete: true });
+    // Its own changed paths, so it does not depend on what earlier tests left behind.
+    writeFileSync(path.join(repo, "capped-one.txt"), "1\n");
+    writeFileSync(path.join(repo, "capped-two.txt"), "2\n");
+    try {
+      const before = await snapshotCheckout(runCommand, repo, { maxEntries: 1 });
+      expect(before.incomplete).toBe(true);
+      const after = await snapshotCheckout(runCommand, repo, { maxEntries: 1 });
+      expect(compareCheckouts(before, after)).toEqual({ changedPaths: [], incomplete: true });
+    } finally {
+      rmSync(path.join(repo, "capped-one.txt"));
+      rmSync(path.join(repo, "capped-two.txt"));
+    }
+  });
+
+  it("stops reading content when its byte budget runs out, and says so", async () => {
+    writeFileSync(path.join(repo, "budget.txt"), "x".repeat(4096));
+    try {
+      const limited = await snapshotCheckout(runCommand, repo, { maxBytes: 100 });
+      expect(limited.incomplete).toBe(true);
+      expect(limited.entries?.get("budget.txt")?.endsWith("\0?")).toBe(true);
+      // Compared with a full snapshot, the path is uncertain, not reported as changed.
+      const full = await snapshotCheckout(runCommand, repo);
+      expect(compareCheckouts(limited, full)?.changedPaths ?? []).not.toContain("budget.txt");
+      expect(compareCheckouts(limited, full)?.incomplete).toBe(true);
+    } finally {
+      rmSync(path.join(repo, "budget.txt"));
+    }
+  });
+
+  it("ends early when stopped or out of time", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const started = Date.now();
+    expect(await snapshotCheckout(runCommand, repo, { signal: controller.signal })).toEqual({
+      head: null,
+      entries: null,
+      incomplete: true,
+    });
+    expect((await snapshotCheckout(runCommand, repo, { timeMs: 0 })).incomplete).toBe(true);
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 });

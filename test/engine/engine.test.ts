@@ -964,4 +964,54 @@ describe("findings from the review of the run engine", () => {
     await tick;
     expect((await run(engine, id)).reviewers[0]?.activity).toBeUndefined();
   });
+
+  it("keeps the checkout taken while a custom command that survived Stop still runs", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    // A gate without an Entire child or marker, which outside detection cannot recognize.
+    system.process(pid, 1, "bun scripts/review-gate.ts run");
+    system.unkillable.add(pid);
+    await engine.tick();
+    await engine.stop(id);
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    expect((await run(engine, id)).phase).toBe("stopped");
+    expect(await engine.start({ workspaceId: "ws-example" })).toMatchObject({ ok: false, error: { code: "run_active" } });
+
+    // Once that process is really gone, the checkout is free again.
+    const survivor = system.lastLaunch;
+    system.unkillable.delete(pid);
+    system.kill(pid);
+    survivor.exit({ exitCode: null, signal: "SIGKILL" });
+    const next = await engine.start({ workspaceId: "ws-example" });
+    expect(next.ok).toBe(true);
+  });
+
+  it("gives a reused pid's process tree to its own reviewer, not the finished one", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, CLAUDE, 10);
+    system.process(pid + 10, pid + 1, "entire hooks claude-code stop", 9);
+    await engine.tick();
+    // That reviewer ends; a new one starts later with the same pid and another child.
+    system.kill(pid + 10);
+    system.kill(pid + 1);
+    await engine.tick();
+    system.advance(5_000);
+    system.process(pid + 1, pid, CLAUDE, 0);
+    system.process(pid + 20, pid + 1, "entire hooks claude-code user-prompt-submit", 0);
+    await engine.tick();
+    const reviewers = system.trackers[0]?.reviewers;
+    const list = typeof reviewers === "function" ? reviewers() : (reviewers ?? []);
+    expect(list.map((reviewer) => [reviewer.key, reviewer.descendantPids])).toEqual([
+      ["claude-code:model-a", [pid + 1, pid + 10]],
+      ["claude-code:model-a#2", [pid + 1, pid + 20]],
+    ]);
+    expect((await run(engine, id)).reviewers.map((reviewer) => reviewer.status)).toEqual(["finished", "running"]);
+  });
 });

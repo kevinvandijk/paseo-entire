@@ -68,7 +68,8 @@ export interface EngineDependencies {
   readFile: CheckDependencies["readFile"];
   resolveExecutable: CheckDependencies["resolveExecutable"];
   markerExists(gitDir: string, markerFile: string): Promise<boolean>;
-  snapshotCheckout(cwd: string): Promise<CheckoutState>;
+  /** Bounded in time and bytes; `signal` ends it early. */
+  snapshotCheckout(cwd: string, signal?: AbortSignal): Promise<CheckoutState>;
   signal: Signaller;
   sleep(ms: number): Promise<void>;
   createActivityTracker?: ActivityTrackerFactory;
@@ -184,6 +185,12 @@ export class ReviewEngine {
   private readonly lastDetection = new Map<string, number>();
   private discovery?: { atMs: number; snapshot: Promise<{ tree: ProcessTree; cwds: Map<number, string | null> }> };
   private readonly checkoutOfCwd = new Map<string, { atMs: number; toplevel: string | null }>();
+  /**
+   * Roots that survived Stop's escalation. The engine still holds each as an unreaped child, so
+   * `hasExited()` tells exactly when that process (not a later one with its pid) is gone. Until
+   * then its checkout stays taken, whatever phase the run shows.
+   */
+  private readonly survivingRoots: { cwd: string; launched: LaunchedReview }[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private ticking = false;
   private disposed = false;
@@ -217,6 +224,12 @@ export class ReviewEngine {
     await this.detectExternal(context, true).catch((error) =>
       console.error("Looking for reviews started outside Paseo failed", error),
     );
+    if (this.hasSurvivingRoot(context.cwd)) {
+      return rpcFailure(
+        "run_active",
+        "A process from an earlier review in this checkout did not stop and is still running. End it before starting a new review.",
+      );
+    }
     // Another workspace on the same checkout counts too: two reviews must not share a checkout.
     const active =
       this.store.activeFor(input.workspaceId)[0] ??
@@ -457,7 +470,8 @@ export class ReviewEngine {
         state.failure = `The review did not start: ${blocker.title}.`;
         return this.finish(record, "failed");
       }
-      record.checkoutBefore = await this.deps.snapshotCheckout(context.cwd);
+      // Stop during the checks ends this snapshot early.
+      record.checkoutBefore = await this.deps.snapshotCheckout(context.cwd, record.abort.signal);
       if (record.stopRequested) return this.finish(record, "stopped");
 
       state.phase = "starting";
@@ -613,8 +627,22 @@ export class ReviewEngine {
           : `${command} ended before Entire produced a result.`;
       this.finish(record, "failed");
     }
-    // A surviving root still writes its output files; leave them for the sweep.
-    if (!record.rootSurvived) await record.launched?.dispose().catch(() => {});
+    // A surviving root still writes its output files; leave them for the sweep, and keep the
+    // checkout taken until it is gone.
+    if (record.rootSurvived && record.launched) {
+      this.survivingRoots.push({ cwd: context.cwd, launched: record.launched });
+    } else {
+      await record.launched?.dispose().catch(() => {});
+    }
+  }
+
+  private hasSurvivingRoot(cwd: string): boolean {
+    for (let index = this.survivingRoots.length - 1; index >= 0; index -= 1) {
+      if ((this.survivingRoots[index] as { launched: LaunchedReview }).launched.hasExited()) {
+        this.survivingRoots.splice(index, 1);
+      }
+    }
+    return this.survivingRoots.some((entry) => entry.cwd === cwd);
   }
 
   private reportShutdown(record: RunRecord): void {
@@ -804,7 +832,9 @@ export class ReviewEngine {
       }
       applyObservedProcesses(state, observation, this.deps.now().toISOString());
       for (const process of observation.reviewers) {
-        const reviewer = state.reviewers.find((entry) => entry.pid === process.pid);
+        // The same process the reviewer row was made for: a reused pid belongs to another row.
+        const startedAt = new Date(process.startedAtMs).toISOString();
+        const reviewer = state.reviewers.find((entry) => entry.pid === process.pid && entry.startedAt === startedAt);
         if (reviewer) record.reviewerPids.set(reviewer.key, process.descendantPids);
       }
     }

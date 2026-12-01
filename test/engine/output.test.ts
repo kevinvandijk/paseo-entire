@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ReviewOutputParser, cleanLine, parseVerdict } from "../../server/engine/output";
+import { MAX_SECTION_CHARS, ReviewOutputParser, cleanLine, parseVerdict } from "../../server/engine/output";
 import { REVIEW_STDERR, REVIEW_STDOUT } from "../fixtures/entire";
 
 function parse(lines: readonly string[], stderr: readonly string[] = []) {
@@ -96,6 +96,22 @@ describe("ReviewOutputParser", () => {
     ]);
     expect(parser.sections[0]?.text).toContain("Review complete.");
     expect(parser.findingsHandle).toBe("20260102T030405");
+  });
+
+  it("reads a verdict only from the part of a line that was kept", () => {
+    const kept = "Verdict: reject.";
+    const parser = new ReviewOutputParser();
+    parser.stdout("# claude-code:model-a  (claude-code, model model-a) review");
+    // Fill the section so that only "V" of the next line still fits.
+    const filler = "x".repeat(MAX_SECTION_CHARS - 1 - kept.length - 2);
+    parser.stdout(filler);
+    parser.stdout(kept);
+    parser.stdout("Verdict: approve.");
+    const section = parser.sections[0];
+    expect(section?.text.length).toBe(MAX_SECTION_CHARS);
+    expect(section?.text.endsWith(`${kept}\nV`)).toBe(true);
+    expect(section?.verdict).toBe("reject");
+    expect(section?.verdict).toBe(parseVerdict(section?.text ?? ""));
   });
 
   it("keeps each section's verdict equal to parsing its whole text", () => {

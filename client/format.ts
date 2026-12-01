@@ -1,11 +1,8 @@
 /** Times and paths as the panel shows them. Pure functions; `now` is passed in for tests. */
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-function startOfDay(timeMs: number): number {
-  const date = new Date(timeMs);
-  date.setHours(0, 0, 0, 0);
-  return date.getTime();
+/** Whether two times fall on the same local calendar day. */
+function sameDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 
 function timeOfDay(date: Date, locale?: string): string {
@@ -16,10 +13,12 @@ function timeOfDay(date: Date, locale?: string): string {
 export function formatClock(iso: string, nowMs: number, locale?: string): string {
   const date = new Date(iso);
   if (!Number.isFinite(date.getTime())) return "";
-  const day = startOfDay(date.getTime());
-  const today = startOfDay(nowMs);
-  if (day === today) return `Today ${timeOfDay(date, locale)}`;
-  if (today - day === DAY_MS) return `Yesterday ${timeOfDay(date, locale)}`;
+  const now = new Date(nowMs);
+  if (sameDay(date, now)) return `Today ${timeOfDay(date, locale)}`;
+  // The calendar's previous day: a day is 23 or 25 hours long when daylight saving time changes.
+  const yesterday = new Date(nowMs);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (sameDay(date, yesterday)) return `Yesterday ${timeOfDay(date, locale)}`;
   const options: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
   if (new Date(nowMs).getFullYear() !== date.getFullYear()) options.year = "numeric";
   return `${new Intl.DateTimeFormat(locale, options).format(date)}, ${timeOfDay(date, locale)}`;

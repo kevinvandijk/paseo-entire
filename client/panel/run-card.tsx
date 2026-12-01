@@ -21,6 +21,7 @@ import {
   judgeName,
   liveTitle,
   originText,
+  outputArea,
   reviewerLines,
   runDurationMs,
   runStatus,
@@ -304,21 +305,46 @@ export function RunBody({ run, context }: { run: PanelRun; context: RunContext }
     staleTime: Infinity,
     gcTime: Infinity,
   });
-  if (run.phase === "failed") return <FailedBody run={run} context={context} outputTail={detail.data?.outputTail} loading={detail.isLoading} />;
+  // A failed load says so where the output would be, with "Try again"; a missing output says nothing.
+  const load: OutputLoad = {
+    loading: detail.isLoading,
+    ...(detail.isError && !detail.data
+      ? { error: detail.error instanceof Error ? detail.error.message : String(detail.error), retrying: detail.isFetching }
+      : {}),
+    retry: () => void detail.refetch(),
+  };
+  if (run.phase === "failed") return <FailedBody run={run} context={context} outputTail={detail.data?.outputTail} load={load} />;
   if (run.phase === "stopped") return <StoppedBody run={run} context={context} />;
-  return <DoneBody run={run} context={context} outputs={detail.data?.reviewerOutputs} loading={detail.isLoading} />;
+  return <DoneBody run={run} context={context} outputs={detail.data?.reviewerOutputs} load={load} />;
+}
+
+/** How a finished run's details (reviewer outputs, output tail) are loading. */
+interface OutputLoad {
+  loading: boolean;
+  error?: string;
+  retrying?: boolean;
+  retry(): void;
+}
+
+function LoadFailed({ load }: { load: OutputLoad }) {
+  return (
+    <View style={{ gap: 6 }}>
+      <ErrorLine message={copy.resultsFailed(load.error ?? "")} />
+      <Button label={copy.tryAgain} icon="RefreshCw" busy={load.retrying === true} onPress={load.retry} />
+    </View>
+  );
 }
 
 function DoneBody({
   run,
   context,
   outputs,
-  loading,
+  load,
 }: {
   run: PanelRun;
   context: RunContext;
   outputs?: Record<string, string>;
-  loading: boolean;
+  load: OutputLoad;
 }) {
   const text = useText();
   const { width } = useUi();
@@ -375,7 +401,7 @@ function DoneBody({
               key={line.key}
               line={line}
               output={outputs?.[line.key]}
-              loading={loading}
+              load={load}
               expanded={expanded.has(line.key)}
               onToggle={() => toggle(line.key)}
               wide={width === "wide"}
@@ -409,14 +435,14 @@ const OUTPUT_CLAMP = 360;
 function ReviewerOutputRow({
   line,
   output,
-  loading,
+  load,
   expanded,
   onToggle,
   wide,
 }: {
   line: ReviewerLine;
   output?: string;
-  loading: boolean;
+  load: OutputLoad;
   expanded: boolean;
   onToggle(): void;
   wide: boolean;
@@ -425,6 +451,7 @@ function ReviewerOutputRow({
   const { theme } = useUi();
   const [showAll, setShowAll] = useState(false);
   const [height, setHeight] = useState(0);
+  const area = outputArea({ loading: load.loading, ...(load.error ? { error: load.error } : {}), ...(output ? { output } : {}) });
   return (
     <CardRow>
       <Pressable
@@ -450,8 +477,10 @@ function ReviewerOutputRow({
       </Pressable>
       {expanded ? (
         <View style={{ marginLeft: 20, borderLeftWidth: 2, borderLeftColor: theme.colors.border, paddingLeft: 10, marginTop: 6 }}>
-          {loading ? (
+          {area === "loading" ? (
             <Text style={text.secondary}>{copy.loadingResults}</Text>
+          ) : area === "error" ? (
+            <LoadFailed load={load} />
           ) : output ? (
             <>
               <View
@@ -504,18 +533,19 @@ function FailedBody({
   run,
   context,
   outputTail,
-  loading,
+  load,
 }: {
   run: PanelRun;
   context: RunContext;
   outputTail?: string;
-  loading: boolean;
+  load: OutputLoad;
 }) {
   const text = useText();
   const start = useRpc(startReviewRpc);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MaybeText>(null);
   const output = outputTail?.trimEnd().split("\n").slice(-OUTPUT_LINES).join("\n");
+  const area = outputArea({ loading: load.loading, ...(load.error ? { error: load.error } : {}), ...(output ? { output } : {}) });
   const spawnFailed = run.failure?.startsWith("Could not start") ?? false;
   const showSettings = spawnFailed || (context.repo.mode === "command" && typeof run.exitCode === "number");
   const retry = async () => {
@@ -537,10 +567,17 @@ function FailedBody({
         <Text style={text.body}>{failureReason(run)}</Text>
       </CardRow>
       {finishedSections(run).includes("problems") ? <Problems run={run} /> : null}
-      {loading ? (
+      {area === "loading" ? (
         <CardRow>
           <Text style={text.secondary}>{copy.loadingResults}</Text>
         </CardRow>
+      ) : area === "error" ? (
+        <>
+          <SectionTitle icon="SquareTerminal" title={copy.outputTitle} />
+          <CardRow first>
+            <LoadFailed load={load} />
+          </CardRow>
+        </>
       ) : output ? (
         <>
           <SectionTitle icon="SquareTerminal" title={copy.outputTitle} />

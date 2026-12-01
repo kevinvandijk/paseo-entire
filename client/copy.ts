@@ -16,6 +16,7 @@ export const copy = {
   setupFootnote: "Settings are saved on this Paseo host and shared by the repository's worktrees.",
 
   checking: "Checking setup…",
+  setupNotChecked: "Setup not checked",
   ready: (version?: string) => (version ? `Ready · Entire ${version}` : "Ready"),
   readyWithWarnings: (count: number, version?: string) =>
     `Ready with ${count} ${count === 1 ? "warning" : "warnings"}${version ? ` · Entire ${version}` : ""}`,
@@ -114,6 +115,7 @@ export const copy = {
   stoppedByYou: (time: string) => `Stopped by you at ${time}. Entire did not finish, so there are no results.`,
   stoppedOutside: "The review was stopped. Entire did not finish, so there are no results.",
   loadingResults: "Loading results…",
+  resultsFailed: (message: string) => `Could not load the results: ${message}`,
   showMore: "Show more",
   showAll: "Show all",
   showAllLines: (count: number) => `Show all ${count} lines`,
@@ -137,6 +139,7 @@ export const copy = {
     typeof code === "number" ? `The status command failed (exit code ${code}).` : "The status command failed.",
   gateNotJson: "The status command did not print JSON.",
   gateTimeout: "The status command did not finish within 60 s.",
+  gateUnavailable: (message: string) => `Could not get the gate status: ${message}`,
   gateDuringRun: "Updates when the review finishes.",
   gateDetails: "Details",
   gateRawJson: "Raw JSON",
@@ -161,6 +164,7 @@ export const copy = {
     openInPanel: "Open in panel",
     judgeStarts: (label: string) => (label ? `Judge: ${label}, starts when every reviewer is done` : "Judge starts when every reviewer is done"),
     judgeRunning: (label: string) => (label ? `Judge: ${label}, combining the reviews` : "The judge is combining the reviews"),
+    judgeDone: (label: string) => (label ? `Judge: ${label}, finished` : "The judge has finished"),
     showDetails: "Show details",
     hideDetails: "Hide details",
     exitCode: (code: number) => `exit code ${code}`,
@@ -192,6 +196,7 @@ export const copy = {
     partial: "Showing the agents found so far. This host has more agents than could be listed, so some may be missing.",
     partialEmpty: "No agents of this workspace were found among the first ones listed. This host has more agents than could be listed; copy the message to send it yourself.",
     loadingPreview: "Composing the message…",
+    previewFailed: (message: string) => `Could not compose the message: ${message}`,
     status: { idle: "Idle", running: "Working", attention: "Needs input" },
   },
 

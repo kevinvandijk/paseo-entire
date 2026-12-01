@@ -138,13 +138,27 @@ export interface TimelinePublisherDependencies {
   now(): number;
   /** How often runs are checked for changes; 0 disables the timer (tests call `tick()`). */
   intervalMs?: number;
+  /** How long an append may take before it counts as failed (defaults to `APPEND_TIMEOUT_MS`). */
+  appendTimeoutMs?: number;
 }
 
 /** Re-append on any change of phase or reviewer state; activity text at most this often. */
 export const ACTIVITY_INTERVAL_MS = 5_000;
 /** While a run is active, append at least this often so the row shows it is alive. */
 export const HEARTBEAT_INTERVAL_MS = 30_000;
-const MAX_FAILURES = 5;
+/** A failed append is tried again after 1 s, 2 s, 4 s and so on, at most 30 s apart. */
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 30_000;
+/**
+ * A run whose row could not be updated for this long is given up, finished or not. Long enough
+ * for the host to come back from a restart; the client marks a silent live row stale after 90 s.
+ */
+export const RETRY_WINDOW_MS = 10 * 60_000;
+/**
+ * An append that has not settled by then counts as failed, so one stalled call cannot hold up
+ * every row. One that lands later is followed by the run's current row (it may be older).
+ */
+export const APPEND_TIMEOUT_MS = 15_000;
 
 interface TrackedRun {
   agentId: string;
@@ -152,7 +166,13 @@ interface TrackedRun {
   activity?: string;
   publishedAtMs?: number;
   failures: number;
+  /** When the current run of failed appends began. */
+  failingSinceMs?: number;
+  /** No append before this (backoff after a failure). */
+  retryAtMs?: number;
 }
+
+type PublishOutcome = "published" | "unchanged" | "failed" | "waiting";
 
 /** Keeps each plugin run's row in the timeline of the agent that started it up to date. */
 export class TimelinePublisher {
@@ -168,8 +188,7 @@ export class TimelinePublisher {
     if (!run.startingAgentId || this.disposed) return "none";
     const tracked: TrackedRun = { agentId: run.startingAgentId, failures: 0 };
     this.tracked.set(run.id, tracked);
-    const ok = await this.publish(run.id, tracked, run);
-    if (!ok) {
+    if ((await this.publish(run.id, tracked, run)) === "failed") {
       this.tracked.delete(run.id);
       return "unavailable";
     }
@@ -189,9 +208,13 @@ export class TimelinePublisher {
           this.tracked.delete(runId);
           continue;
         }
-        const ok = await this.publish(runId, tracked, run, true);
+        const outcome = await this.publish(runId, tracked, run, true);
         // A finished run's row is final once published: the phase is part of what triggers it.
-        if (ok ? isTerminalPhase(run.phase) : tracked.failures >= MAX_FAILURES) this.tracked.delete(runId);
+        // Until then a failing append is retried, a finished run's included, for a while.
+        const published = outcome === "published" || outcome === "unchanged";
+        const givenUp =
+          outcome === "failed" && this.deps.now() - (tracked.failingSinceMs ?? this.deps.now()) >= RETRY_WINDOW_MS;
+        if ((published && isTerminalPhase(run.phase)) || givenUp) this.tracked.delete(runId);
       }
     } finally {
       this.ticking = false;
@@ -209,7 +232,7 @@ export class TimelinePublisher {
     return this.tracked.size;
   }
 
-  private async publish(runId: string, tracked: TrackedRun, run: RunState, onlyIfDue = false): Promise<boolean> {
+  private async publish(runId: string, tracked: TrackedRun, run: RunState, onlyIfDue = false): Promise<PublishOutcome> {
     const nowMs = this.deps.now();
     const row = fitToBudget(projectRun(run, new Date(nowMs).toISOString()));
     const structure = JSON.stringify({
@@ -224,10 +247,11 @@ export class TimelinePublisher {
         structure !== tracked.structure ||
         (activity !== tracked.activity && since >= ACTIVITY_INTERVAL_MS) ||
         (!isTerminalPhase(run.phase) && since >= HEARTBEAT_INTERVAL_MS);
-      if (!due) return true;
+      if (!due) return "unchanged";
     }
+    if (tracked.retryAtMs !== undefined && nowMs < tracked.retryAtMs) return "waiting";
     try {
-      await this.deps.append(tracked.agentId, {
+      await this.appendWithin(runId, tracked.agentId, {
         id: timelineRowId(runId),
         kind: TIMELINE_ROW_KIND,
         version: TIMELINE_ROW_VERSION,
@@ -235,14 +259,60 @@ export class TimelinePublisher {
       });
     } catch (error) {
       tracked.failures += 1;
+      tracked.failingSinceMs ??= nowMs;
+      tracked.retryAtMs = nowMs + Math.min(RETRY_BASE_MS * 2 ** (tracked.failures - 1), RETRY_MAX_MS);
       console.error("Updating the review's timeline row failed", error);
-      return false;
+      return "failed";
     }
     tracked.failures = 0;
+    tracked.failingSinceMs = undefined;
+    tracked.retryAtMs = undefined;
     tracked.structure = structure;
     tracked.activity = activity;
     tracked.publishedAtMs = nowMs;
-    return true;
+    return "published";
+  }
+
+  /** Appends, failing after the timeout. A late append is followed by the run's current row. */
+  private async appendWithin(
+    runId: string,
+    agentId: string,
+    item: Parameters<TimelinePublisherDependencies["append"]>[1],
+  ): Promise<void> {
+    const timeoutMs = this.deps.appendTimeoutMs ?? APPEND_TIMEOUT_MS;
+    const append = this.deps.append(agentId, item);
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error(`The host did not answer within ${Math.round(timeoutMs / 1000)} s.`));
+      }, timeoutMs);
+    });
+    void append.then(
+      () => {
+        if (timedOut) this.republish(runId, agentId);
+      },
+      () => undefined,
+    );
+    try {
+      await Promise.race([append, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Appends the run's current row on the next pass, also for a run no longer followed. */
+  private republish(runId: string, agentId: string): void {
+    if (this.disposed || !this.deps.getRun(runId)) return;
+    const tracked = this.tracked.get(runId);
+    if (tracked) {
+      tracked.structure = undefined;
+      tracked.retryAtMs = undefined;
+    } else {
+      this.tracked.set(runId, { agentId, failures: 0 });
+    }
+    this.schedule();
   }
 
   private schedule(): void {

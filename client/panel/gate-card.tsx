@@ -4,7 +4,8 @@ import { describeGateValue, humanizeKey, itemLabel, summarizeGate } from "../../
 import type { GateState } from "../../shared/run-state";
 import { copy } from "../copy";
 import { formatClock, formatRelative } from "../format";
-import { Badge, Button, Card, CardRow, CardTitle, CodeBlock, Disclosure, IconButton, TextButton, useText, useUi } from "../ui-kit";
+import { gateCardBody } from "../run-view";
+import { Badge, Button, Card, CardRow, CardTitle, CodeBlock, Disclosure, ErrorLine, IconButton, TextButton, useText, useUi } from "../ui-kit";
 
 const MAX_DEPTH = 4;
 
@@ -18,11 +19,14 @@ export function GateCard({
   statusCommand,
   duringRun,
   now,
+  error,
   onRefresh,
 }: {
   gate: GateState | null | undefined;
   loading: boolean;
   refreshing: boolean;
+  /** Why the gate status could not be read (the RPC failed); the last result stays shown. */
+  error?: string;
   statusCommand: string;
   duringRun: boolean;
   now: number;
@@ -34,6 +38,7 @@ export function GateCard({
   const summary = gate?.json !== undefined ? summarizeGate(gate.json) : undefined;
   const [detailsOpen, setDetailsOpen] = useState<MaybeOpen>(undefined);
   const showDetails = detailsOpen ?? !summary?.recognized;
+  const body = gateCardBody({ loading, refreshing, hasGate: Boolean(gate), ...(error ? { error } : {}) });
   const trailing = (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       {gate?.checkedAt ? <Text style={text.meta}>{formatRelative(gate.checkedAt, now)}</Text> : null}
@@ -44,10 +49,15 @@ export function GateCard({
     <Card>
       <CardTitle icon="ShieldCheck" title={copy.gateTitle} trailing={trailing} />
       <CardRow>
-        {loading || (refreshing && !gate) ? (
+        {body === "loading" ? (
           <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
             <ActivityIndicator size="small" color={theme.colors.accent} />
             <Text style={text.secondary}>{copy.gateLoading(statusCommand)}</Text>
+          </View>
+        ) : body === "error" ? (
+          <View style={{ gap: 6 }}>
+            <ErrorLine message={copy.gateUnavailable(error ?? "")} />
+            <Button label={copy.tryAgain} icon="RefreshCw" onPress={onRefresh} />
           </View>
         ) : !gate ? null : gate.state === "timeout" ? (
           <Text style={text.warning}>{copy.gateTimeout}</Text>
@@ -79,6 +89,7 @@ export function GateCard({
             {rawOpen ? <CodeBlock text={JSON.stringify(gate.json, null, 2) ?? ""} copyLabel={copy.copyGateJson} /> : null}
           </View>
         )}
+        {body === "gate" && error && !refreshing ? <ErrorLine message={copy.gateUnavailable(error)} /> : null}
         {duringRun && gate ? <Text style={text.secondary}>{copy.gateDuringRun}</Text> : null}
       </CardRow>
     </Card>

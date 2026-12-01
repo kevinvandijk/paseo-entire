@@ -59,6 +59,26 @@ export const pathEntrySchema = z
   .refine((path) => !path.includes(":"), "A PATH entry cannot contain \":\".")
   .refine((path) => !path.includes("\0"), "The path contains a NUL character.");
 
+/** The longest repository label the settings hold. */
+export const LABEL_MAX_LENGTH = 200;
+
+/**
+ * A repository label as it can be saved: trimmed, and cut with "…" when longer than the limit (a
+ * generated one, from a very long folder name or remote, cannot be edited in the form).
+ */
+export function fitLabel(label: string | undefined): string | undefined {
+  const trimmed = label?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= LABEL_MAX_LENGTH) return trimmed;
+  let kept = "";
+  // By code point, so a character outside the BMP is never split.
+  for (const character of trimmed) {
+    if (kept.length + character.length > LABEL_MAX_LENGTH - 1) break;
+    kept += character;
+  }
+  return `${kept.trimEnd()}…`;
+}
+
 export const repoKeySchema = z
   .string()
   .min(1)
@@ -85,7 +105,7 @@ export const repoSettingsSchema = z
     /** Directories put in front of PATH for every command run for this repository. */
     extraPath: z.array(pathEntrySchema).max(32, "Too many PATH entries.").default([]),
     /** How the repository is shown (`owner/name` from its remote, else its folder), saved with it. */
-    label: z.string().trim().max(200).optional(),
+    label: z.string().trim().max(LABEL_MAX_LENGTH).optional(),
   })
   .superRefine((repo, context) => {
     if (repo.mode === "command" && repo.command === undefined) {

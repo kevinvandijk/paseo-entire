@@ -1,5 +1,5 @@
 import type { RepoInspection } from "../shared/rpc";
-import { type EntireSettings, type ReviewMode, type SettingsIssue, checkSettingsWrite, repoSettingsFor } from "../shared/settings";
+import { type EntireSettings, type ReviewMode, type SettingsIssue, checkSettingsWrite, fitLabel, repoSettingsFor } from "../shared/settings";
 import { copy } from "./copy";
 import { FORM_ERRORS, type RepoDraft, type RepoDraftField, isDraftField, validateRepoDraft } from "./repo-draft";
 
@@ -64,7 +64,7 @@ export async function submitRepoForm(input: {
   let inspection: RepoInspection | undefined;
   if (input.target.kind === "edit") {
     key = input.target.key;
-    label = input.inspection?.label ?? input.base.values.repos[key]?.label;
+    label = fitLabel(input.inspection?.label ?? input.base.values.repos[key]?.label);
   } else if (!input.path.trim()) {
     errors.path = FORM_ERRORS.pathRequired;
   } else {
@@ -76,7 +76,7 @@ export async function submitRepoForm(input: {
       if (repoSettingsFor(input.base.values, inspection.repo.key)) errors.path = FORM_ERRORS.alreadySetUp;
       else {
         key = inspection.repo.key;
-        label = inspection.label;
+        label = fitLabel(inspection.label);
       }
     }
   }

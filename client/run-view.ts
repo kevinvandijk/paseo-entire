@@ -310,19 +310,63 @@ export function originText(run: PanelRun, agentTitle?: string): string {
 }
 
 export type SetupLine =
-  | { kind: "running"; text: string }
+  | { kind: "running" | "unchecked"; text: string }
   | { kind: "ok" | "warnings" | "blocker"; text: string; tone: Tone };
 
-/** The setup line under the header, from the checks. */
+/**
+ * The setup line under the header, from the checks. Without checks it is "Checking setup…" while
+ * they run, and a neutral "Setup not checked" once they failed (the error shows under it).
+ */
 export function setupLine(
   checks: { items: readonly { level: string; title: string }[]; entireVersion?: string } | undefined,
+  failed = false,
 ): SetupLine {
-  if (!checks) return { kind: "running", text: copy.checking };
+  if (!checks) return failed ? { kind: "unchecked", text: copy.setupNotChecked } : { kind: "running", text: copy.checking };
   const blocker = checks.items.find((item) => item.level === "blocker");
   if (blocker) return { kind: "blocker", text: copy.cannotStart(blocker.title), tone: "danger" };
   const warnings = checks.items.filter((item) => item.level === "warning").length;
   if (warnings > 0) return { kind: "warnings", text: copy.readyWithWarnings(warnings, checks.entireVersion), tone: "warning" };
   return { kind: "ok", text: copy.ready(checks.entireVersion), tone: "success" };
+}
+
+/**
+ * Where a finished run's output would show: "Loading results…", the load error with "Try again",
+ * the output, or nothing when the run has none.
+ */
+export function outputArea(input: { loading: boolean; error?: string; output?: string }): "loading" | "error" | "output" | "none" {
+  if (input.loading) return "loading";
+  if (input.output) return "output";
+  return input.error ? "error" : "none";
+}
+
+/**
+ * What the gate card's body shows: a spinner while the first result loads, the error with "Try
+ * again" when there is no result to show, else the result (a later failure shows under it).
+ */
+export function gateCardBody(input: { loading: boolean; refreshing: boolean; hasGate: boolean; error?: string }): "loading" | "error" | "gate" | "empty" {
+  if (input.loading || (input.refreshing && !input.hasGate)) return "loading";
+  if (input.hasGate) return "gate";
+  return input.error ? "error" : "empty";
+}
+
+/** A request to show a run in the panel ("Open in panel"); `seq` tells repeated requests apart. */
+export interface FocusRequest {
+  runId: string;
+  seq: number;
+}
+
+/**
+ * The history run to expand for a focus request, once per request: later polls must not expand a
+ * run the person collapsed again. Undefined when the request was handled or its run is not listed.
+ */
+export function historyFocusTarget(
+  request: FocusRequest | undefined,
+  handledSeq: number,
+  runs: readonly Pick<PanelRun, "id">[],
+): { runId: string; index: number } | undefined {
+  if (!request || request.seq <= handledSeq) return undefined;
+  const index = runs.findIndex((run) => run.id === request.runId);
+  return index === -1 ? undefined : { runId: request.runId, index };
 }
 
 /**

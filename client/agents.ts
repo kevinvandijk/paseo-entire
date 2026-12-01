@@ -56,6 +56,14 @@ export function agentChoices(agents: readonly AgentLike[], workspaceId: string, 
   });
 }
 
+/**
+ * The agent to select after the list loads: the one already selected while it is still listed,
+ * else the first (the default target). An agent closed since the last load is not kept.
+ */
+export function keptSelection(current: string | null, list: readonly Pick<AgentChoice, "id">[]): string | null {
+  if (current !== null && list.some((agent) => agent.id === current)) return current;
+  return list[0]?.id ?? null;
+}
 
 export interface AgentPage {
   entries: readonly { agent: AgentLike }[];

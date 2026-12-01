@@ -45,6 +45,8 @@ function lineStatus(line: SetupLine) {
   switch (line.kind) {
     case "running":
       return { kind: "spinner", tone: "running", label: copy.checking } as const;
+    case "unchecked":
+      return { kind: "circle", tone: "neutral", label: line.text } as const;
     case "ok":
       return { kind: "check", tone: "success", label: line.text } as const;
     case "warnings":
@@ -70,7 +72,10 @@ export function SetupStatus({
 }) {
   const text = useText();
   const { width } = useUi();
-  const line = setupLine(data && !refreshing ? { items: data.checks, entireVersion: data.entireVersion } : undefined);
+  const line = setupLine(
+    data && !refreshing ? { items: data.checks, entireVersion: data.entireVersion } : undefined,
+    error !== undefined && !refreshing,
+  );
   const items = data?.checks.filter((item) => item.level !== "ok") ?? [];
   const worst = items.some((item) => item.level === "blocker") ? "danger" : items.some((item) => item.level === "warning") ? "warning" : "neutral";
   return (

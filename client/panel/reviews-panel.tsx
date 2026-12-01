@@ -8,7 +8,8 @@ import { gateStatusRpc, runChecksRpc } from "../../shared/rpc";
 import { copy } from "../copy";
 import { QUERY_ROOT, useNow, usePanelState } from "../hooks";
 import { settingsChanged, settingsQueryKey } from "../query-keys";
-import { isActiveRun, splitRuns } from "../run-view";
+import { settleRpc } from "../rpc-outcome";
+import { type FocusRequest, isActiveRun, splitRuns } from "../run-view";
 import { RUN_START_BOOST_MS, lastRunStart, noteRunStarted, openRepoSettings, pendingRunFocus, subscribeRunFocus, subscribeRunStarts } from "../store";
 import { Button, ErrorLine, IconButton, UiProvider, useText, useUi, widthClass } from "../ui-kit";
 import { GateCard } from "./gate-card";
@@ -18,6 +19,7 @@ import { NotGitNotice, SetupCallToAction, SetupStatus } from "./setup";
 import { StartArea } from "./start-area";
 
 type MaybeRunId = string | undefined;
+type MaybeMessage = string | undefined;
 
 /** The "Entire Reviews" workspace panel. */
 export function ReviewsPanel(props: PluginWorkspacePanelProps) {
@@ -78,14 +80,14 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
   }, [boostUntil]);
 
   // "Open in panel": the run to show arrives through the client store.
-  const [focusRunId, setFocusRunId] = useState<MaybeRunId>(undefined);
+  const [focus, setFocus] = useState<FocusRequest | undefined>(undefined);
   const handledFocus = useRef(0);
   useEffect(() => {
     const observe = () => {
       const request = pendingRunFocus(workspaceId, handledFocus.current);
       if (!request) return;
       handledFocus.current = request.seq;
-      setFocusRunId(request.runId);
+      setFocus({ runId: request.runId, seq: request.seq });
     };
     observe();
     return subscribeRunFocus(observe);
@@ -111,11 +113,15 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
     enabled: configured,
     staleTime: 60_000,
   });
+  // A failed "Check again" keeps the last result and says why under the setup line.
+  const [checksRefreshError, setChecksRefreshError] = useState<MaybeMessage>(undefined);
   const refreshChecks = async () => {
     setChecksRefreshing(true);
+    setChecksRefreshError(undefined);
     try {
-      const result = await runChecks({ workspaceId, refresh: true });
-      if (result.ok) queryClient.setQueryData(checksKey, result);
+      const outcome = await settleRpc(() => runChecks({ workspaceId, refresh: true }));
+      if (outcome.ok) queryClient.setQueryData(checksKey, outcome.value);
+      else setChecksRefreshError(outcome.message);
     } finally {
       setChecksRefreshing(false);
     }
@@ -138,11 +144,14 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
     enabled: configured && repo?.hasStatusCommand === true,
     staleTime: 60_000,
   });
+  const [gateRefreshError, setGateRefreshError] = useState<MaybeMessage>(undefined);
   const refreshGate = async () => {
     setGateRefreshing(true);
+    setGateRefreshError(undefined);
     try {
-      const result = await gateStatus({ workspaceId, refresh: true });
-      if (result.ok) queryClient.setQueryData(gateKey, result.gate);
+      const outcome = await settleRpc(() => gateStatus({ workspaceId, refresh: true }));
+      if (outcome.ok) queryClient.setQueryData(gateKey, outcome.value.gate);
+      else setGateRefreshError(outcome.message);
     } finally {
       setGateRefreshing(false);
     }
@@ -161,7 +170,10 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
     ...(navigation?.openAgent ? { openAgent: (agentId: string) => navigation.openAgent({ agentId }) } : {}),
   };
   const sentFor = (runId: string) => state?.sent[runId] ?? [];
-  const historyFocus = focusRunId && focusRunId !== card?.id ? focusRunId : undefined;
+  const historyFocus = focus && focus.runId !== card?.id ? focus : undefined;
+  const errorText = (error: unknown) => (error instanceof Error ? error.message : error ? String(error) : undefined);
+  const checksError = checksRefreshError ?? (checks.isError ? errorText(checks.error) : undefined);
+  const gateError = gateRefreshError ?? (gate.isError ? errorText(gate.error) : undefined);
 
   const subtitle = repo
     ? [repo.label, repo.status === "configured" ? (repo.mode === "command" ? copy.customMode : copy.profileMode(repo.profile)) : undefined]
@@ -206,7 +218,7 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
             <>
               <SetupStatus
                 {...(checks.data ? { data: checks.data } : {})}
-                {...(checks.error instanceof Error ? { error: checks.error.message } : {})}
+                {...(checksError ? { error: checksError } : {})}
                 now={now}
                 refreshing={checksRefreshing || checks.isFetching}
                 onRefresh={() => void refreshChecks()}
@@ -227,7 +239,8 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
             <GateCard
               gate={gate.data}
               loading={gate.isLoading}
-              refreshing={gateRefreshing}
+              refreshing={gateRefreshing || gate.isFetching}
+              {...(gateError ? { error: gateError } : {})}
               statusCommand={repo.statusCommand ?? ""}
               duringRun={active}
               now={now}
@@ -235,7 +248,7 @@ function PanelBody({ workspaceId, revision, navigation }: PluginWorkspacePanelPr
             />
           ) : null}
           {!active && card ? <RunCard run={card} context={{ ...runContext, sent: sentFor(card.id) }} /> : null}
-          <HistoryCard runs={history} context={runContext} sentFor={sentFor} {...(historyFocus ? { focusRunId: historyFocus } : {})} />
+          <HistoryCard runs={history} context={runContext} sentFor={sentFor} {...(historyFocus ? { focus: historyFocus } : {})} />
         </>
       ) : null}
     </ScrollView>

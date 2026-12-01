@@ -164,15 +164,39 @@ export function applyObservedProcesses(
   }
 }
 
-/** Reviewers (and the judge) still marked running when the review ended have finished. */
-export function markReviewersFinished(state: RunState, now: string): void {
+/**
+ * Reviewers (and the judge) still marked running when the review ended have finished, or, when
+ * the person stopped the review, were stopped by it. `runningAtStop` names the reviewers that
+ * were still running when Stop was requested: their processes can vanish while the run is
+ * stopping, which marks them finished, but Stop ended them. Reviewers that finished earlier keep
+ * that.
+ */
+export function markReviewersFinished(
+  state: RunState,
+  now: string,
+  options: { stopped?: boolean; runningAtStop?: ReadonlySet<string> } = {},
+): void {
   for (const reviewer of state.reviewers) {
-    if (reviewer.status === "running" || reviewer.status === "pending") {
-      reviewer.status = "finished";
+    const killedByStop = options.stopped === true && options.runningAtStop?.has(reviewer.key) === true && reviewer.status === "finished";
+    if (reviewer.status === "running" || reviewer.status === "pending" || killedByStop) {
+      reviewer.status = options.stopped ? "stopped" : "finished";
       reviewer.endedAt ??= now;
     }
   }
   if (state.judge?.startedAt && !state.judge.endedAt) state.judge.endedAt = now;
+}
+
+/** Statuses of a reviewer that has not ended yet (or whose end is not known). */
+const LIVE_STATUSES: ReadonlySet<ReviewerStatus> = new Set(["pending", "running", "unknown"]);
+
+/**
+ * Gives every reviewer that has left running, pending or unknown an end time, so its duration
+ * stops counting. An end seen earlier (its process exiting) is kept.
+ */
+export function settleReviewerTimes(state: RunState, now: string): void {
+  for (const reviewer of state.reviewers) {
+    if (!LIVE_STATUSES.has(reviewer.status) && reviewer.startedAt) reviewer.endedAt ??= now;
+  }
 }
 
 function settleFromCounts(state: RunState, counts: ReviewerCounts): void {
@@ -193,7 +217,7 @@ function updateRunFindings(state: RunState): void {
  * Applies what the output parser has read so far. Returns each reviewer's output by key, for the
  * run detail.
  */
-export function applyOutput(state: RunState, parser: ReviewOutputParser): Map<string, string> {
+export function applyOutput(state: RunState, parser: ReviewOutputParser, now: string): Map<string, string> {
   const outputs = new Map<string, string>();
   const assigned = matchReviewers(state.reviewers, parser.sections);
   parser.sections.forEach((section, index) => {
@@ -227,6 +251,7 @@ export function applyOutput(state: RunState, parser: ReviewOutputParser): Map<st
   if (parser.findingsHandle) state.findingsHandle = parser.findingsHandle;
   state.stderrNotes = [...parser.notes];
   if (parser.tail) state.outputTail = parser.tail;
+  settleReviewerTimes(state, now);
   return outputs;
 }
 
@@ -250,7 +275,7 @@ function manifestStatus(status: string | undefined): ReviewerStatus {
  * Applies Entire's run manifest: statuses, session ids and which reviewers it recorded. Returns
  * the outputs it holds by reviewer key.
  */
-export function applyManifest(state: RunState, entry: ManifestFile): Map<string, string> {
+export function applyManifest(state: RunState, entry: ManifestFile, now: string): Map<string, string> {
   const outputs = new Map<string, string>();
   const { manifest } = entry;
   const matched = new Set<Reviewer>();
@@ -285,6 +310,7 @@ export function applyManifest(state: RunState, entry: ManifestFile): Map<string,
     state.judgeSummary = manifest.aggregate_output.trim().slice(0, 16 * 1024);
   }
   if (!state.verdict && manifest.aggregate_output) state.verdict = parseVerdict(manifest.aggregate_output);
+  settleReviewerTimes(state, now);
   return outputs;
 }
 

@@ -292,6 +292,30 @@ describe("status command", () => {
     ).toBe("timeout");
   });
 
+  it("keys cached status results by the effective PATH as well as the command", async () => {
+    let runs = 0;
+    const fakeRun: Parameters<typeof runStatusCommand>[0] = async () => {
+      runs += 1;
+      return { exitCode: 0, signal: null, stdout: "{}", stderr: "", timedOut: false, aborted: false, truncated: false };
+    };
+    const cache = new GateStatusCache(fakeRun, now);
+    const argv = ["scripts/review-gate", "status"];
+    await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/usr/bin" } });
+    await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/usr/bin" } });
+    expect(runs).toBe(1);
+    // Extra PATH entries changed in the settings: the old result must not come back.
+    await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/opt/tools/bin:/usr/bin" } });
+    expect(runs).toBe(2);
+    // A run's own result is shared under its PATH only.
+    const own = await runStatusCommand(fakeRun, argv, { cwd: "/tmp/example-repo", env: { PATH: "/opt/other/bin" }, now });
+    cache.store("/tmp/example-repo", argv, { env: { PATH: "/opt/other/bin" } }, own);
+    expect(await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/opt/other/bin" } })).toBe(own);
+    expect(runs).toBe(3);
+    await cache.get("/tmp/example-repo", argv, { cwd: "/tmp/example-repo", env: { PATH: "/usr/local/bin" } });
+    expect(runs).toBe(4);
+  });
+
+
   it("never shares a cancelled result, even one whose output was also cut off", async () => {
     let calls = 0;
     const run = async () => {
@@ -310,7 +334,7 @@ describe("status command", () => {
     const cancelled = await runStatusCommand(run, ["scripts/review-gate", "status"], options);
     expect(cancelled.aborted).toBe(true);
     const cache = new GateStatusCache(run, now);
-    cache.store("/", ["scripts/review-gate", "status"], cancelled);
+    cache.store("/", ["scripts/review-gate", "status"], { env }, cancelled);
     const fresh = await cache.get("/", ["scripts/review-gate", "status"], { cwd: "/", env });
     expect(calls).toBe(2);
     expect(fresh).toMatchObject({ aborted: false, gate: { state: "ok" } });
@@ -324,7 +348,7 @@ describe("status command", () => {
     setTimeout(() => controller.abort(), 100);
     const aborted = await pending;
     expect(aborted.aborted).toBe(true);
-    cache.store("/", script, aborted);
+    cache.store("/", script, { env }, aborted);
     const first = await cache.get("/", script, { cwd: "/", env });
     expect(first.gate.state).toBe("ok");
     expect(await cache.get("/", script, { cwd: "/", env })).toBe(first);

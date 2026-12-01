@@ -90,8 +90,12 @@ export class GateStatusCache {
     private readonly now: () => Date,
   ) {}
 
-  private key(cacheKey: string, argv: readonly string[]): string {
-    return `${cacheKey}\0${argv.join("\0")}`;
+  /**
+   * The effective PATH is part of the key: a repository's extra PATH entries change which programs
+   * the command finds, so a result from before a settings change is never reused.
+   */
+  private key(cacheKey: string, argv: readonly string[], env: NodeJS.ProcessEnv): string {
+    return `${cacheKey}\0${argv.join("\0")}\0${env.PATH ?? ""}`;
   }
 
   get(
@@ -99,7 +103,7 @@ export class GateStatusCache {
     argv: readonly string[],
     options: { cwd: string; env: NodeJS.ProcessEnv; refresh?: boolean },
   ): Promise<StatusResult> {
-    const key = this.key(cacheKey, argv);
+    const key = this.key(cacheKey, argv, options.env);
     const cached = this.entries.get(key);
     const nowMs = this.now().getTime();
     if (cached && !options.refresh && nowMs - cached.atMs < STATUS_CACHE_MS) return cached.result;
@@ -109,9 +113,9 @@ export class GateStatusCache {
   }
 
   /** Shares a completed result that was produced outside the cache. */
-  store(cacheKey: string, argv: readonly string[], result: StatusResult): void {
+  store(cacheKey: string, argv: readonly string[], options: { env: NodeJS.ProcessEnv }, result: StatusResult): void {
     if (result.aborted) return;
-    this.entries.set(this.key(cacheKey, argv), { atMs: this.now().getTime(), result: Promise.resolve(result) });
+    this.entries.set(this.key(cacheKey, argv, options.env), { atMs: this.now().getTime(), result: Promise.resolve(result) });
   }
 }
 

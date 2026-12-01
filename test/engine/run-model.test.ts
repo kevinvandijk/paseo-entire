@@ -82,7 +82,7 @@ describe("reviewers", () => {
           { agent: "claude-code", label: "claude-code:a  (claude-code, model a)", status: "failed", output: "- [high] x.ts:1: broken" },
         ],
       },
-    });
+    }, NOW);
     expect(state.reviewers).toEqual([
       expect.objectContaining({
         key: "claude-code:a",
@@ -117,7 +117,7 @@ describe("reviewers", () => {
     ]) {
       parser.stdout(line);
     }
-    applyOutput(state, parser);
+    applyOutput(state, parser, NOW);
     expect(state.reviewers.map((reviewer) => [reviewer.pid, reviewer.label, reviewer.verdict])).toEqual([
       [1, "codex:n", "reject"],
       [2, "codex:m", "approve"],

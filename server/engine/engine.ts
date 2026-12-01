@@ -10,6 +10,7 @@ import {
   type ActivityTracker,
   type ActivityTrackerFactory,
   type ReviewerProcessInfo,
+  applyActivityResult,
   noActivityTracker,
 } from "./activity-port";
 import { type CheckoutChange, type CheckoutState, compareCheckouts } from "./checkout";
@@ -103,6 +104,8 @@ interface RunRecord {
   exit?: ExitInfo;
   exitedAtMs?: number;
   stopRequested: boolean;
+  /** Reviewers still running or starting when Stop was requested: Stop ends them. */
+  runningAtStop?: ReadonlySet<string>;
   /**
    * Set when Stop came after Entire produced its result: what it ended. The run still ends as
    * done.
@@ -135,6 +138,8 @@ interface RunRecord {
   trackerBusy: boolean;
   /** Each reviewer's process tree, by reviewer key, from the latest observation. */
   reviewerPids: Map<string, number[]>;
+  /** Session ids that came from the activity tracker (not from Entire's records), by reviewer key. */
+  trackerSessionIds: Map<string, string>;
   outputQueue: Promise<void>;
   reviewerOutputs: Map<string, string>;
   changedPaths: string[];
@@ -298,6 +303,9 @@ export class ReviewEngine {
 
     record.stopRequested = true;
     state.stopRequested = true;
+    record.runningAtStop = new Set(
+      state.reviewers.filter((reviewer) => reviewer.status === "running" || reviewer.status === "pending").map((reviewer) => reviewer.key),
+    );
     const command = formatCommandLine(state.command);
     const rootRunning = record.launched !== undefined && !record.launched.hasExited();
     // Entire's result already exists when the run is finishing, or when its completion was parsed
@@ -461,6 +469,7 @@ export class ReviewEngine {
       identities: new Map(),
       trackerBusy: false,
       reviewerPids: new Map(),
+      trackerSessionIds: new Map(),
       outputQueue: Promise.resolve(),
       reviewerOutputs: new Map(),
       changedPaths: [],
@@ -541,7 +550,9 @@ export class ReviewEngine {
       const lines = await launched.readOutput(final);
       for (const line of lines.stdout) parser.stdout(line);
       for (const line of lines.stderr) parser.stderr(line);
-      for (const [key, output] of applyOutput(record.state, parser)) record.reviewerOutputs.set(key, output);
+      for (const [key, output] of applyOutput(record.state, parser, this.deps.now().toISOString())) {
+        record.reviewerOutputs.set(key, output);
+      }
     });
     record.outputQueue = next.catch(() => {});
     await next;
@@ -593,7 +604,10 @@ export class ReviewEngine {
 
     // A stopped run stays stopping until its whole process tree is gone.
     if (record.stopRequested) await this.terminate(record);
-    markReviewersFinished(state, this.deps.now().toISOString());
+    markReviewersFinished(state, this.deps.now().toISOString(), {
+      stopped: record.stopRequested === true,
+      ...(record.runningAtStop ? { runningAtStop: record.runningAtStop } : {}),
+    });
 
     if (!exit.startError) {
       // A run the user stopped has no result to compare with Entire's records.
@@ -719,9 +733,14 @@ export class ReviewEngine {
       sessionIds: await this.runSessionIds(record).catch(() => new Set<string>()),
     });
     if (!manifest) return false;
-    for (const [key, output] of applyManifest(state, manifest)) {
+    for (const [key, output] of applyManifest(state, manifest, this.deps.now().toISOString())) {
       // Entire's printed section holds every message; the manifest only the final one.
       if (!record.reviewerOutputs.has(key)) record.reviewerOutputs.set(key, output);
+    }
+    // Entire's records own these reviewers' session ids from now on, even where the tracker
+    // set the same id first.
+    for (const reviewer of state.reviewers) {
+      if (reviewer.inManifest && reviewer.sessionId !== undefined) record.trackerSessionIds.delete(reviewer.key);
     }
     return true;
   }
@@ -739,7 +758,7 @@ export class ReviewEngine {
       signal: record.abort.signal,
     });
     if (result.aborted) return true;
-    this.gateCache.store(context.cwd, repo.statusCommand, result);
+    this.gateCache.store(context.cwd, repo.statusCommand, { env: context.env }, result);
     state.gate = { ...state.gate, ...result.gate };
     return false;
   }
@@ -920,14 +939,13 @@ export class ReviewEngine {
     record.trackerBusy = true;
     try {
       const results = await record.tracker.poll();
-      // A poll that finished after the run ended must not change the finished run.
-      if (record.finalizing) return;
+      // A reply that arrives once the run is being finalized or has ended is out of date: the
+      // manifest and Entire's output own the reviewers from here on.
+      if (record.finalizing || isTerminalPhase(state.phase)) return;
       for (const [key, result] of results) {
         const reviewer = state.reviewers.find((entry) => entry.key === key);
         if (!reviewer) continue;
-        if (result.activity) reviewer.activity = result.activity;
-        if (result.sessionId && !reviewer.sessionId) reviewer.sessionId = result.sessionId;
-        if (result.model && !reviewer.model) reviewer.model = result.model;
+        applyActivityResult(reviewer, result, record.trackerSessionIds);
       }
     } catch (error) {
       console.error("Reading reviewer activity failed", error);

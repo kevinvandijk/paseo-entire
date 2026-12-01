@@ -3,7 +3,11 @@
   "name": "Entire Reviews",
   "icon": "assets/icon.png",
   "description": "Start Entire code reviews from Paseo and follow them live.",
-  "media": [],
+  "media": [
+    "assets/screenshot-review-done.png",
+    "assets/screenshot-reviewing-dark.png",
+    "assets/screenshot-review-done-dark.png"
+  ],
   "requirements": {
     "paseo": ">=0.15.0"
   }

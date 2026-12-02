@@ -130,8 +130,14 @@ The plugin's own RPC errors cannot come from the fakes, so for these the harness
 test-only hook in the plugin (`server/test-faults.ts`): in fake mode `start.sh` gives the test
 daemon `PASEO_ENTIRE_UI_TEST_FAULTS`, naming `<test home>/fake/faults.json`. The driver writes
 that file per state; each entry, keyed by RPC name, makes that RPC wait and/or return a typed
-error. Without the variable, which nothing but the harness sets, the hook does nothing; with it
-and no file, it does nothing either. The driver clears the file when it ends.
+error. The driver clears the file when it ends.
+
+The hook ships with the plugin, so it does nothing unless the daemon runs on a harness test home:
+the variable must name exactly `<PASEO_HOME>/fake/faults.json`, `PASEO_HOME` must hold the
+harness's ownership marker for itself (with no removal begun), and `fake` must be a real folder.
+It reads the marker and the faults file only as regular files with one link, of at most 4 KiB and
+64 KiB, opened without following a symlink or blocking, and reads them again only when they
+change. A missing, oversized or unusable file injects nothing.
 
 ## The fakes
 

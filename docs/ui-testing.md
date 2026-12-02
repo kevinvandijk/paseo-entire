@@ -113,6 +113,26 @@ views with `--views desktop-light,phone-dark`. When the app crashes or a dialog 
 the driver screenshots that, reloads, carries on, lists the problems at the end and exits with
 status 2.
 
+### Error states (opt-in)
+
+`--states failure-states` renders the panel's error states into `screens/failure-states/`; a full
+run leaves them out. It needs a set-up repository with at least one finished review.
+
+| State | What it shows |
+| --- | --- |
+| `failure-setup` | "Setup not checked" with Try again (`setup-not-checked`), and a failed re-check over a kept result (`setup-refresh-failed`) |
+| `failure-gate` | The gate card's error with Try again (`gate-unavailable`), and a failed refresh under a kept result (`gate-refresh-failed`) |
+| `failure-judge-finished` | The timeline row's "Judge: …, finished" while a slow status command keeps the run finishing |
+| `failure-send` | The send dialog: a failed preview, "Composing the message…", a stale preview after a note change, and a run that is gone |
+| `failure-results` | A done run whose results fail to load or are gone, and a failed run whose output fails to load |
+
+The plugin's own RPC errors cannot come from the fakes, so for these the harness uses one
+test-only hook in the plugin (`server/test-faults.ts`): in fake mode `start.sh` gives the test
+daemon `PASEO_ENTIRE_UI_TEST_FAULTS`, naming `<test home>/fake/faults.json`. The driver writes
+that file per state; each entry, keyed by RPC name, makes that RPC wait and/or return a typed
+error. Without the variable, which nothing but the harness sets, the hook does nothing; with it
+and no file, it does nothing either. The driver clears the file when it ends.
+
 ## The fakes
 
 `setup.sh` installs these into `<test home>/fake`; they are only ever configured in the test
@@ -131,12 +151,13 @@ the test home (`fake/harness.cjs`); otherwise it exits without writing anything.
   processes with real-looking command lines. A reviewer writes Entire's session state and a
   Claude Code transcript or Codex rollout with a few tool calls, in the fake agent homes.
 - `bin/review-gate` (`fake/review-gate.cjs`): the custom command. `run` wraps the fake
-  `entire review` with a round marker; `status` prints the gate's state as JSON.
+  `entire review` with a round marker; `status` prints the gate's state as JSON, after waiting
+  the milliseconds in `<test home>/fake/status-delay` if that file exists (at most 50 s).
 
 The review's mode comes from `<test home>/fake/mode` (the driver sets it per state), or
 `FAKE_REVIEW_MODE`: `success`, `fail` (the Codex reviewer fails), `unrecorded` (it is missing
-from Entire's manifest), `slow` (about a minute of reviewing, half a minute of judging) or `hang`
-(reviewers never finish, to test Stop). Every fake exits within 15 minutes.
+from Entire's manifest), `slow` (about a minute of reviewing, half a minute of judging), `hang`
+(reviewers never finish, to test Stop) or `crash` (the review fails before Entire has a result). Every fake exits within 15 minutes.
 
 ## A real review
 

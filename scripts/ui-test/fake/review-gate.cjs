@@ -3,7 +3,9 @@
 // A fake review gate for the UI test harness, installed as <test home>/fake/bin/review-gate.
 //   review-gate run      runs the fake `entire review` installed next to it (never the real
 //                        Entire CLI), with a round marker <git dir>/review-gate/lock while it runs
-//   review-gate status   prints the gate's state as JSON
+//   review-gate status   prints the gate's state as JSON, after the delay in <test home>/fake/status-delay
+//                        (milliseconds, at most 50 s) when that file exists: a slow status command
+//                        holds a finished run in "finishing"
 // State lives in <git dir>/review-gate/ of the scratch repository. Like the other fakes it runs
 // only from a verified test home, on checkouts under its fixtures folder (see harness.cjs).
 
@@ -33,8 +35,20 @@ function readState() {
   }
 }
 
+/** The status command's delay in milliseconds, from fake/status-delay (none when it is missing). */
+function statusDelay() {
+  try {
+    const ms = Number(fs.readFileSync(path.join(FAKE_DIR, "status-delay"), "utf8").trim());
+    return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 50_000) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 const [command] = process.argv.slice(2);
 if (command === "status") {
+  const delay = statusDelay();
+  if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
   const state = readState();
   const rounds = state.rounds ?? 0;
   // Before the first round there is no result: nothing open, nothing reviewed yet.

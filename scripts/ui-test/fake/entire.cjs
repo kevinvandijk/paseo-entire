@@ -16,6 +16,7 @@
 //   unrecorded  the Codex reviewer runs but is missing from Entire's manifest
 //   slow        about a minute of reviewing and half a minute of judging
 //   hang        reviewers never finish, to test Stop (every fake exits after 15 minutes)
+//   crash       the review fails before Entire has a result (a failed run)
 
 const { spawn, execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
@@ -114,6 +115,12 @@ async function review(mode) {
   }, MAX_LIFETIME_MS).unref();
 
   out([`Reviewing ${branch} vs ${head}: 1 commit, 2 files changed, 0 uncommitted`]);
+  if (mode === "crash") {
+    // Ends before any reviewer result: the plugin shows the run as failed, with this output.
+    await sleep(2_000);
+    process.stderr.write("error: the review agents could not be started (fake crash)\n");
+    process.exit(1);
+  }
   if (mode === "success") process.stderr.write("Note: review_profiles.fake.task is configured but not applied: it did not come from .entire/settings.local.json or clone-local preferences.\n");
 
   const run = (program, args, env) =>
@@ -175,6 +182,9 @@ async function review(mode) {
     process.stderr.write(`fake entire: the judge exited with code ${judgeCode}\n`);
     process.exit(1);
   }
+  // Entire writes its report for a while after the judge ends; long enough that the plugin's
+  // process polling (every second) sees the judge gone while the review still runs.
+  await sleep(2_000);
 
   const verdict =
     failed > 0

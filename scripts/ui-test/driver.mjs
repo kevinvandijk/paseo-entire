@@ -7,7 +7,10 @@
 // UI_TEST_FIXTURE_REPO, UI_TEST_SCREENS.
 // Options:
 //   --states a,b,...        only these states (default: all fake states, in order; none with
-//                           --real-repo)
+//                           --real-repo). "failure-states" adds the opt-in failure scenarios
+//                           (error states the plugin shows when its own requests fail), saved in
+//                           screens/failure-states/; they inject faults through the plugin's
+//                           harness-only hook (server/test-faults.ts) and need a set-up repository
 //   --views a,b,...         only these views (desktop-light, desktop-dark, phone-light, phone-dark)
 //   --real-repo <path>      also run one real Entire review in that checkout (profile mode); the
 //                           daemon must run with --real-agents and the path must be a project
@@ -39,6 +42,11 @@ const REAL_WORKSPACE_ID = env.UI_TEST_REAL_WORKSPACE_ID || "";
 const OUT_DIR = env.UI_TEST_SCREENS || path.join(TEST_HOME, "screens");
 const FAKE_DIR = path.join(TEST_HOME, "fake");
 const MODE_FILE = path.join(FAKE_DIR, "mode");
+/** Faults the plugin injects in the test daemon, read through PASEO_ENTIRE_UI_TEST_FAULTS (fake mode only). */
+const FAULTS_FILE = path.join(FAKE_DIR, "faults.json");
+/** A delay for the fake gate's status command, to hold a finished run in "finishing". */
+const STATUS_DELAY_FILE = path.join(FAKE_DIR, "status-delay");
+const FAILURE_DIR = "failure-states";
 const WORKSPACE = "feature/parser";
 const PANEL_TAB = `workspace-tab-plugin_workspace_${PLUGIN_ID.length}_${PLUGIN_ID}_7_reviews`;
 const PANEL_MENU_ITEM = `workspace-new-tab-menu-plugin:${PLUGIN_ID}:reviews`;
@@ -75,6 +83,9 @@ const FAKE_STATES = [
   "remove-dialog",
 ];
 
+/** Opt-in: only with --states failure-states (or by name). Run in this order. */
+const FAILURE_STATES = ["failure-setup", "failure-gate", "failure-judge-finished", "failure-send", "failure-results"];
+
 function required(name) {
   if (!env[name]) throw new Error(`${name} is not set; run scripts/ui-test/screenshot.sh`);
   return env[name];
@@ -100,6 +111,7 @@ function parseArgs(argv) {
     } else throw new Error(`unknown option ${flag}`);
   }
   args.states ??= args.realRepo ? [] : FAKE_STATES;
+  args.states = args.states.flatMap((state) => (state === "failure-states" ? FAILURE_STATES : [state]));
   return args;
 }
 
@@ -264,6 +276,87 @@ const reviewEnded = (timeoutMs = 180_000) => waitFor(() => fakeProcesses() === "
 function setMode(mode) {
   safeOps(TEST_HOME).write(MODE_FILE, `${mode}\n`);
 }
+
+/** The faults the plugin injects (see server/test-faults.ts); null removes them all. */
+function setFaults(faults) {
+  if (faults === null) safeOps(TEST_HOME).remove(FAULTS_FILE);
+  else safeOps(TEST_HOME).write(FAULTS_FILE, `${JSON.stringify(faults)}\n`);
+}
+
+function failing(code, message) {
+  return { fail: { code, message } };
+}
+
+/** The fake gate's status command delay in milliseconds; 0 removes it. */
+function setStatusDelay(ms) {
+  if (ms > 0) safeOps(TEST_HOME).write(STATUS_DELAY_FILE, `${ms}\n`);
+  else safeOps(TEST_HOME).remove(STATUS_DELAY_FILE);
+}
+
+/** Loads the app again in every view: the panel's cached requests start over. */
+async function reloadPanels(views) {
+  await Promise.all(views.map((view) => openWorkspace(view).then(() => openPanel(view))));
+}
+
+/** Scrolls the panel in every view so `text` is on screen. */
+async function scrollPanelsTo(views, text) {
+  await Promise.all(views.map((view) => panel(view).getByText(text).first().scrollIntoViewIfNeeded().catch(() => {})));
+  await sleep(600);
+}
+
+async function clickInPanels(views, name) {
+  await Promise.all(views.map((view) => panel(view).getByRole("button", { name, exact: true }).last().click()));
+}
+
+async function openSendDialog(view) {
+  await panel(view).getByText("Send findings to agent", { exact: true }).last().click();
+  await view.page.getByText("Send findings to an agent", { exact: true }).locator("visible=true").first().waitFor({ timeout: 15_000 });
+}
+
+async function closeSendDialog(view) {
+  await view.page.getByRole("button", { name: "Cancel", exact: true }).locator("visible=true").last().click();
+  await sleep(600);
+}
+
+/**
+ * Ticks "sending may interrupt …" when the dialog asks for it (the mock agent cannot steer), so a
+ * disabled Send in a capture is down to the state shown, not to that confirmation.
+ */
+async function confirmSend(view) {
+  const box = view.page.getByRole("checkbox").locator("visible=true").first();
+  // The dialog keeps the confirmation between openings: tick it only when it is not ticked.
+  if ((await isVisible(box)) && !(await box.isChecked().catch(() => false))) await box.click();
+}
+
+/** Opens the send dialog in every view, waits for `text` in it, screenshots it and closes it. */
+async function captureSendDialog(views, name, text, { confirm = false, scrollTo } = {}) {
+  await Promise.all(
+    views.map(async (view) => {
+      await openSendDialog(view);
+      const target = view.page.getByText(text).locator("visible=true").first();
+      await target.waitFor({ timeout: 60_000 });
+      if (confirm) await confirmSend(view);
+      // On a phone the dialog is a sheet that scrolls: the state shown must be on screen.
+      await (scrollTo ? scrollTo(view.page).locator("visible=true").first() : target).scrollIntoViewIfNeeded().catch(() => {});
+      await sleep(800);
+      await shot(view, `${FAILURE_DIR}/${name}`);
+      await closeSendDialog(view);
+    }),
+  );
+  log(`captured ${FAILURE_DIR}/${name}`);
+}
+
+/** The failure scenarios need a set-up repository: the fake form, as the "settings" state saves it. */
+async function prepareFailureStates(views) {
+  safeOps(TEST_HOME).mkdir(path.join(OUT_DIR, FAILURE_DIR));
+  setFaults(null);
+  setStatusDelay(0);
+  setMode("success");
+  if (await isVisible(panel(views[0]).getByText("Set up this repository", { exact: true }).last())) await STEPS.settings(views, views);
+  await waitPanelText(views, /^Ready/, 60_000);
+}
+
+const INJECTED = "injected by the UI test";
 
 async function startFromAgent(view) {
   const { page } = view;
@@ -515,6 +608,161 @@ const STEPS = {
     await captureAll(views, "17-history");
   },
 
+  /** Setup line: "Setup not checked" with the error and Try again, then a failed check over a kept result. */
+  async "failure-setup"(views) {
+    await prepareFailureStates(views);
+    setFaults({ "checks.run": failing("internal", `the daemon could not run the checks (${INJECTED})`) });
+    await reloadPanels(views);
+    await waitPanelText(views, "Setup not checked", 60_000);
+    await sleep(800);
+    await captureAll(views, `${FAILURE_DIR}/setup-not-checked`);
+    setFaults(null);
+    await clickInPanels(views, "Try again to check the setup");
+    await waitPanelText(views, /^Ready/, 60_000);
+    setFaults({ "checks.run": failing("internal", `the daemon could not run the checks (${INJECTED})`) });
+    await clickInPanels(views, "Check setup again");
+    await waitPanelText(views, /^Could not check the setup again/, 60_000);
+    await sleep(800);
+    await captureAll(views, `${FAILURE_DIR}/setup-refresh-failed`);
+    setFaults(null);
+  },
+
+  /** Gate card: the red error with Try again, then a failed refresh under a kept result. */
+  async "failure-gate"(views) {
+    setFaults({ "gate.status": failing("internal", `the daemon could not read the gate status (${INJECTED})`) });
+    await reloadPanels(views);
+    await waitPanelText(views, /^Could not get the gate status/, 60_000);
+    await scrollPanelsTo(views, /^Could not get the gate status/);
+    await captureAll(views, `${FAILURE_DIR}/gate-unavailable`);
+    setFaults(null);
+    await clickInPanels(views, "Try again to get the gate status");
+    await Promise.all(views.map((view) => panel(view).getByText(/^Could not get the gate status/).first().waitFor({ state: "hidden", timeout: 60_000 })));
+    await sleep(1_500);
+    setFaults({ "gate.status": failing("internal", `the daemon could not read the gate status (${INJECTED})`) });
+    await clickInPanels(views, "Refresh gate status");
+    await waitPanelText(views, /^Could not refresh the gate status/, 60_000);
+    await scrollPanelsTo(views, /^Could not refresh the gate status/);
+    await captureAll(views, `${FAILURE_DIR}/gate-refresh-failed`);
+    setFaults(null);
+  },
+
+  /** Timeline row: the judge has finished while the run is still finishing (a slow status command). */
+  async "failure-judge-finished"(views, [main]) {
+    // A clean panel: nothing left over from the scenarios before.
+    await reloadPanels(views);
+    setMode("success");
+    // Under the engine's 30 s status command timeout: the run stays in "finishing" this long.
+    setStatusDelay(25_000);
+    try {
+      await startFromAgent(main);
+      await reviewStarted();
+      await openPanel(main);
+      // The fake review is over; the run waits for the slow status command now. The row's live
+      // updates can lag, so each view loads the chat again until its row shows the judge finished.
+      await reviewEnded();
+      await Promise.all(
+        views.map(async (view) => {
+          const finished = /^Judge: .*, finished$/;
+          for (let attempt = 0; ; attempt += 1) {
+            if (attempt > 0) await openWorkspace(view);
+            await showChat(view);
+            const chat = visible(view.page, "agent-chat-scroll");
+            await chat.getByRole("button", { name: /Show details$/ }).last().click();
+            const shown = await chat.getByText(finished).last().waitFor({ timeout: attempt === 0 ? 12_000 : 5_000 }).then(() => true, () => false);
+            if (shown) break;
+            if (attempt >= 2) throw new Error(`the timeline row did not show the judge finished (${view.name})`);
+          }
+          await sleep(800);
+          await shot(view, `${FAILURE_DIR}/timeline-judge-finished`);
+          if (view.phone) await openPanel(view);
+        }),
+      );
+      log(`captured ${FAILURE_DIR}/timeline-judge-finished`);
+    } finally {
+      setStatusDelay(0);
+    }
+    await waitPanelText(views, /^Review complete/, 120_000);
+    // The gate status again without the delay, so the next captures show a plain result.
+    await reloadPanels(views);
+    await clickInPanels(views, "Refresh gate status");
+    await Promise.all(views.map((view) => panel(view).getByText("Passed", { exact: true }).first().waitFor({ timeout: 90_000 })));
+    await sleep(1_000);
+  },
+
+  /** Send dialog: a failed preview, Send waiting while it composes, a dimmed stale preview, a gone run. */
+  async "failure-send"(views) {
+    setFaults({ "findings.preview": failing("internal", `the daemon could not compose the message (${INJECTED})`) });
+    await captureSendDialog(views, "send-preview-failed", /^Could not compose the message/, {
+      scrollTo: (page) => page.getByRole("button", { name: "Try again to compose the message" }),
+    });
+
+    setFaults({ "findings.preview": { delayMs: 60_000 } });
+    await captureSendDialog(views, "send-composing", "Composing the message…", { confirm: true });
+
+    // The preview for no note first; then a note is typed while the new preview takes long.
+    setFaults(null);
+    await Promise.all(
+      views.map(async (view) => {
+        await openSendDialog(view);
+        await view.page.getByText(/Entire review of/).locator("visible=true").first().waitFor({ timeout: 60_000 });
+      }),
+    );
+    await Promise.all(
+      views.map(async (view) => {
+        // With the current preview, Send is disabled only while "may interrupt" is unticked.
+        const send = view.page.getByRole("button", { name: /^Send to / }).locator("visible=true").first();
+        if (await send.isDisabled()) await view.page.getByRole("checkbox").locator("visible=true").first().click();
+      }),
+    );
+    setFaults({ "findings.preview": { delayMs: 60_000 } });
+    await Promise.all(
+      views.map(async (view) => {
+        await view.page.getByPlaceholder("Instructions for the agent").locator("visible=true").first().fill("Please fix the medium finding first.");
+        await sleep(1_500);
+        await view.page.getByText(/Entire review of/).locator("visible=true").first().scrollIntoViewIfNeeded().catch(() => {});
+        await sleep(500);
+        await shot(view, `${FAILURE_DIR}/send-preview-stale`);
+        await closeSendDialog(view);
+      }),
+    );
+    log(`captured ${FAILURE_DIR}/send-preview-stale`);
+
+    setFaults({ "findings.preview": failing("run_not_found", "Run not found.") });
+    await captureSendDialog(views, "send-run-gone", "The full output of this run is no longer available.");
+    setFaults(null);
+  },
+
+  /** Finished runs: the results error in a done run, the gone run, and the Output error of a failed run. */
+  async "failure-results"(views, [main]) {
+    setFaults({ "runs.detail": failing("internal", `the daemon could not read the run (${INJECTED})`) });
+    await reloadPanels(views);
+    await waitPanelText(views, /^Could not load the results/, 60_000);
+    await scrollPanelsTo(views, /^Could not load the results/);
+    await captureAll(views, `${FAILURE_DIR}/done-results-failed`);
+
+    setFaults({ "runs.detail": failing("run_not_found", "Run not found.") });
+    await reloadPanels(views);
+    await waitPanelText(views, "The full output of this run is no longer available.", 60_000);
+    await scrollPanelsTo(views, "The full output of this run is no longer available.");
+    await captureAll(views, `${FAILURE_DIR}/done-results-gone`);
+    setFaults(null);
+
+    // A run that fails before Entire has a result, then its output fails to load.
+    setMode("crash");
+    try {
+      await startFromPanel(main);
+      await waitPanelText(views, /^Review failed/, 120_000);
+    } finally {
+      setMode("success");
+    }
+    setFaults({ "runs.detail": failing("internal", `the daemon could not read the run (${INJECTED})`) });
+    await reloadPanels(views);
+    await waitPanelText(views, /^Could not load the results/, 60_000);
+    await scrollPanelsTo(views, /^Could not load the results/);
+    await captureAll(views, `${FAILURE_DIR}/failed-output-failed`);
+    setFaults(null);
+  },
+
   /** The remove-repository confirmation, opened and cancelled in every view (a phone-width dialog check). */
   async "remove-dialog"(views) {
     await Promise.all(
@@ -629,8 +877,11 @@ async function main() {
   const cleanUp = async () => {
     try {
       setMode("success");
+      // No injected fault or slow status command outlives the capture.
+      setFaults(null);
+      setStatusDelay(0);
     } catch (error) {
-      console.error(`could not reset the fake mode: ${error.message}`);
+      console.error(`could not reset the fakes: ${error.message}`);
     } finally {
       await browser.close().catch(() => {});
     }
@@ -653,7 +904,7 @@ async function main() {
     if (args.states.length > 0) await Promise.all(views.map((view) => openWorkspace(view).then(() => openPanel(view))));
     for (const state of args.states) {
       const step = STEPS[state];
-      if (!step) throw new Error(`unknown state ${state}; known: ${FAKE_STATES.join(", ")}`);
+      if (!step) throw new Error(`unknown state ${state}; known: ${[...FAKE_STATES, "failure-states", ...FAILURE_STATES].join(", ")}`);
       log(`state ${state}`);
       await step(views, views);
     }

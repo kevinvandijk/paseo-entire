@@ -101,8 +101,12 @@ clean_env() {
   local mode="${1:-fake}"
   shift
   local agent_homes=("CLAUDE_CONFIG_DIR=$FAKE_DIR/claude-home" "CODEX_HOME=$FAKE_DIR/codex-home")
+  # Fake mode only: the plugin's fault injection for the failure scenarios (see
+  # server/test-faults.ts). The file exists only while the driver injects a fault.
+  local faults=("PASEO_ENTIRE_UI_TEST_FAULTS=$FAKE_DIR/faults.json")
   if [ "$mode" = "real" ]; then
     agent_homes=("CLAUDE_CONFIG_DIR=$REAL_HOME/.claude" "CODEX_HOME=$REAL_HOME/.codex")
+    faults=()
   fi
   env -i \
     HOME="$ISOLATED_HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" SHELL=/bin/sh \
@@ -112,6 +116,7 @@ clean_env() {
     PASEO_NODE_ENV=development \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     "${agent_homes[@]}" \
+    ${faults[@]+"${faults[@]}"} \
     "$@"
 }
 

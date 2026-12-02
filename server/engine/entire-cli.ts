@@ -12,7 +12,20 @@ const statusSchema = z.looseObject({
   enabled: z.boolean().optional(),
   agents: z.array(z.string()).optional(),
   hooks_outdated: z.array(z.string()).optional(),
-  codex_hooks: z.looseObject({ state: z.string().optional() }).optional(),
+  codex_hooks: z
+    .looseObject({
+      state: z.string().optional(),
+      /** This checkout's `.codex/hooks.json`. */
+      worktree_path: z.string().optional(),
+      /** The hooks file Codex runs here: the main checkout's in a linked worktree. */
+      discovered_path: z.string().optional(),
+      project_layer_path: z.string().optional(),
+      error: z.string().optional(),
+      missing_hooks: z.array(z.string()).optional(),
+      missing_approvals: z.array(z.string()).optional(),
+    })
+    .optional()
+    .catch(undefined),
   active_sessions: z
     .array(
       z.looseObject({
@@ -36,18 +49,15 @@ export function parseEntireStatusJson(output: string): EntireStatus | undefined 
   }
 }
 
-const HEALTHY_CODEX_HOOK_STATES = new Set(["ok", "up_to_date", "current", "installed", "not_applicable"]);
-
-/** Warnings from `entire status --json`. */
+/**
+ * Warnings from `entire status --json`, apart from `codex_hooks`: the pre-run checks turn that into
+ * their own notice (see `codex-hooks.ts`).
+ */
 export function statusWarnings(status: EntireStatus): string[] {
   const warnings: string[] = [];
   if (status.enabled === false) warnings.push("Entire is not enabled in this repository.");
   for (const agent of status.hooks_outdated ?? []) {
     warnings.push(`Entire's ${agent} hooks are out of date.`);
-  }
-  const codexState = status.codex_hooks?.state;
-  if (codexState && !HEALTHY_CODEX_HOOK_STATES.has(codexState)) {
-    warnings.push(`Entire's Codex hooks: ${codexState.replace(/_/g, " ")}.`);
   }
   return warnings;
 }
@@ -59,6 +69,15 @@ export function plainStatusWarnings(output: string): string[] {
     .map((line) => line.trim())
     .filter((line) => line.startsWith("!") || line.startsWith("⚠"))
     .map((line) => line.replace(/^[!⚠]\s*/, ""));
+}
+
+/**
+ * Whether a plain `entire status` warning is Entire's line for `codex_hooks`, such as "Codex hook
+ * discovery unresolved · run 'entire doctor'". Entire's line for outdated hooks in this checkout
+ * ("Codex hooks out of date") comes from `hooks_outdated` instead.
+ */
+export function isCodexHooksLine(line: string): boolean {
+  return /\bCodex\b/.test(line) && !/^Codex hooks out of date\b/.test(line);
 }
 
 export interface ReviewProfile {

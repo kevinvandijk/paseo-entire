@@ -14,9 +14,13 @@ import path from "node:path";
  * Codex reads a directory's own `[projects."<path>"]` entry before the repository root's, so an
  * explicit entry for a worktree (trusted or not) wins over the main checkout's.
  *
+ * In a linked worktree Codex runs the main checkout's hooks file and keys their trust by that
+ * file's path, so the checks read that file (as `entire status` names it) rather than the
+ * worktree's own.
+ *
  * The plugin only reads this file; it never grants trust. The saved hash covers the hook's
- * content and cannot be recomputed here, so saved trust is reported as possibly stale, never as
- * confirmed.
+ * content and cannot be recomputed here, so saved trust is never reported as confirmed: only
+ * missing trust is reported.
  */
 
 type TomlValue = string | number | boolean;
@@ -191,18 +195,20 @@ export function evaluateCodexTrust(options: {
   hooksJson: unknown;
   checkout: string;
   mainCheckout: string;
+  /** The hooks file Codex runs, when it is not under one of the checkouts above. */
+  hooksFile?: string;
 }): CodexTrust {
   const tables = readTomlTables(options.configText);
   const own = path.resolve(options.checkout) === path.resolve(options.mainCheckout) ? undefined : projectEntry(tables, options.checkout);
   const entry = own ?? projectEntry(tables, options.mainCheckout);
   const effectivePath = own ? options.checkout : options.mainCheckout;
-  const roots = [...new Set([effectivePath, options.mainCheckout, options.checkout].map((root) => path.resolve(root)))];
+  const files = [effectivePath, options.mainCheckout, options.checkout].map((root) => path.join(root, ".codex", "hooks.json"));
+  if (options.hooksFile) files.push(options.hooksFile);
+  const hookFiles = [...new Set(files.map((file) => path.resolve(file)))];
   const identifiers = hookIdentifiers(options.hooksJson);
   const savedHooks = identifiers.filter((identifier) =>
-    roots.some((root) => {
-      const state = tables.get(
-        JSON.stringify(["hooks", "state", `${path.join(root, ".codex", "hooks.json")}:${identifier}`]),
-      );
+    hookFiles.some((file) => {
+      const state = tables.get(JSON.stringify(["hooks", "state", `${file}:${identifier}`]));
       return typeof state?.get("trusted_hash") === "string";
     }),
   ).length;

@@ -6,12 +6,16 @@ import { type CheckTarget, codexTrustCommand, runPreRunChecks, shellQuote } from
 import type { CommandOptions, CommandResult } from "../../server/engine/command";
 import {
   CHECKOUT,
+  CODEX_HOOKS_WORKTREE,
   HOOKS_JSON,
+  HOOKS_JSON_CHANGED,
   PROFILE_LIST,
   STATUS_JSON_CLEAN,
   STATUS_JSON_WARNINGS,
   STATUS_PLAIN_WARNINGS,
+  WORKTREE,
   codexConfig,
+  statusJsonWithCodexHooks,
 } from "../fixtures/entire";
 
 type Responses = Record<string, Partial<CommandResult>>;
@@ -110,9 +114,18 @@ describe("pre-run checks", () => {
 
   it("falls back to the JSON status when the plain output has no markers", async () => {
     const report = await harness({ responses: { "entire status --json": { exitCode: 0, stdout: STATUS_JSON_WARNINGS } } }).check();
-    expect(report.checks.filter((check) => check.id === "entire-status").map((check) => check.title)).toEqual([
+    // The solo profile has no Codex reviewer, so Entire's Codex hooks state is not shown.
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:warning"]);
+    expect(report.checks[2]?.title).toBe("Entire's claude-code hooks are out of date.");
+    const withCodex = await harness({
+      repo: { profile: "quick" },
+      responses: { "entire status --json": { exitCode: 0, stdout: STATUS_JSON_WARNINGS } },
+    }).check();
+    expect(withCodex.checks.filter((check) => check.id !== "codex-trust-missing").map((check) => check.title)).toEqual([
+      "Entire 0.13.2",
+      'Profile "quick"',
       "Entire's claude-code hooks are out of date.",
-      "Entire's Codex hooks: out of date.",
+      "Entire's Codex hooks are out of date",
     ]);
   });
 
@@ -152,17 +165,12 @@ describe("Codex hook trust check", () => {
     expect(report.checks.some((check) => check.id.startsWith("codex"))).toBe(false);
   });
 
-  it("reports saved trust as possibly stale, never as confirmed", async () => {
+  it("says nothing when the trust is saved and Entire reports no Codex hook problem", async () => {
     const report = await harness({
       repo: { profile: "quick" },
       files: { [HOOKS_FILE]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents) },
     }).check();
-    expect(report.checks.at(-1)).toMatchObject({
-      id: "codex-trust-unverified",
-      level: "info",
-      title: "Codex hook trust is saved, but may be stale",
-      command: `cd '${CHECKOUT}' && codex`,
-    });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
     expect(report.codexTrustPath).toBe(CHECKOUT);
   });
 
@@ -208,6 +216,174 @@ describe("Codex hook trust check", () => {
   it("reports what it cannot check as info", async () => {
     const report = await harness({ repo: { profile: "quick" }, files: { [HOOKS_FILE]: "{ nope" } }).check();
     expect(report.checks.at(-1)).toMatchObject({ id: "codex-trust-unknown", level: "info" });
+  });
+});
+
+describe("Codex hooks reported by entire status", () => {
+  const allEvents = ["session_start", "post_tool_use", "stop"];
+  const MAIN_HOOKS = `${CHECKOUT}/.codex/hooks.json`;
+  const WORKTREE_HOOKS = `${WORKTREE}/.codex/hooks.json`;
+  const inWorktree = (options: { codexHooks?: Record<string, unknown>; plain?: string; files?: Record<string, string>; profile?: string }) =>
+    harness({
+      cwd: WORKTREE,
+      repo: { profile: options.profile ?? "quick" },
+      responses: {
+        "entire status --json": { exitCode: 0, stdout: statusJsonWithCodexHooks(options.codexHooks ?? CODEX_HOOKS_WORKTREE) },
+        ...(options.plain ? { "entire status": { exitCode: 0, stdout: options.plain } } : {}),
+      },
+      files: { [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents), ...options.files },
+    }).check();
+
+  it("says nothing when the worktree's hooks match the main checkout's", async () => {
+    // Same hooks, formatted differently.
+    const pretty = JSON.stringify(JSON.parse(HOOKS_JSON), null, 2);
+    const report = await inWorktree({ files: { [MAIN_HOOKS]: HOOKS_JSON, [WORKTREE_HOOKS]: pretty } });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
+    expect(report.codexTrustPath).toBe(CHECKOUT);
+  });
+
+  it("warns when the worktree's hooks differ, naming both files", async () => {
+    const report = await inWorktree({ files: { [MAIN_HOOKS]: HOOKS_JSON, [WORKTREE_HOOKS]: HOOKS_JSON_CHANGED } });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks-worktree:warning"]);
+    expect(report.checks[2]).toEqual({
+      id: "codex-hooks-worktree",
+      level: "warning",
+      title: "This worktree's Codex hooks differ from the main checkout's",
+      detail: `Codex runs the hooks in ${MAIN_HOOKS}, not ${WORKTREE_HOOKS}, so Entire records Codex reviewers according to the main checkout's file. To use this worktree's version, update the main checkout's file to match, then run codex once in this repo and accept the prompts.`,
+      command: `cd '${CHECKOUT}' && codex`,
+    });
+  });
+
+  it("compares files that are not JSON by their text", async () => {
+    const same = await inWorktree({ files: { [MAIN_HOOKS]: "{ nope", [WORKTREE_HOOKS]: "{ nope" } });
+    expect(same.checks.some((check) => check.id === "codex-hooks-worktree")).toBe(false);
+    const different = await inWorktree({ files: { [MAIN_HOOKS]: "{ nope", [WORKTREE_HOOKS]: HOOKS_JSON } });
+    expect(different.checks.find((check) => check.id === "codex-hooks-worktree")?.level).toBe("warning");
+  });
+
+  it("reports an unreadable file as info", async () => {
+    const report = await inWorktree({ files: { [WORKTREE_HOOKS]: HOOKS_JSON } });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:info"]);
+    expect(report.checks[2]).toEqual({
+      id: "codex-hooks",
+      level: "info",
+      title: "Could not compare this worktree's Codex hooks",
+      detail: `Codex runs the hooks in ${MAIN_HOOKS}, not ${WORKTREE_HOOKS}. Entire Reviews could not read ${MAIN_HOOKS}, so it cannot tell whether the two match.`,
+    });
+    const ownUnreadable = await inWorktree({ files: { [MAIN_HOOKS]: HOOKS_JSON } });
+    expect(ownUnreadable.checks[2]?.detail).toContain(`could not read ${WORKTREE_HOOKS}`);
+  });
+
+  it("checks trust against the main checkout's hooks file in a worktree", async () => {
+    // The worktree's own file has an extra hook and no trust; Codex runs the main checkout's.
+    const extra = JSON.stringify({
+      hooks: { ...JSON.parse(HOOKS_JSON).hooks, UserPromptSubmit: [{ hooks: [{ type: "command", command: "true" }] }] },
+    });
+    const report = await inWorktree({ files: { [MAIN_HOOKS]: HOOKS_JSON, [WORKTREE_HOOKS]: extra } });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks-worktree:warning"]);
+    // Without a codex_hooks object, the main checkout's file is still the one checked.
+    const noIssue = await harness({
+      cwd: WORKTREE,
+      repo: { profile: "quick" },
+      files: { [MAIN_HOOKS]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents) },
+    }).check();
+    expect(levels(noIssue.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
+    const untrusted = await harness({
+      cwd: WORKTREE,
+      repo: { profile: "quick" },
+      files: { [MAIN_HOOKS]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, ["stop"]) },
+    }).check();
+    expect(untrusted.checks.at(-1)?.detail).toMatch(/^2 of 3 hooks are not trusted\./);
+  });
+
+  it("reports hooks Entire finds without approval only when the plugin's own check passes", async () => {
+    const codexHooks = { state: "trust_review_needed", discovered_path: MAIN_HOOKS, missing_approvals: ["Stop"] };
+    const plain = "● Enabled\n  ! 1 Codex hook(s) need approval · open /hooks\n";
+    const report = await harness({
+      repo: { profile: "quick" },
+      responses: {
+        "entire status --json": { exitCode: 0, stdout: statusJsonWithCodexHooks(codexHooks) },
+        "entire status": { exitCode: 0, stdout: plain },
+      },
+      files: { [HOOKS_FILE]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents) },
+    }).check();
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok", "codex-trust-missing:warning"]);
+    expect(report.checks.at(-1)?.detail).toBe(
+      "Entire reports that Codex has no approval saved for 1 hook in .codex/hooks.json. Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.",
+    );
+    const partly = await harness({
+      repo: { profile: "quick" },
+      responses: { "entire status --json": { exitCode: 0, stdout: statusJsonWithCodexHooks(codexHooks) } },
+      files: { [HOOKS_FILE]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, ["stop"]) },
+    }).check();
+    expect(partly.checks.at(-1)?.detail).toMatch(/^2 of 3 hooks are not trusted\. Codex reviewers will run/);
+  });
+
+  it("maps known states to the plugin's wording and replaces Entire's line", async () => {
+    const report = await inWorktree({
+      codexHooks: {
+        state: "inactive_in_worktree",
+        worktree_path: WORKTREE_HOOKS,
+        discovered_path: MAIN_HOOKS,
+        project_layer_path: `${WORKTREE}/.codex`,
+      },
+      plain: "● Enabled\n  ! Codex hooks are not active in this worktree · run 'entire doctor'\n",
+      files: { [WORKTREE_HOOKS]: HOOKS_JSON },
+    });
+    // Codex does not run Entire's hooks here, so their trust is not checked.
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:warning"]);
+    expect(report.checks[2]).toEqual({
+      id: "codex-hooks",
+      level: "warning",
+      title: "Entire's Codex hooks are not active in this worktree",
+      detail: `Codex runs the hooks in ${MAIN_HOOKS}, not ${WORKTREE_HOOKS}, and that file has no Entire hooks. Codex reviewers will run, but Entire will not record them. Run entire doctor for the fix.`,
+      command: "entire doctor",
+    });
+    const outdated = await inWorktree({
+      codexHooks: { state: "out_of_date", worktree_path: WORKTREE_HOOKS, discovered_path: MAIN_HOOKS, missing_hooks: ["SessionEnd"] },
+      plain: "● Enabled\n  ! Codex-discovered hooks are out of date · run 'entire doctor'\n",
+      files: { [MAIN_HOOKS]: HOOKS_JSON },
+    });
+    expect(levels(outdated.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:warning"]);
+    expect(outdated.checks[2]).toMatchObject({
+      title: "Entire's Codex hooks are out of date",
+      detail: `Some of Entire's current hooks are missing from ${MAIN_HOOKS} (SessionEnd), so Entire may not record Codex reviewers fully. Run entire doctor for the fix, then run codex once in this repo and accept the prompts.`,
+      command: "entire doctor",
+    });
+  });
+
+  it("shows an unknown state as info, or as Entire's warning when Entire marks it", async () => {
+    const codexHooks = { state: "something_new", worktree_path: WORKTREE_HOOKS, discovered_path: MAIN_HOOKS };
+    const files = { [MAIN_HOOKS]: HOOKS_JSON };
+    const quiet = await inWorktree({ codexHooks, files });
+    expect(levels(quiet.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:info"]);
+    expect(quiet.checks[2]).toEqual({
+      id: "codex-hooks",
+      level: "info",
+      title: 'Entire reports the Codex hooks as "something new"',
+      detail: "Entire Reviews does not know this state. Run entire doctor for details.",
+      command: "entire doctor",
+    });
+    const marked = await inWorktree({
+      codexHooks,
+      files,
+      plain: "● Enabled\n  ! Codex hooks need something new · run 'entire doctor'\n",
+    });
+    expect(levels(marked.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:warning"]);
+    expect(marked.checks[2]).toMatchObject({ title: "Codex hooks need something new · run 'entire doctor'", command: "entire doctor" });
+  });
+
+  it("keeps Entire's other warnings next to a Codex hooks item", async () => {
+    const report = await inWorktree({
+      plain: "● Enabled\n  ! Claude Code hooks out of date · run 'entire doctor'\n",
+      files: { [MAIN_HOOKS]: HOOKS_JSON, [WORKTREE_HOOKS]: HOOKS_JSON_CHANGED },
+    });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:warning", "codex-hooks-worktree:warning"]);
+  });
+
+  it("skips Codex hook states when the profile has no Codex reviewer", async () => {
+    const report = await inWorktree({ profile: "solo", files: { [MAIN_HOOKS]: HOOKS_JSON, [WORKTREE_HOOKS]: HOOKS_JSON_CHANGED } });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
   });
 });
 

@@ -116,3 +116,34 @@ export function codexConfig(root: string, events: string[], projectTrusted = tru
   }
   return lines.join("\n");
 }
+
+/** A linked worktree of CHECKOUT. In a worktree, Codex runs the main checkout's hooks file. */
+export const WORKTREE = "/tmp/example-repo-feature";
+
+/** `entire status --json` (Entire CLI 0.13.5) with a `codex_hooks` object. */
+export function statusJsonWithCodexHooks(codexHooks: Record<string, unknown>): string {
+  return JSON.stringify({
+    enabled: true,
+    agents: ["Claude Code", "Codex"],
+    active_sessions: [],
+    agent_help: "entire agent-help",
+    codex_hooks: codexHooks,
+  });
+}
+
+/** Entire 0.13.5 in a worktree whose hooks file is not the one Codex runs. */
+export const CODEX_HOOKS_WORKTREE = {
+  state: "worktree_path_not_discovered",
+  worktree_path: `${WORKTREE}/.codex/hooks.json`,
+  discovered_path: `${CHECKOUT}/.codex/hooks.json`,
+  project_layer_path: `${WORKTREE}/.codex`,
+};
+
+/** HOOKS_JSON with a different Stop hook. */
+export const HOOKS_JSON_CHANGED = JSON.stringify({
+  hooks: {
+    SessionStart: [{ matcher: null, hooks: [{ type: "command", command: "entire hooks codex session-start" }] }],
+    PostToolUse: [{ matcher: null, hooks: [{ type: "command", command: "entire hooks codex post-tool-use" }] }],
+    Stop: [{ matcher: null, hooks: [{ type: "command", command: "entire hooks codex stop", timeout: 30 }] }],
+  },
+});

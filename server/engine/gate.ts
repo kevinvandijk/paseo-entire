@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import type { GateState } from "../../shared/run-state";
+import { type GateState, STATUS_TIMEOUT_MS } from "../../shared/run-state";
 import { type CommandRunner, commandFailureReason } from "./command";
 
 /**
@@ -8,7 +8,7 @@ import { type CommandRunner, commandFailureReason } from "./command";
  * "round running" marker file, relative to the checkout's own git directory.
  */
 
-export const STATUS_TIMEOUT_MS = 30_000;
+export { STATUS_TIMEOUT_MS };
 const STATUS_MAX_BYTES = 512 * 1024;
 const OUTPUT_PREVIEW_CHARS = 4 * 1024;
 export const STATUS_CACHE_MS = 60_000;

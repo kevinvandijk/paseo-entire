@@ -135,6 +135,9 @@ export const runProblemSchema = z.object({
 });
 export type RunProblem = z.infer<typeof runProblemSchema>;
 
+/** How long the status command may run before it is stopped and its result is `timeout`. */
+export const STATUS_TIMEOUT_MS = 30_000;
+
 export const gateStateSchema = z.object({
   /**
    * The status command's last result: `ok` printed JSON (its exit code may still be non-zero),

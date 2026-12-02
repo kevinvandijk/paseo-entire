@@ -23,6 +23,7 @@ import type { FindingsService } from "./findings";
 import type { PanelStateReply } from "./panel-state";
 import type { ReviewEngine } from "./engine/engine";
 import { RepoResolveError } from "./git";
+import { testFault } from "./test-faults";
 import type { PaseoApi } from "./workspaces";
 
 export type ReviewEnginePort = Pick<
@@ -58,6 +59,10 @@ function guarded<Input, Output>(
   handler: (input: Input) => Promise<Output> | Output,
 ): (input: Input) => Promise<Output | ReturnType<typeof rpcFailure>> {
   return async (input) => {
+    // The UI test harness's fault injection: inert unless its test daemon sets it up.
+    const fault = testFault(name);
+    if (fault?.delayMs) await new Promise((resolve) => setTimeout(resolve, fault.delayMs));
+    if (fault?.failure) return rpcFailure(fault.failure.code, fault.failure.message);
     try {
       return await handler(input);
     } catch (error) {

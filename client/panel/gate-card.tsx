@@ -53,6 +53,8 @@ export function GateCard({
     <Card>
       <CardTitle icon="ShieldCheck" title={copy.gateTitle} trailing={trailing} />
       <CardRow>
+        {/* A failed refresh says so first: what follows is the kept, older result. */}
+        {body === "gate" && problem ? <WarningLine message={problem.text} /> : null}
         {body === "loading" ? (
           <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
             <ActivityIndicator size="small" color={theme.colors.accent} />
@@ -93,7 +95,6 @@ export function GateCard({
             {rawOpen ? <CodeBlock text={JSON.stringify(gate.json, null, 2) ?? ""} copyLabel={copy.copyGateJson} /> : null}
           </View>
         )}
-        {body === "gate" && problem ? <WarningLine message={problem.text} /> : null}
         {duringRun && gate ? <Text style={text.secondary}>{copy.gateDuringRun}</Text> : null}
       </CardRow>
     </Card>

@@ -42,6 +42,7 @@ import {
   applyManifest,
   applyObservedProcesses,
   applyOutput,
+  markJudgeEnded,
   markReviewersFinished,
   nextPhase,
   postRunProblems,
@@ -568,6 +569,12 @@ export class ReviewEngine {
     state.exitCode = exit.exitCode;
     if (exit.signal) state.signal = exit.signal;
     if (state.phase === "finishing") state.subStep = "Checking Entire's records";
+    // The review command has exited, and Entire and its judge with it. Polling may not have seen
+    // the judge end (it can exit within a poll of Entire), so it ends now, not after the status
+    // command and the checkout comparison: its line says "finished" while those run. After a Stop
+    // the root can exit before the judge, which the termination may still be ending: the judge
+    // then ends below, once the termination is done.
+    if (!record.stopRequested) markJudgeEnded(state, this.deps.now().toISOString());
     this.touch(record);
 
     const manifestExpected = record.sawEntire;

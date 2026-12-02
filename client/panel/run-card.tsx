@@ -340,7 +340,7 @@ function LoadFailed({ load }: { load: OutputLoad }) {
       <ErrorLine message={load.error ?? ""} />
       <Button
         label={copy.tryAgain}
-        accessibilityLabel={copy.tryAgainResults}
+        accessibilityLabel={copy.tryAgainFullOutput}
         icon="RefreshCw"
         busy={load.retrying === true}
         onPress={load.retry}
@@ -499,7 +499,7 @@ function ReviewerOutputRow({
       {expanded && (area === "loading" || area === "output") ? (
         <View style={{ marginLeft: 20, borderLeftWidth: 2, borderLeftColor: theme.colors.border, paddingLeft: 10, marginTop: 6 }}>
           {area === "loading" ? (
-            <Text style={text.secondary}>{copy.loadingResults}</Text>
+            <Text style={text.secondary}>{copy.loadingFullOutput}</Text>
           ) : output ? (
             <>
               <View
@@ -588,7 +588,7 @@ function FailedBody({
       {finishedSections(run).includes("problems") ? <Problems run={run} /> : null}
       {area === "loading" ? (
         <CardRow>
-          <Text style={text.secondary}>{copy.loadingResults}</Text>
+          <Text style={text.secondary}>{copy.loadingFullOutput}</Text>
         </CardRow>
       ) : area === "error" ? (
         <>
@@ -608,7 +608,7 @@ function FailedBody({
       <CardRow>
         <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
           {run.origin === "plugin" ? (
-            <Button label={copy.tryAgain} accessibilityLabel={copy.tryAgainStart} icon="RefreshCw" busy={busy} onPress={() => void retry()} />
+            <Button label={copy.startAgain} accessibilityLabel={copy.startAgainLabel} icon="Play" busy={busy} onPress={() => void retry()} />
           ) : null}
           {showSettings ? <Button label={copy.openSettingsButton} onPress={() => openRepoSettings()} /> : null}
         </View>

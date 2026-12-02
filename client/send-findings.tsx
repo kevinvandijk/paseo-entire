@@ -139,7 +139,9 @@ export function SendFindingsModal({
   // The preview promises exactly what is sent: Send waits for the one for the current note.
   const previewShown = previewIsCurrent(preview, runId, note, previewError !== null);
   const shown = previewDisplay(preview, runId, note);
-  const needsConfirmation = consent === "may-interrupt";
+  // A run that is gone cannot be sent, so there is nothing to consent to.
+  const runGone = previewError !== null && !previewError.retryable;
+  const needsConfirmation = consent === "may-interrupt" && !runGone;
   useEffect(() => setConfirmed(false), [selected]);
 
   const send = async () => {
@@ -175,7 +177,7 @@ export function SendFindingsModal({
   const sendToLabel = copy.send.sendTo(target?.title ?? copy.untitledAgent);
   const footer = (
     <>
-      {interrupting && target ? <Text style={text.warning}>{copy.send.working(target.title)}</Text> : null}
+      {interrupting && target && !runGone ? <Text style={text.warning}>{copy.send.working(target.title)}</Text> : null}
       {needsConfirmation && target ? (
         <CheckRow checked={confirmed} onPress={() => setConfirmed(!confirmed)} label={copy.send.mayInterrupt(target.title)} />
       ) : null}
@@ -290,6 +292,11 @@ export function SendFindingsModal({
             ) : null}
           </View>
         )}
+        {!previewError && shown.kind === "stale" ? (
+          <Text style={text.secondary} accessibilityLiveRegion="polite">
+            {copy.send.updatingPreview}
+          </Text>
+        ) : null}
         {previewShown && preview ? <Text style={text.secondary}>{copy.send.characters(preview.text.length)}</Text> : null}
     </Dialog>
   );

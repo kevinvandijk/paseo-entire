@@ -162,8 +162,16 @@ export function Button({
 }) {
   const { theme, compact } = useUi();
   const inactive = disabled || busy;
-  const fg =
-    variant === "primary" ? theme.colors.accentForeground : variant === "danger" ? theme.colors.statusDanger : theme.colors.foreground;
+  // A disabled primary button is drawn muted rather than faded: a faded accent fill still reads as
+  // enabled in dark mode. While busy it keeps the accent fill and shows the spinner.
+  const mutedPrimary = variant === "primary" && disabled && !busy;
+  const fg = mutedPrimary
+    ? theme.colors.foregroundMuted
+    : variant === "primary"
+      ? theme.colors.accentForeground
+      : variant === "danger"
+        ? theme.colors.statusDanger
+        : theme.colors.foreground;
   return (
     <Pressable
       accessibilityRole="button"
@@ -182,15 +190,17 @@ export function Button({
           justifyContent: "center",
           gap: 6,
           alignSelf: fullWidth ? "stretch" : "flex-start",
-          opacity: disabled ? 0.5 : 1,
+          opacity: disabled && !mutedPrimary ? 0.5 : 1,
         },
-        variant === "primary"
-          ? { backgroundColor: theme.colors.accent }
-          : {
-              borderWidth: 1,
-              borderColor: variant === "danger" ? theme.colors.statusDanger : theme.colors.border,
-              backgroundColor: pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
-            },
+        mutedPrimary
+          ? { borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }
+          : variant === "primary"
+            ? { backgroundColor: theme.colors.accent }
+            : {
+                borderWidth: 1,
+                borderColor: variant === "danger" ? theme.colors.statusDanger : theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : hovered ? theme.colors.surface1 : "transparent",
+              },
         style,
       ]}
     >

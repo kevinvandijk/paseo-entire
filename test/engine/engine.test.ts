@@ -587,6 +587,34 @@ describe("stopping", () => {
     expect(system.alive.has(pid + 1)).toBe(false);
   });
 
+  it("keeps the judge running after a Stop until the termination has ended it", async () => {
+    const system = new FakeSystem();
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "entire review --profile quick");
+    system.process(pid + 1, pid, JUDGE, 1);
+    system.ignoresTerm.add(pid + 1);
+    await engine.tick();
+    expect(await run(engine, id)).toMatchObject({ phase: "judging", judge: { agent: "claude-code" } });
+    system.holdSleeps = true;
+    await engine.stop(id);
+    // The root ended on SIGTERM, which the judge ignores: the root's exit does not end the judge.
+    await settle(() => system.lastLaunch.hasExited());
+    await settle();
+    let state = await run(engine, id);
+    expect(state.phase).toBe("stopping");
+    expect(system.alive.has(pid + 1)).toBe(true);
+    expect(state.judge?.endedAt).toBeUndefined();
+
+    system.advance(3_000);
+    system.releaseSleeps();
+    await settle(() => (engine.getRun(id) as { run: RunState }).run.phase === "stopped");
+    expect(system.signals).toContainEqual([pid + 1, "SIGKILL"]);
+    state = await run(engine, id);
+    expect(state.judge?.endedAt).toBe(new Date(system.nowMs).toISOString());
+  });
+
   it("retries a failed identity check instead of giving up", async () => {
     const system = new FakeSystem();
     const engine = system.engine();

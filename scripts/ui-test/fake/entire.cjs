@@ -182,9 +182,6 @@ async function review(mode) {
     process.stderr.write(`fake entire: the judge exited with code ${judgeCode}\n`);
     process.exit(1);
   }
-  // Entire writes its report for a while after the judge ends; long enough that the plugin's
-  // process polling (every second) sees the judge gone while the review still runs.
-  await sleep(2_000);
 
   const verdict =
     failed > 0

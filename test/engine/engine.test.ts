@@ -3,6 +3,7 @@ import type { RunState } from "../../shared/run-state";
 import { runStateSchema } from "../../shared/run-state";
 import { entireSettingsSchema } from "../../shared/settings";
 import type { ReviewEngine } from "../../server/engine/engine";
+import { projectRun } from "../../server/timeline";
 import {
   CHECKOUT,
   COMMON_DIR,
@@ -499,6 +500,51 @@ describe("stopping", () => {
     expect(state.problems.map((problem) => problem.code)).toEqual(["stopped-while-finishing"]);
     expect(state.problems[0]?.detail).toMatch(/^The status command was stopped/);
     expect(state.gate?.state).toBeUndefined();
+  });
+
+  it("ends the judge as soon as the review command exits, while the status command still runs", async () => {
+    const system = new FakeSystem();
+    commandMode(system);
+    let finishStatus: (() => void) | undefined;
+    system.on(
+      (argv) => argv.join(" ") === "scripts/review-gate status",
+      () =>
+        new Promise((resolve) => {
+          finishStatus = () => resolve({ exitCode: 0, stdout: '{"state":"passed"}' });
+        }),
+    );
+    const engine = system.engine();
+    const id = await started(system, engine);
+    const pid = system.lastLaunch.pid as number;
+    system.process(pid, 1, "bun scripts/review-gate.ts run");
+    system.process(pid + 1, pid, "entire review --profile quick");
+    system.process(pid + 2, pid + 1, JUDGE, 1);
+    await engine.tick();
+    let state = await run(engine, id);
+    expect(state.judge).toMatchObject({ agent: "claude-code", model: "model-c" });
+    expect(state.judge?.endedAt).toBeUndefined();
+
+    // The judge, Entire and the command all exit between two polls: no poll sees the judge gone.
+    system.lastLaunch.print(REVIEW_STDOUT, REVIEW_STDERR);
+    system.files[`${MANIFESTS}/${MANIFEST_NAME}`] = manifestJson();
+    system.advance(4_000);
+    system.kill(pid + 2);
+    system.kill(pid + 1);
+    system.kill(pid);
+    system.lastLaunch.exit({ exitCode: 0 });
+    await settle(() => finishStatus !== undefined);
+    state = await run(engine, id);
+    expect(state).toMatchObject({ phase: "finishing", subStep: "Running scripts/review-gate status" });
+    expect(state.judge?.endedAt).toBe(new Date(system.nowMs).toISOString());
+    // The timeline row says the judge has finished while the run finishes.
+    expect(projectRun(state, state.updatedAt).judge?.state).toBe("done");
+
+    system.advance(10_000);
+    finishStatus?.();
+    await settle(() => isTerminal((engine.getRun(id) as { run: RunState }).run.phase));
+    expect((await run(engine, id)).phase).toBe("done");
+    // The end it got at the exit stays.
+    expect((await run(engine, id)).judge?.endedAt).toBe(state.judge?.endedAt);
   });
 
   it("never signals a pid that now belongs to another process", async () => {

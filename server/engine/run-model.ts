@@ -159,8 +159,8 @@ export function applyObservedProcesses(
       model: observed.judge.model ?? state.judge?.model,
       startedAt: state.judge?.startedAt ?? new Date(observed.judge.startedAtMs).toISOString(),
     };
-  } else if (state.judge?.startedAt && !state.judge.endedAt) {
-    state.judge.endedAt = now;
+  } else {
+    markJudgeEnded(state, now);
   }
 }
 
@@ -183,6 +183,11 @@ export function markReviewersFinished(
       reviewer.endedAt ??= now;
     }
   }
+  markJudgeEnded(state, now);
+}
+
+/** A judge that started and has no end yet ends now: Entire, which runs it, has ended. */
+export function markJudgeEnded(state: RunState, now: string): void {
   if (state.judge?.startedAt && !state.judge.endedAt) state.judge.endedAt = now;
 }
 

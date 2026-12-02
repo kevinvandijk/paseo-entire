@@ -214,7 +214,7 @@ export const copy = {
     loadingPreview: "Composing the message…",
     /** Under the previous note's dimmed message while the new one is composed. */
     updatingPreview: "Updating the preview…",
-    runGone: "This run is no longer available, so its findings can't be sent.",
+    runGone: "This run is no longer available, so its findings cannot be sent.",
     previewFailed: (message: string) => `Could not compose the message: ${message}`,
     tryAgainPreview: "Try again to compose the message",
     tryAgainAgents: "Try again to load the agents",

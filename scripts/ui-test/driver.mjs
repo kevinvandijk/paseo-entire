@@ -726,7 +726,7 @@ const STEPS = {
     log(`captured ${FAILURE_DIR}/send-preview-stale`);
 
     setFaults({ "findings.preview": failing("run_not_found", "Run not found.") });
-    await captureSendDialog(views, "send-run-gone", "This run is no longer available, so its findings can't be sent.");
+    await captureSendDialog(views, "send-run-gone", "This run is no longer available, so its findings cannot be sent.");
     setFaults(null);
   },
 

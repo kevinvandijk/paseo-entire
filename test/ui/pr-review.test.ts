@@ -319,7 +319,7 @@ describe("sending only what the preview shows", () => {
 
   it("offers no retry when the run is gone", () => {
     expect(previewProblem({ message: "Run run-0001 was not found.", code: "run_not_found" })).toEqual({
-      text: "This run is no longer available, so its findings can't be sent.",
+      text: "This run is no longer available, so its findings cannot be sent.",
       retryable: false,
     });
     expect(previewProblem({ message: "socket closed", code: "internal" })).toEqual({ text: "Could not compose the message: socket closed", retryable: true });

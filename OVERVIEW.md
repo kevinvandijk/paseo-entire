@@ -88,9 +88,10 @@ These come from Entire, not from the plugin:
 - Once you trust a project in Codex, Codex reviewers run with a workspace-write sandbox instead of
   read-only, so they can change files in the workspace. The plugin reports it when the checkout
   changed during a review. Network access for the commands they run follows your Codex sandbox
-  settings (in `$CODEX_HOME`, default `~/.codex`) and is off by default. MCP servers from your
-  Codex config or the Entire review profile run as configured; that setting does not limit them.
-  The plugin changes neither.
+  settings and is off by default. Those come from your Codex config in `$CODEX_HOME` (default
+  `~/.codex`) and from a trusted repository's `.codex/config.toml`, which takes precedence. That
+  setting does not limit MCP servers (from those configs or the Entire review profile, run as
+  configured), Codex web search or app connectors. The plugin changes none of this.
 
 ## Known limits
 

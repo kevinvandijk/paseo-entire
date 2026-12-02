@@ -87,8 +87,10 @@ These come from Entire, not from the plugin:
 - Entire copies reviewer transcripts into `.entire/metadata/` in the checkout.
 - Once you trust a project in Codex, Codex reviewers run with a workspace-write sandbox instead of
   read-only, so they can change files in the workspace. The plugin reports it when the checkout
-  changed during a review. Their network access follows your Codex sandbox settings (in
-  `$CODEX_HOME`, default `~/.codex`) and is off by default; the plugin does not change it.
+  changed during a review. Network access for the commands they run follows your Codex sandbox
+  settings (in `$CODEX_HOME`, default `~/.codex`) and is off by default. MCP servers from your
+  Codex config or the Entire review profile run as configured; that setting does not limit them.
+  The plugin changes neither.
 
 ## Known limits
 

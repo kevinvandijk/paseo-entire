@@ -195,15 +195,19 @@ export function evaluateCodexTrust(options: {
   hooksJson: unknown;
   checkout: string;
   mainCheckout: string;
-  /** The hooks file Codex runs, when it is not under one of the checkouts above. */
+  /**
+   * The hooks file Codex runs. When given, only approval records for this file count: Codex keys
+   * them by the file's path. Without it, records under either checkout count.
+   */
   hooksFile?: string;
 }): CodexTrust {
   const tables = readTomlTables(options.configText);
   const own = path.resolve(options.checkout) === path.resolve(options.mainCheckout) ? undefined : projectEntry(tables, options.checkout);
   const entry = own ?? projectEntry(tables, options.mainCheckout);
   const effectivePath = own ? options.checkout : options.mainCheckout;
-  const files = [effectivePath, options.mainCheckout, options.checkout].map((root) => path.join(root, ".codex", "hooks.json"));
-  if (options.hooksFile) files.push(options.hooksFile);
+  const files = options.hooksFile
+    ? [options.hooksFile]
+    : [effectivePath, options.mainCheckout, options.checkout].map((root) => path.join(root, ".codex", "hooks.json"));
   const hookFiles = [...new Set(files.map((file) => path.resolve(file)))];
   const identifiers = hookIdentifiers(options.hooksJson);
   const savedHooks = identifiers.filter((identifier) =>

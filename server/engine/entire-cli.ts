@@ -12,17 +12,18 @@ const statusSchema = z.looseObject({
   enabled: z.boolean().optional(),
   agents: z.array(z.string()).optional(),
   hooks_outdated: z.array(z.string()).optional(),
+  // Each field is read on its own, so a changed type in one does not cost the others.
   codex_hooks: z
     .looseObject({
-      state: z.string().optional(),
+      state: z.string().optional().catch(undefined),
       /** This checkout's `.codex/hooks.json`. */
-      worktree_path: z.string().optional(),
+      worktree_path: z.string().optional().catch(undefined),
       /** The hooks file Codex runs here: the main checkout's in a linked worktree. */
-      discovered_path: z.string().optional(),
-      project_layer_path: z.string().optional(),
-      error: z.string().optional(),
-      missing_hooks: z.array(z.string()).optional(),
-      missing_approvals: z.array(z.string()).optional(),
+      discovered_path: z.string().optional().catch(undefined),
+      project_layer_path: z.string().optional().catch(undefined),
+      error: z.string().optional().catch(undefined),
+      missing_hooks: z.array(z.string()).optional().catch(undefined),
+      missing_approvals: z.array(z.string()).optional().catch(undefined),
     })
     .optional()
     .catch(undefined),
@@ -54,9 +55,43 @@ export function parseEntireStatusJson(output: string): EntireStatus | undefined 
  * their own notice (see `codex-hooks.ts`).
  */
 export function statusWarnings(status: EntireStatus): string[] {
-  const warnings: string[] = [];
-  if (status.enabled === false) warnings.push("Entire is not enabled in this repository.");
+  return mergeStatusWarnings([], status);
+}
+
+/** `Claude Code` and `claude-code` both become `claudecode`. */
+export function agentKey(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/** The agent of a plain "<Agent> hooks out of date" line, as an `agentKey`. */
+export function outdatedHooksAgent(line: string): string | undefined {
+  const match = /^(.+?) hooks out of date\b/.exec(line);
+  return match ? agentKey(match[1] as string) : undefined;
+}
+
+/**
+ * Entire's plain warning lines, plus what only the JSON reports, one warning per problem: an agent
+ * with outdated hooks appears once when both forms report it. `skipOutdatedAgents` (agent keys)
+ * leaves out outdated-hooks warnings another check already covers.
+ */
+export function mergeStatusWarnings(
+  plain: readonly string[],
+  status: EntireStatus | undefined,
+  options: { skipOutdatedAgents?: readonly string[] } = {},
+): string[] {
+  const skip = new Set(options.skipOutdatedAgents ?? []);
+  const warnings = plain.filter((line) => {
+    const agent = outdatedHooksAgent(line);
+    return agent === undefined || !skip.has(agent);
+  });
+  if (!status) return warnings;
+  if (status.enabled === false && !plain.some((line) => /\bnot (enabled|set up)\b/i.test(line))) {
+    warnings.push("Entire is not enabled in this repository.");
+  }
+  const plainOutdated = new Set(plain.map(outdatedHooksAgent).filter((agent) => agent !== undefined));
   for (const agent of status.hooks_outdated ?? []) {
+    const key = agentKey(agent);
+    if (skip.has(key) || plainOutdated.has(key)) continue;
     warnings.push(`Entire's ${agent} hooks are out of date.`);
   }
   return warnings;

@@ -307,7 +307,7 @@ describe("Codex hooks reported by entire status", () => {
       },
       files: { [HOOKS_FILE]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents) },
     }).check();
-    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok", "codex-trust-missing:warning"]);
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "codex-trust-missing:warning"]);
     expect(report.checks.at(-1)?.detail).toBe(
       "Entire reports that Codex has no approval saved for 1 hook in .codex/hooks.json. Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.",
     );
@@ -317,6 +317,120 @@ describe("Codex hooks reported by entire status", () => {
       files: { [HOOKS_FILE]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, ["stop"]) },
     }).check();
     expect(partly.checks.at(-1)?.detail).toMatch(/^2 of 3 hooks are not trusted\. Codex reviewers will run/);
+  });
+
+  it("keeps Entire's missing approvals when the plugin cannot read or parse the hooks file", async () => {
+    const codexHooks = { state: "trust_review_needed", worktree_path: MAIN_HOOKS, discovered_path: MAIN_HOOKS, missing_approvals: ["Stop", "SessionStart"] };
+    const plain = "● Enabled\n  ! 2 Codex hook(s) need approval · open /hooks\n";
+    const run = (files: Record<string, string>, repo: Record<string, unknown> = { profile: "quick" }) =>
+      harness({
+        repo,
+        responses: {
+          "entire status --json": { exitCode: 0, stdout: statusJsonWithCodexHooks(codexHooks) },
+          "entire status": { exitCode: 0, stdout: plain },
+        },
+        files: { [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents), ...files },
+      }).check();
+    const expected = {
+      id: "codex-trust-missing",
+      level: "warning",
+      title: "Codex hook trust is not saved",
+      detail:
+        "Entire reports that Codex has no approval saved for 2 hooks in .codex/hooks.json. Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.",
+      command: `cd '${CHECKOUT}' && codex`,
+    };
+    const unreadable = await run({});
+    expect(levels(unreadable.checks)).toEqual(["entire:ok", "profile:ok", "codex-trust-missing:warning"]);
+    expect(unreadable.checks.at(-1)).toEqual(expected);
+    const malformed = await run({ [MAIN_HOOKS]: "{ nope" });
+    expect(malformed.checks.at(-1)).toEqual(expected);
+    const empty = await run({ [MAIN_HOOKS]: JSON.stringify({ hooks: {} }) });
+    expect(empty.checks.at(-1)).toEqual(expected);
+    // Without a known profile (command mode) it is still reported.
+    const command = await run({}, { mode: "command", command: ["entire", "review"] });
+    expect(command.checks.at(-1)).toEqual(expected);
+  });
+
+  it("counts only approvals saved for the hooks file Codex runs", async () => {
+    // Trust was approved for the worktree's copy only; Codex runs the main checkout's file.
+    const report = await inWorktree({
+      files: {
+        [MAIN_HOOKS]: HOOKS_JSON,
+        [WORKTREE_HOOKS]: HOOKS_JSON,
+        [CODEX_CONFIG]: [codexConfig(WORKTREE, allEvents, false), `[projects."${CHECKOUT}"]`, 'trust_level = "trusted"'].join("\n"),
+      },
+    });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok", "codex-trust-missing:warning"]);
+    expect(report.checks.at(-1)?.detail).toMatch(/^3 of 3 hooks are not trusted\./);
+  });
+
+  it("adds the JSON's warnings that Entire's plain lines miss", async () => {
+    // The only plain line is a Codex hooks line; the JSON says Entire is not enabled.
+    const report = await harness({
+      responses: {
+        "entire status --json": {
+          exitCode: 0,
+          stdout: JSON.stringify({ enabled: false, codex_hooks: { state: "trust_review_needed", missing_approvals: ["Stop"] } }),
+        },
+        "entire status": { exitCode: 0, stdout: "● Enabled\n  ! 1 Codex hook(s) need approval · open /hooks\n" },
+      },
+    }).check();
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:warning"]);
+    expect(report.checks[2]?.title).toBe("Entire is not enabled in this repository.");
+    // Different agents from the two forms are both kept; the same agent appears once.
+    const both = await harness({
+      responses: {
+        "entire status --json": { exitCode: 0, stdout: JSON.stringify({ enabled: true, hooks_outdated: ["claude-code", "opencode"] }) },
+        "entire status": { exitCode: 0, stdout: STATUS_PLAIN_WARNINGS },
+      },
+    }).check();
+    expect(both.checks.filter((check) => check.id === "entire-status").map((check) => check.title)).toEqual([
+      "Claude Code hooks out of date · run 'entire doctor'",
+      "Entire's opencode hooks are out of date.",
+    ]);
+  });
+
+  it("reports outdated Codex hooks once when both sections mean the same file", async () => {
+    const codexHooks = { state: "out_of_date", worktree_path: MAIN_HOOKS, discovered_path: MAIN_HOOKS, missing_hooks: ["SessionEnd"] };
+    const json = JSON.stringify({ enabled: true, hooks_outdated: ["codex"], codex_hooks: codexHooks });
+    const plain = [
+      "● Enabled",
+      "  ! Codex hooks out of date · run 'entire doctor'",
+      "  ! Codex-discovered hooks are out of date · run 'entire doctor'",
+    ].join("\n");
+    const files = { [MAIN_HOOKS]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents) };
+    const main = await harness({
+      repo: { profile: "quick" },
+      responses: { "entire status --json": { exitCode: 0, stdout: json }, "entire status": { exitCode: 0, stdout: plain } },
+      files,
+    }).check();
+    expect(levels(main.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:warning"]);
+    const jsonOnly = await harness({ repo: { profile: "quick" }, responses: { "entire status --json": { exitCode: 0, stdout: json } }, files }).check();
+    expect(levels(jsonOnly.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:warning"]);
+    // In a worktree the two sections are about different files, so both stay.
+    const worktree = await harness({
+      cwd: WORKTREE,
+      repo: { profile: "quick" },
+      responses: {
+        "entire status --json": {
+          exitCode: 0,
+          stdout: JSON.stringify({ enabled: true, hooks_outdated: ["codex"], codex_hooks: { ...codexHooks, worktree_path: WORKTREE_HOOKS } }),
+        },
+        "entire status": { exitCode: 0, stdout: plain },
+      },
+      files,
+    }).check();
+    expect(levels(worktree.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:warning", "codex-hooks:warning"]);
+    expect(worktree.checks[2]?.title).toBe("Codex hooks out of date · run 'entire doctor'");
+  });
+
+  it("still shows a new state when one of its optional fields changed type", async () => {
+    const report = await inWorktree({
+      codexHooks: { state: "something_new", worktree_path: WORKTREE_HOOKS, discovered_path: MAIN_HOOKS, missing_hooks: "SessionEnd" },
+      files: { [MAIN_HOOKS]: HOOKS_JSON },
+    });
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:info"]);
+    expect(report.checks[2]?.title).toBe('Entire reports the Codex hooks as "something new"');
   });
 
   it("maps known states to the plugin's wording and replaces Entire's line", async () => {

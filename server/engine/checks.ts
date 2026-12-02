@@ -13,11 +13,11 @@ import {
   type EntireStatus,
   type ReviewProfile,
   isCodexHooksLine,
+  mergeStatusWarnings,
   parseEntireStatusJson,
   parseEntireVersion,
   parseProfileList,
   plainStatusWarnings,
-  statusWarnings,
 } from "./entire-cli";
 
 /**
@@ -127,8 +127,8 @@ const RUN_COMMAND = /run\s+[`'"]([^`'"]+)[`'"]/;
 interface StatusReport {
   /** `entire status --json`, when it ran and parsed. */
   status?: EntireStatus;
-  /** Entire's warnings, apart from its lines about `codex_hooks`. */
-  warnings: string[];
+  /** Entire's plain warning lines, apart from its lines about `codex_hooks`. */
+  plainLines: string[];
   /** Entire's plain warning lines about `codex_hooks`. */
   codexLines: string[];
   /** Why `entire status` could not be read in either form. */
@@ -141,12 +141,12 @@ async function readStatus(entire: string, target: CheckTarget, deps: CheckDepend
     deps.run([entire, "status", "--json"], options),
     deps.run([entire, "status"], options),
   ]);
-  // Entire's own lines are shown verbatim; the JSON catches warnings when that format changes.
+  // Entire's own lines are shown verbatim; the JSON adds what they miss (see mergeStatusWarnings).
   const verbatim = plain.exitCode === 0 ? plainStatusWarnings(plain.stdout) : [];
   const status = json.exitCode === 0 ? parseEntireStatusJson(json.stdout) : undefined;
   return {
     ...(status ? { status } : {}),
-    warnings: verbatim.length > 0 ? verbatim.filter((line) => !isCodexHooksLine(line)) : status ? statusWarnings(status) : [],
+    plainLines: verbatim.filter((line) => !isCodexHooksLine(line)),
     codexLines: verbatim.filter(isCodexHooksLine),
     ...(plain.exitCode !== 0 && !status ? { failure: commandFailureReason(plain) } : {}),
   };
@@ -163,9 +163,13 @@ function statusWarning(message: string): CheckResult {
 }
 
 /** What `entire status` reported: its warnings and Codex hook items, or one line for none or a failure. */
-function statusChecks(report: StatusReport, codexHooks: CheckResult[]): CheckResult[] {
-  const checks = [...report.warnings.map(statusWarning), ...codexHooks];
-  if (checks.length > 0) return checks;
+function statusChecks(report: StatusReport, codex: CodexReport): CheckResult[] {
+  const warnings = mergeStatusWarnings(report.plainLines, report.status, {
+    skipOutdatedAgents: codex.coversOwnOutdatedHooks ? ["codex"] : [],
+  });
+  const checks = [...warnings.map(statusWarning), ...codex.hooks];
+  // The trust item then reports what entire status found, so it is not "no warnings".
+  if (checks.length > 0 || codex.trustFromStatus) return checks;
   if (report.failure !== undefined) {
     return [
       item({
@@ -241,7 +245,14 @@ function cachedReader(readFile: CheckDependencies["readFile"]): CheckDependencie
 interface CodexReport {
   /** Items for Entire's `codex_hooks` state, shown with the other `entire status` items. */
   hooks: CheckResult[];
+  /**
+   * Whether the out-of-date notice is about this checkout's own hooks file, which Entire also
+   * reports as outdated Codex hooks (`hooks_outdated`): one warning is enough.
+   */
+  coversOwnOutdatedHooks?: boolean;
   trust?: CheckResult;
+  /** Whether `trust` reports approvals `entire status` found missing. */
+  trustFromStatus?: boolean;
   trustPath: string;
 }
 
@@ -267,10 +278,18 @@ async function checkCodex(
   const codexHooks = status?.status?.codex_hooks;
   const state = codexHooks?.state;
   const hooks: CheckResult[] = [];
+  const ownFile = path.join(target.cwd, ".codex", "hooks.json");
+  const discovered = discoveredHooksFile(codexHooks);
+  let coversOwnOutdatedHooks = false;
   if (codexHooks && state && isKnownCodexHooksState(state)) {
     // Entire's own line for a known state is replaced by the plugin's wording.
     const notice = codexMayReview ? await codexHooksNotice(codexHooks, { readFile, trustCommand: command }) : undefined;
     if (notice) hooks.push(item(notice));
+    coversOwnOutdatedHooks =
+      notice !== undefined &&
+      state === "out_of_date" &&
+      discovered !== undefined &&
+      path.resolve(discovered) === path.resolve(codexHooks.worktree_path ?? ownFile);
   } else if (status && status.codexLines.length > 0) {
     // Entire marked it as a warning: keep its words.
     hooks.push(...status.codexLines.map(statusWarning));
@@ -279,9 +298,13 @@ async function checkCodex(
     if (notice) hooks.push(item(notice));
   }
 
-  if (!codexMayReview || (state && isBrokenCodexHooksState(state))) return { hooks, trustPath };
-  const ownFile = path.join(target.cwd, ".codex", "hooks.json");
-  const discovered = discoveredHooksFile(codexHooks);
+  const report = (trust?: CheckResult): CodexReport => ({
+    hooks,
+    trustPath,
+    ...(coversOwnOutdatedHooks ? { coversOwnOutdatedHooks } : {}),
+    ...(trust ? { trust } : {}),
+  });
+  if (!codexMayReview || (state && isBrokenCodexHooksState(state))) return report();
   const isWorktree = path.resolve(target.cwd) !== path.resolve(target.repoKey);
   const candidates = discovered
     ? [discovered]
@@ -299,7 +322,6 @@ async function checkCodex(
   }
   const label = path.resolve(hooksFile) === path.resolve(ownFile) ? ".codex/hooks.json" : hooksFile;
 
-  if (hooksText === null && !profileHasCodex) return { hooks, trustPath };
   const unknown = (reason: string) =>
     item({
       id: "codex-trust-unknown",
@@ -316,28 +338,40 @@ async function checkCodex(
       detail: `${reason}${named} Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.`,
       command,
     });
+  // Entire found hooks without an approval record in the file Codex runs. That stands even when
+  // the plugin cannot read or judge the file itself.
+  const approvals = (codexHooks?.missing_approvals ?? []).length;
+  const entireGap =
+    state === "trust_review_needed"
+      ? missing(
+          `Entire reports that Codex has no approval saved for ${approvals > 0 ? `${approvals} ${approvals === 1 ? "hook" : "hooks"}` : "some hooks"} in ${label}.`,
+        )
+      : undefined;
+  const otherwise = (trust?: CheckResult): CodexReport =>
+    entireGap ? { ...report(entireGap), trustFromStatus: true } : report(trust);
 
   if (hooksText === null) {
+    if (!profileHasCodex) return otherwise();
     // Entire found the file it names; the comparison notice already says when it cannot be read.
-    if (discovered && state === "worktree_path_not_discovered") return { hooks, trustPath };
-    if (discovered && state) return { hooks, trustPath, trust: unknown(`Entire Reviews could not read ${discovered}.`) };
-    return { hooks, trustPath, trust: missing("This checkout has no .codex/hooks.json, so Entire's Codex hooks are not installed here.") };
+    if (discovered && state === "worktree_path_not_discovered") return otherwise();
+    if (discovered && state) return otherwise(unknown(`Entire Reviews could not read ${discovered}.`));
+    return report(missing("This checkout has no .codex/hooks.json, so Entire's Codex hooks are not installed here."));
   }
   let hooksJson: unknown;
   try {
     hooksJson = JSON.parse(hooksText);
   } catch {
-    return { hooks, trustPath, trust: unknown(`${label} is not valid JSON.`) };
+    return otherwise(unknown(`${label} is not valid JSON.`));
   }
-  if (configText === null) return { hooks, trustPath, trust: missing("Codex has no config file yet.") };
+  if (configText === null) return report(missing("Codex has no config file yet."));
   const trust = evaluateCodexTrust({
     configText,
     hooksJson,
     checkout: target.cwd,
     mainCheckout: target.repoKey,
-    ...(path.resolve(hooksFile) === path.resolve(ownFile) ? {} : { hooksFile }),
+    hooksFile,
   });
-  if (trust.totalHooks === 0) return { hooks, trustPath, trust: unknown(`No hooks were found in ${label}.`) };
+  if (trust.totalHooks === 0) return otherwise(unknown(`No hooks were found in ${label}.`));
   const reasons: string[] = [];
   if (!trust.projectTrusted) {
     reasons.push(trust.hasOwnEntry ? `Codex does not trust ${trust.effectivePath}.` : "Codex does not trust this repository.");
@@ -345,16 +379,10 @@ async function checkCodex(
   if (trust.savedHooks < trust.totalHooks) {
     reasons.push(`${trust.totalHooks - trust.savedHooks} of ${trust.totalHooks} hooks are not trusted.`);
   }
-  // Entire checks approval records against the exact file Codex runs; the plugin also accepts
-  // records under the checkouts' paths. Codex saves a hash of each hook's content, which neither
-  // can check, so complete records are not reported.
-  const approvals = state === "trust_review_needed" ? (codexHooks?.missing_approvals ?? []).length : 0;
-  if (reasons.length === 0 && state === "trust_review_needed") {
-    const count = approvals > 0 ? `${approvals} ${approvals === 1 ? "hook" : "hooks"}` : "some hooks";
-    reasons.push(`Entire reports that Codex has no approval saved for ${count} in ${label}.`);
-  }
-  if (reasons.length > 0) return { hooks, trustPath, trust: missing(reasons.join(" ")) };
-  return { hooks, trustPath };
+  if (reasons.length > 0) return report(missing(reasons.join(" ")));
+  // Codex saves a hash of each hook's content, which neither the plugin nor Entire can check, so
+  // complete records are not reported.
+  return otherwise();
 }
 
 export async function runPreRunChecks(target: CheckTarget, deps: CheckDependencies): Promise<CheckReport> {
@@ -375,7 +403,7 @@ export async function runPreRunChecks(target: CheckTarget, deps: CheckDependenci
       entireResult.check,
       ...programChecks,
       ...(profileResult.check ? [profileResult.check] : []),
-      ...statusChecks(status, codex.hooks),
+      ...statusChecks(status, codex),
       ...(codex.trust ? [codex.trust] : []),
     ],
     ...(entireResult.version ? { entireVersion: entireResult.version } : {}),

@@ -11,7 +11,9 @@ import {
 } from "../../server/engine/codex-trust";
 import { codexHooksNotice, sameHooksContent } from "../../server/engine/codex-hooks";
 import {
+  agentKey,
   isCodexHooksLine,
+  mergeStatusWarnings,
   parseEntireStatusJson,
   parseEntireVersion,
   parseProfileList,
@@ -105,6 +107,17 @@ describe("Codex config reading", () => {
     ).toMatchObject({ projectTrusted: false, savedHooks: 0 });
   });
 
+  it("counts only the approvals of the hooks file Codex runs, when it is known", () => {
+    const hooksJson = JSON.parse(HOOKS_JSON);
+    const all = ["session_start", "post_tool_use", "stop"];
+    const worktree = "/tmp/example-wt";
+    const config = [codexConfig(worktree, all, false), `[projects."${CHECKOUT}"]`, 'trust_level = "trusted"'].join("\n");
+    const options = { configText: config, hooksJson, checkout: worktree, mainCheckout: CHECKOUT };
+    expect(evaluateCodexTrust(options)).toMatchObject({ projectTrusted: true, savedHooks: 3 });
+    expect(evaluateCodexTrust({ ...options, hooksFile: `${CHECKOUT}/.codex/hooks.json` })).toMatchObject({ savedHooks: 0 });
+    expect(evaluateCodexTrust({ ...options, hooksFile: `${worktree}/.codex/hooks.json` })).toMatchObject({ savedHooks: 3 });
+  });
+
   it("reads a checkout's own project entry before the main checkout's", () => {
     const hooksJson = JSON.parse(HOOKS_JSON);
     const worktree = "/tmp/example-wt";
@@ -153,12 +166,34 @@ describe("Entire CLI output", () => {
     ]);
   });
 
+  it("merges plain and JSON warnings, one per problem", () => {
+    const status = { enabled: false, hooks_outdated: ["claude-code", "codex"] };
+    expect(mergeStatusWarnings(["Claude Code hooks out of date · run 'entire doctor'"], status)).toEqual([
+      "Claude Code hooks out of date · run 'entire doctor'",
+      "Entire is not enabled in this repository.",
+      "Entire's codex hooks are out of date.",
+    ]);
+    expect(
+      mergeStatusWarnings(["Codex hooks out of date · run 'entire doctor'", "Something else"], status, { skipOutdatedAgents: ["codex"] }),
+    ).toEqual(["Something else", "Entire is not enabled in this repository.", "Entire's claude-code hooks are out of date."]);
+    expect(mergeStatusWarnings(["Repository not set up"], { enabled: false })).toEqual(["Repository not set up"]);
+    expect(mergeStatusWarnings(["A line"], undefined)).toEqual(["A line"]);
+    expect(agentKey("Claude Code")).toBe(agentKey("claude-code"));
+  });
+
   it("reads the Codex hooks object and tells Entire's Codex hooks lines apart", () => {
     expect(parseEntireStatusJson(statusJsonWithCodexHooks(CODEX_HOOKS_WORKTREE))?.codex_hooks).toEqual(CODEX_HOOKS_WORKTREE);
-    // A malformed codex_hooks object does not cost the rest of the status.
+    // A field with an unexpected type costs only that field, never the rest of the status.
     const odd = parseEntireStatusJson(JSON.stringify({ enabled: false, codex_hooks: { state: 1 } }));
     expect(odd).toMatchObject({ enabled: false });
-    expect(odd?.codex_hooks).toBeUndefined();
+    expect(odd?.codex_hooks?.state).toBeUndefined();
+    const changed = parseEntireStatusJson(
+      JSON.stringify({ enabled: true, codex_hooks: { state: "something_new", missing_hooks: "SessionEnd", discovered_path: 7 } }),
+    );
+    expect(changed?.codex_hooks).toMatchObject({ state: "something_new" });
+    expect(changed?.codex_hooks?.missing_hooks).toBeUndefined();
+    expect(changed?.codex_hooks?.discovered_path).toBeUndefined();
+    expect(parseEntireStatusJson(JSON.stringify({ enabled: true, codex_hooks: "broken" }))).toMatchObject({ enabled: true });
     expect(isCodexHooksLine("Codex hook discovery unresolved · run 'entire doctor'")).toBe(true);
     expect(isCodexHooksLine("2 Codex hook(s) need approval · open /hooks")).toBe(true);
     expect(isCodexHooksLine("Codex hooks out of date · run 'entire doctor'")).toBe(false);

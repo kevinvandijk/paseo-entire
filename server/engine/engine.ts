@@ -440,7 +440,14 @@ export class ReviewEngine {
 
   private async checksFor(context: WorkspaceContext, settings: RepoSettings): Promise<CheckReport> {
     const report = await runPreRunChecks(
-      { cwd: context.cwd, repoKey: context.repo.key, repo: settings, env: context.env, homeDir: this.deps.homeDir },
+      {
+        cwd: context.cwd,
+        repoKey: context.repo.key,
+        commonDir: context.repo.commonDir,
+        repo: settings,
+        env: context.env,
+        homeDir: this.deps.homeDir,
+      },
       { run: this.deps.run, readFile: this.deps.readFile, resolveExecutable: this.deps.resolveExecutable },
     );
     this.checksCache.set(context.workspaceId, {

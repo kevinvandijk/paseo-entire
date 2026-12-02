@@ -2,6 +2,8 @@
  * All plugin copy in one place, so it can be translated later. English, sentence case, no em
  * dashes. Entire's and the agents' own text is shown verbatim and does not come from here.
  */
+import { STATUS_TIMEOUT_MS } from "../shared/run-state";
+
 export const copy = {
   panelTitle: "Entire Reviews",
   openSettings: "Open Entire Reviews settings",
@@ -28,7 +30,6 @@ export const copy = {
   checksRefreshFailed: (message: string) => `Could not check the setup again: ${message}`,
   tryAgainChecks: "Try again to check the setup",
   tryAgainReviews: "Try again to load the reviews",
-  tryAgainStart: "Try again to start the review",
   /** After a failed refresh that keeps the last result: `5m ago`, `just now`, or a clock time. */
   showingResultFrom: (when: string) => `Showing the result from ${when}.`,
   showingLastResult: "Showing the last result.",
@@ -118,13 +119,16 @@ export const copy = {
   outputTitle: "Output",
   copyOutput: "Copy output",
   tryAgain: "Try again",
+  /** A failed run's button: it starts a new run, so it is not a "Try again". */
+  startAgain: "Start review again",
+  startAgainLabel: "Start the review again",
   openSettingsButton: "Open settings",
   stoppedByYou: (time: string) => `Stopped by you at ${time}. Entire did not finish, so there are no results.`,
   stoppedOutside: "The review was stopped. Entire did not finish, so there are no results.",
-  loadingResults: "Loading results…",
-  resultsFailed: (message: string) => `Could not load the results: ${message}`,
-  resultsGone: "The full output of this run is no longer available.",
-  tryAgainResults: "Try again to load the results",
+  loadingFullOutput: "Loading the full output…",
+  fullOutputFailed: (message: string) => `Could not load the full output: ${message}`,
+  fullOutputGone: "The full output of this run is no longer available.",
+  tryAgainFullOutput: "Try again to load the full output",
   showMore: "Show more",
   showAll: "Show all",
   showAllLines: (count: number) => `Show all ${count} lines`,
@@ -147,7 +151,7 @@ export const copy = {
   gateFailed: (code: number | null | undefined) =>
     typeof code === "number" ? `The status command failed (exit code ${code}).` : "The status command failed.",
   gateNotJson: "The status command did not print JSON.",
-  gateTimeout: "The status command did not finish within 60 s.",
+  gateTimeout: `The status command did not finish within ${STATUS_TIMEOUT_MS / 1000} s.`,
   gateUnavailable: (message: string) => `Could not get the gate status: ${message}`,
   gateRefreshFailed: (message: string) => `Could not refresh the gate status: ${message}`,
   tryAgainGate: "Try again to get the gate status",
@@ -208,6 +212,9 @@ export const copy = {
     partial: "Showing the agents found so far. This host has more agents than could be listed, so some may be missing.",
     partialEmpty: "No agents of this workspace were found among the first ones listed. This host has more agents than could be listed; copy the message to send it yourself.",
     loadingPreview: "Composing the message…",
+    /** Under the previous note's dimmed message while the new one is composed. */
+    updatingPreview: "Updating the preview…",
+    runGone: "This run is no longer available, so its findings can't be sent.",
     previewFailed: (message: string) => `Could not compose the message: ${message}`,
     tryAgainPreview: "Try again to compose the message",
     tryAgainAgents: "Try again to load the agents",

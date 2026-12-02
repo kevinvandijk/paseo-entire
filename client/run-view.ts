@@ -378,14 +378,14 @@ export function refreshProblemLine(input: {
  * so it offers no retry.
  */
 export function detailLoadProblem(error: unknown): { text: string; retryable: boolean } {
-  if ((error as { code?: unknown } | null)?.code === "run_not_found") return { text: copy.resultsGone, retryable: false };
+  if ((error as { code?: unknown } | null)?.code === "run_not_found") return { text: copy.fullOutputGone, retryable: false };
   const message =
     error instanceof Error ? error.message : typeof (error as { message?: unknown } | null)?.message === "string" ? (error as { message: string }).message : String(error);
-  return { text: copy.resultsFailed(message), retryable: true };
+  return { text: copy.fullOutputFailed(message), retryable: true };
 }
 
 /**
- * Where a finished run's output would show: "Loading results…", the load error with "Try again",
+ * Where a finished run's output would show: "Loading the full output…", the load error with "Try again",
  * the output, or nothing when the run has none.
  */
 export function outputArea(input: { loading: boolean; error?: string; output?: string }): "loading" | "error" | "output" | "none" {

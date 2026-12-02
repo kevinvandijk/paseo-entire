@@ -657,21 +657,18 @@ const STEPS = {
       await startFromAgent(main);
       await reviewStarted();
       await openPanel(main);
-      // The fake review is over; the run waits for the slow status command now. The row's live
-      // updates can lag, so each view loads the chat again until its row shows the judge finished.
+      // The fake review is over; the run waits for the slow status command now. The fake Entire
+      // exits right after its judge, before a process poll can see the judge gone: the row says
+      // the judge finished only because the run marks it ended when the review command exits.
       await reviewEnded();
       await Promise.all(
         views.map(async (view) => {
-          const finished = /^Judge: .*, finished$/;
-          for (let attempt = 0; ; attempt += 1) {
-            if (attempt > 0) await openWorkspace(view);
-            await showChat(view);
-            const chat = visible(view.page, "agent-chat-scroll");
-            await chat.getByRole("button", { name: /Show details$/ }).last().click();
-            const shown = await chat.getByText(finished).last().waitFor({ timeout: attempt === 0 ? 12_000 : 5_000 }).then(() => true, () => false);
-            if (shown) break;
-            if (attempt >= 2) throw new Error(`the timeline row did not show the judge finished (${view.name})`);
-          }
+          await showChat(view);
+          const chat = visible(view.page, "agent-chat-scroll");
+          await chat.getByRole("button", { name: /Show details$/ }).last().click();
+          await chat.getByText(/^Judge: .*, finished$/).last().waitFor({ timeout: 12_000 }).catch(() => {
+            throw new Error(`the timeline row did not show the judge finished while the run finishes (${view.name})`);
+          });
           await sleep(800);
           await shot(view, `${FAILURE_DIR}/timeline-judge-finished`);
           if (view.phone) await openPanel(view);
@@ -718,8 +715,9 @@ const STEPS = {
     await Promise.all(
       views.map(async (view) => {
         await view.page.getByPlaceholder("Instructions for the agent").locator("visible=true").first().fill("Please fix the medium finding first.");
-        await sleep(1_500);
-        await view.page.getByText(/Entire review of/).locator("visible=true").first().scrollIntoViewIfNeeded().catch(() => {});
+        const updating = view.page.getByText("Updating the preview…", { exact: true }).locator("visible=true").first();
+        await updating.waitFor({ timeout: 10_000 });
+        await updating.scrollIntoViewIfNeeded().catch(() => {});
         await sleep(500);
         await shot(view, `${FAILURE_DIR}/send-preview-stale`);
         await closeSendDialog(view);
@@ -728,7 +726,7 @@ const STEPS = {
     log(`captured ${FAILURE_DIR}/send-preview-stale`);
 
     setFaults({ "findings.preview": failing("run_not_found", "Run not found.") });
-    await captureSendDialog(views, "send-run-gone", "The full output of this run is no longer available.");
+    await captureSendDialog(views, "send-run-gone", "This run is no longer available, so its findings can't be sent.");
     setFaults(null);
   },
 
@@ -736,8 +734,8 @@ const STEPS = {
   async "failure-results"(views, [main]) {
     setFaults({ "runs.detail": failing("internal", `the daemon could not read the run (${INJECTED})`) });
     await reloadPanels(views);
-    await waitPanelText(views, /^Could not load the results/, 60_000);
-    await scrollPanelsTo(views, /^Could not load the results/);
+    await waitPanelText(views, /^Could not load the full output/, 60_000);
+    await scrollPanelsTo(views, /^Could not load the full output/);
     await captureAll(views, `${FAILURE_DIR}/done-results-failed`);
 
     setFaults({ "runs.detail": failing("run_not_found", "Run not found.") });
@@ -757,8 +755,8 @@ const STEPS = {
     }
     setFaults({ "runs.detail": failing("internal", `the daemon could not read the run (${INJECTED})`) });
     await reloadPanels(views);
-    await waitPanelText(views, /^Could not load the results/, 60_000);
-    await scrollPanelsTo(views, /^Could not load the results/);
+    await waitPanelText(views, /^Could not load the full output/, 60_000);
+    await scrollPanelsTo(views, /^Could not load the full output/);
     await captureAll(views, `${FAILURE_DIR}/failed-output-failed`);
     setFaults(null);
   },

@@ -91,7 +91,10 @@ export function SetupStatus({
           {line.text}
         </Text>
         {data && width !== "narrow" ? <Text style={text.meta}>{copy.checkedAgo(formatRelative(data.checkedAt, now))}</Text> : null}
-        <IconButton icon="RefreshCw" accessibilityLabel={copy.checkAgain} onPress={onRefresh} disabled={refreshing} />
+        {/* After a first check that failed, "Try again" below is the one way to check again. */}
+        {problem?.tone === "danger" ? null : (
+          <IconButton icon="RefreshCw" accessibilityLabel={copy.checkAgain} onPress={onRefresh} disabled={refreshing} />
+        )}
       </View>
       {problem?.tone === "warning" ? <WarningLine message={problem.text} /> : null}
       {problem?.tone === "danger" ? (

@@ -1,5 +1,4 @@
 import { copy } from "./copy";
-import { detailLoadProblem } from "./run-view";
 
 /** A composed preview, and the run and note it was composed for. */
 export interface ComposedPreview {
@@ -35,8 +34,11 @@ export function previewDisplay(
   return { kind: preview.note === composedNote(note) ? "current" : "stale", text: preview.text };
 }
 
-/** A failed preview: Try again, except for a run the daemon no longer has. */
+/**
+ * A failed preview: Try again, except for a run the daemon no longer has, whose findings cannot
+ * be sent at all.
+ */
 export function previewProblem(failure: { message: string; code?: string }): { text: string; retryable: boolean } {
-  if (failure.code === "run_not_found") return detailLoadProblem(failure);
+  if (failure.code === "run_not_found") return { text: copy.send.runGone, retryable: false };
   return { text: copy.send.previewFailed(failure.message), retryable: true };
 }

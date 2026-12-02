@@ -13,7 +13,9 @@ import {
   refreshProblemLine,
   setupLine,
 } from "../../client/run-view";
+import { copy } from "../../client/copy";
 import { previewDisplay, previewIsCurrent, previewProblem } from "../../client/send-view";
+import { STATUS_TIMEOUT_MS } from "../../server/engine/gate";
 import { rowJudgeText } from "../../client/timeline-view";
 import { FindingsService } from "../../server/findings";
 import { APPEND_TIMEOUT_MS, RETRY_WINDOW_MS, TimelinePublisher } from "../../server/timeline";
@@ -257,7 +259,7 @@ describe("refresh problems next to a kept result", () => {
     expect(setup).toContain('problem?.tone === "warning" ? <WarningLine');
     expect(source("client/panel/gate-card.tsx")).toContain("accessibilityLabel={copy.tryAgainGate}");
     expect(source("client/panel/gate-card.tsx")).toContain('body === "gate" && problem ? <WarningLine');
-    expect(source("client/panel/run-card.tsx")).toContain("accessibilityLabel={copy.tryAgainResults}");
+    expect(source("client/panel/run-card.tsx")).toContain("accessibilityLabel={copy.tryAgainFullOutput}");
     expect(source("client/send-findings.tsx")).toContain("accessibilityLabel={copy.send.tryAgainPreview}");
   });
 
@@ -273,8 +275,15 @@ describe("refresh problems next to a kept result", () => {
         expect(button, `${file}:${index + 1}`).toMatch(/accessibilityLabel=\{copy\.(send\.)?tryAgain[A-Z]\w*\}/);
       });
     }
-    expect(buttons).toBe(8);
-    expect(source("client/panel/run-card.tsx")).toContain("accessibilityLabel={copy.tryAgainStart}");
+    expect(buttons).toBe(7);
+  });
+
+  it("says a failed run's button starts a new review, apart from the output's Try again", () => {
+    const card = source("client/panel/run-card.tsx");
+    expect(card).toContain('label={copy.startAgain} accessibilityLabel={copy.startAgainLabel} icon="Play"');
+    expect(copy.startAgain).toBe("Start review again");
+    expect(copy.startAgainLabel).toBe("Start the review again");
+    expect(copy.tryAgainFullOutput).toBe("Try again to load the full output");
   });
 });
 
@@ -310,7 +319,7 @@ describe("sending only what the preview shows", () => {
 
   it("offers no retry when the run is gone", () => {
     expect(previewProblem({ message: "Run run-0001 was not found.", code: "run_not_found" })).toEqual({
-      text: "The full output of this run is no longer available.",
+      text: "This run is no longer available, so its findings can't be sent.",
       retryable: false,
     });
     expect(previewProblem({ message: "socket closed", code: "internal" })).toEqual({ text: "Could not compose the message: socket closed", retryable: true });
@@ -325,7 +334,7 @@ describe("results of a run the daemon no longer has", () => {
       retryable: false,
     });
     expect(detailLoadProblem(Object.assign(new Error("socket closed"), { code: "internal" }))).toEqual({
-      text: "Could not load the results: socket closed",
+      text: "Could not load the full output: socket closed",
       retryable: true,
     });
     expect(detailLoadProblem(new Error("socket closed")).retryable).toBe(true);
@@ -557,5 +566,41 @@ describe("TimelinePublisher when the host fails or stalls", () => {
     } finally {
       logged.mockRestore();
     }
+  });
+});
+
+describe("error states after the design review", () => {
+  it("derive the gate's timeout copy from the status command's timeout", () => {
+    expect(STATUS_TIMEOUT_MS).toBe(30_000);
+    expect(copy.gateTimeout).toBe("The status command did not finish within 30 s.");
+  });
+
+  it("put a failed gate refresh above the kept result", () => {
+    const card = source("client/panel/gate-card.tsx");
+    const warning = card.indexOf('body === "gate" && problem ? <WarningLine');
+    expect(warning).toBeGreaterThan(-1);
+    expect(warning).toBeLessThan(card.indexOf("<Badge label={summary.badge.label}"));
+    expect(card.match(/<WarningLine message=\{problem\.text\} \/>/g)).toHaveLength(1);
+  });
+
+  it("hide the setup line's refresh while a first failed check offers Try again", () => {
+    expect(source("client/panel/setup.tsx")).toContain('{problem?.tone === "danger" ? null : (\n          <IconButton icon="RefreshCw" accessibilityLabel={copy.checkAgain}');
+  });
+
+  it("ask no consent to send a run that is gone, and say a stale preview is updating", () => {
+    const dialog = source("client/send-findings.tsx");
+    expect(dialog).toContain("const runGone = previewError !== null && !previewError.retryable;");
+    expect(dialog).toContain('const needsConfirmation = consent === "may-interrupt" && !runGone;');
+    expect(dialog).toContain("interrupting && target && !runGone ?");
+    expect(dialog).toContain('{!previewError && shown.kind === "stale" ? (');
+    expect(copy.send.updatingPreview).toBe("Updating the preview…");
+  });
+
+  it("draw a disabled primary button muted, not faded, and keep a busy one on the accent", () => {
+    const kit = source("client/ui-kit.tsx");
+    expect(kit).toContain('const mutedPrimary = variant === "primary" && disabled && !busy;');
+    expect(kit).toContain("opacity: disabled && !mutedPrimary ? 0.5 : 1,");
+    expect(kit).toContain("{ borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }");
+    expect(kit).toMatch(/const fg = mutedPrimary\s+\? theme\.colors\.foregroundMuted/);
   });
 });

@@ -124,7 +124,7 @@ run leaves them out. It needs a set-up repository with at least one finished rev
 | `failure-gate` | The gate card's error with Try again (`gate-unavailable`), and a failed refresh under a kept result (`gate-refresh-failed`) |
 | `failure-judge-finished` | The timeline row's "Judge: …, finished" while a slow status command keeps the run finishing |
 | `failure-send` | The send dialog: a failed preview, "Composing the message…", a stale preview after a note change, and a run that is gone |
-| `failure-results` | A done run whose results fail to load or are gone, and a failed run whose output fails to load |
+| `failure-results` | A done run whose full output fails to load or is gone, and a failed run whose output fails to load |
 
 The plugin's own RPC errors cannot come from the fakes, so for these the harness uses one
 test-only hook in the plugin (`server/test-faults.ts`): in fake mode `start.sh` gives the test

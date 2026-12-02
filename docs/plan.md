@@ -110,8 +110,10 @@ or agent status for the reviewers.
   user to run `codex` once in the repo and accept the prompts; after a run it flags a reviewer
   that ran but is missing from Entire's manifest.
 - **Codex sandbox:** once a project is trusted, Codex reviewers started by Entire run with a
-  `workspace-write` sandbox instead of `read-only` (network still off). Mention it in OVERVIEW.md;
-  a run should report it when the checkout changed during the review.
+  `workspace-write` sandbox instead of `read-only`. Their network access follows the user's own
+  Codex sandbox settings (Entire passes `CODEX_HOME` through); it is off by default and the plugin
+  does not change it. Mention it in OVERVIEW.md; a run should report it when the checkout changed
+  during the review.
 - **Side effects to explain in OVERVIEW.md:** a review installs Entire's git hooks into the checkout
   (including a `pre-push` that pushes session data with the user's next push) and copies reviewer
   transcripts into `.entire/metadata/`. That is Entire's behaviour, not the plugin's.

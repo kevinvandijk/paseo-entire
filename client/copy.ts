@@ -249,7 +249,7 @@ export const copy = {
       "Entire installs its git hooks in the checkout, including a pre-push hook that pushes Entire's session data along with your next git push.",
     metadataNote: "Entire copies reviewer transcripts into .entire/metadata in the checkout.",
     codexNote:
-      "If you trust a repository in Codex, Codex reviewers can write in the workspace (network stays off). Entire Reviews reports it when the checkout changes during a review.",
+      "If you trust a repository in Codex, Codex reviewers can write in the workspace. Entire Reviews reports it when the checkout changes during a review. Their network access follows your Codex sandbox settings (off by default); Entire Reviews doesn't change it.",
     sourceNote: "These come from Entire and Codex, not from this plugin.",
     entireDocs: "Entire documentation",
     back: "Repositories",

@@ -6,10 +6,17 @@
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 echo "Test home:   $TEST_HOME"
-if ! helper marker-check "$TEST_HOME" >/dev/null 2>&1; then
-  echo "Setup:       none (run scripts/ui-test/setup.sh)"
-  exit 0
-fi
+case "$(helper marker-check "$TEST_HOME" --removing-ok 2>/dev/null)" in
+  owned) ;;
+  removing)
+    echo "Setup:       a removal has not finished (run scripts/ui-test/remove.sh --yes)"
+    exit 0
+    ;;
+  *)
+    echo "Setup:       none (run scripts/ui-test/setup.sh)"
+    exit 0
+    ;;
+esac
 daemon="$(test_daemon_state)"
 pid=""
 case "$daemon" in

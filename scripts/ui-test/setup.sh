@@ -53,47 +53,17 @@ helper safe-copy "$TEST_HOME" "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/cl
 helper safe-copy "$TEST_HOME" "$HARNESS_DIR/fake/agent.cjs" "$FAKE_DIR/agents/codex" 755 || die "cannot install the fakes safely"
 [ -f "$MODE_FILE" ] || helper safe-write "$TEST_HOME" "$MODE_FILE" "success" || die "cannot write $MODE_FILE safely"
 
-# Scratch repository: a main branch and a feature branch with a change to review. It counts as
-# done once its last commit is in (a marker). Setup creates it when it is missing, and starts it
-# over only when it can tell it stopped before its first commit with nothing but its own files;
-# anything else is kept, never deleted, and setup says how to recover.
+# Scratch repository: a main branch and a feature branch with a change to review. Setup creates
+# it when it is missing and uses it when it is complete (its readiness marker, written after the
+# last commit, and its branches as setup made them). It never deletes or rebuilds it: anything
+# else stops setup with what to remove by hand.
 FIXTURE_READY="$FIXTURES_DIR/.acme-api-ready"
-fixture_state() {
-  if [ -f "$FIXTURE_READY" ]; then
-    if [ -d "$FIXTURE_REPO/.git" ]; then echo ready; elif [ -e "$FIXTURE_REPO" ]; then echo unclear; else echo missing; fi
-    return
-  fi
-  [ -e "$FIXTURE_REPO" ] || { echo missing; return; }
-  [ -d "$FIXTURE_REPO/.git" ] || { echo unclear; return; }
-  local ahead changes
-  # From before the marker: done when feature/parser is one commit ahead of main.
-  ahead="$(fixture_git -C "$FIXTURE_REPO" rev-list --count main..feature/parser 2>/dev/null)" && [ "$ahead" = "1" ] && { echo complete; return; }
-  if ! fixture_git -C "$FIXTURE_REPO" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-    changes="$(fixture_git -C "$FIXTURE_REPO" status --porcelain --untracked-files=all 2>/dev/null)" || { echo unclear; return; }
-    if printf '%s\n' "$changes" | awk 'NF { $1 = ""; sub(/^ /, ""); print }' | grep -qvxE 'README\.md|src/parser\.ts|\.entire/settings\.json'; then
-      echo unclear
-    else
-      echo interrupted
-    fi
-    return
-  fi
-  echo unclear
+fixture_valid() {
+  [ -d "$FIXTURE_REPO/.git" ] && [ "$(fixture_git -C "$FIXTURE_REPO" rev-list --count main..feature/parser 2>/dev/null)" = "1" ]
 }
-fixture="$(fixture_state)"
-case "$fixture" in
-  ready) ;;
-  complete) helper safe-write "$TEST_HOME" "$FIXTURE_READY" "complete" || die "cannot write $FIXTURE_READY safely" ;;
-  unclear)
-    die "$FIXTURE_REPO exists, but setup cannot tell it is a complete scratch repository, so it keeps it. To have setup create it again, move it away or delete it (and $FIXTURE_READY), then run setup.sh again"
-    ;;
-esac
-if [ "$fixture" = "missing" ] || [ "$fixture" = "interrupted" ]; then
-  # A marker without its checkout says nothing any more; it is written again at the end.
-  helper remove-inside "$TEST_HOME" "$FIXTURE_READY" || die "cannot remove $FIXTURE_READY"
-  if [ "$fixture" = "interrupted" ]; then
-    helper remove-inside "$TEST_HOME" "$FIXTURE_REPO" || die "cannot remove the unfinished $FIXTURE_REPO"
-    echo "Removed the scratch repository a setup left before its first commit; creating it again"
-  fi
+if [ -e "$FIXTURE_REPO" ] || [ -L "$FIXTURE_REPO" ]; then
+  [ -f "$FIXTURE_READY" ] && fixture_valid || die "$(printf '%s is not a complete scratch repository from setup.sh (no readiness marker, or its branches are not as setup made them). Setup never deletes it. To have it created again, remove it by hand, then run setup.sh again:\n  rm -rf %q %q\n  scripts/ui-test/setup.sh' "$FIXTURE_REPO" "$FIXTURE_REPO" "$FIXTURE_READY")"
+else
   # Files are written through the helper: every path is checked against the test home first.
   put() { helper safe-write "$TEST_HOME" "$FIXTURE_REPO/$1" "$2" || die "cannot write $FIXTURE_REPO/$1 safely"; }
   helper safe-mkdir "$TEST_HOME" "$FIXTURE_REPO" || die "cannot create $FIXTURE_REPO safely"

@@ -162,7 +162,6 @@ function processStart(pid, run = spawnSync) {
     env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
     // A ps that hangs is an answer we cannot use: unknown.
     timeout: 5_000,
-    killSignal: "SIGKILL",
   });
   if (!result || result.error || result.signal) return { state: "unknown" };
   const out = String(result.stdout || "").trim();
@@ -459,14 +458,8 @@ function gitEnv() {
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 }
 
-/** A short fingerprint of a record's text, to tell one record from a later one at the same path. */
-function recordDigest(text) {
-  return crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
-}
-
 module.exports = {
   ClaimRefusal,
-  recordDigest,
   HarnessRefusal,
   canonical,
   claimRecord,

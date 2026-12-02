@@ -219,34 +219,13 @@ describe("process records", () => {
       expect(helper("proc-signal", root, record, "TERM").status).toBe(1);
       expect(await stillAlive(pid)).toBe(true);
       writeFileSync(record, JSON.stringify(kept));
-      expect(helper("proc-signal", root, record, "TERM").stdout.trim()).toMatch(new RegExp(`^signalled ${pid} [0-9a-f]{16}$`));
+      expect(helper("proc-signal", root, record, "TERM").stdout.trim()).toBe(`signalled ${pid}`);
       expect(await stillAlive(pid)).toBe(false);
     } finally {
       kill(pid);
     }
   });
 
-  it("bind a signal and a wait to the record they were meant for", async () => {
-    const first = detachedSleep();
-    const second = detachedSleep();
-    try {
-      const record = path.join(root, "run", "capture.json");
-      expect(helper("proc-write", root, record, String(first), "capture").status).toBe(0);
-      const digest = helper("proc-signal", root, record, "CONT").stdout.trim().split(" ")[2] ?? "";
-      expect(digest).toMatch(/^[0-9a-f]{16}$/);
-      // Another capture claims the file meanwhile: for the first one's digest it is gone, and a
-      // KILL meant for the first one does not reach it.
-      rmSync(record);
-      expect(helper("proc-write", root, record, String(second), "capture").status).toBe(0);
-      expect(helper("proc-state", root, record, digest).stdout.trim()).toBe("gone");
-      expect(helper("proc-signal", root, record, "KILL", digest).status).toBe(1);
-      expect(await stillAlive(second)).toBe(true);
-      expect(helper("proc-state", root, record).stdout.trim()).toBe(`alive ${second}`);
-    } finally {
-      kill(first);
-      kill(second);
-    }
-  });
 });
 
 describe("checked file operations", () => {
@@ -788,19 +767,26 @@ describe("setup.sh and stop.sh", () => {
       env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
     });
 
-  it("setup.sh starts an unfinished scratch repository over and keeps a finished one", async () => {
+  it("setup.sh never touches an interrupted scratch repository, and keeps a finished one", async () => {
     const testHome = path.join(root, "test-home");
     const env = await environment(testHome);
-    const repo = path.join(testHome, "fixtures", "acme-api");
     expect(helper("marker-write", testHome).status).toBe(0);
+    const repo = path.join(testHome, "fixtures", "acme-api");
     // Stopped after `git init` last time.
     mkdirSync(repo, { recursive: true });
     expect(fixtureGit(repo, "init", "-q", "--template=").status).toBe(0);
-    // It fails later (the stub paseo starts no daemon); the scratch repository comes first.
+    writeFileSync(path.join(repo, "README.md"), "half written");
+    const refused = spawnSync("/bin/bash", [path.join(HARNESS, "setup.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toMatch(/is not a complete scratch repository from setup\.sh/);
+    expect(refused.stderr).toMatch(/Setup never deletes it/);
+    expect(refused.stderr).toMatch(/rm -rf .*acme-api/);
+    expect(readFileSync(path.join(repo, "README.md"), "utf8")).toBe("half written");
+
+    // Removed by hand as told: setup creates it, then keeps it as it is.
+    rmSync(repo, { recursive: true, force: true });
     spawnSync("/bin/bash", [path.join(HARNESS, "setup.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
     expect(fixtureGit(repo, "rev-list", "--count", "main..feature/parser").stdout.trim()).toBe("1");
-    expect(existsSync(path.join(testHome, "fixtures", ".acme-api-ready"))).toBe(true);
-
     writeFileSync(path.join(repo, "kept.txt"), "work in progress");
     spawnSync("/bin/bash", [path.join(HARNESS, "setup.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
     expect(readFileSync(path.join(repo, "kept.txt"), "utf8")).toBe("work in progress");
@@ -820,7 +806,7 @@ describe("setup.sh and stop.sh", () => {
       symlinkSync(path.join(other, "run", "procs"), path.join(testHome, "run", "procs"));
       const result = spawnSync("/bin/bash", [path.join(HARNESS, "stop.sh")], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
       expect(result.status).not.toBe(0);
-      expect(result.stderr).toMatch(/not checkable:.*unknown/);
+      expect(result.stderr).toMatch(/cannot check the process recorded in .*procs/);
       expect(await stillAlive(pid)).toBe(true);
     } finally {
       kill(pid);
@@ -1314,8 +1300,99 @@ describe("setup.sh and the scratch repository", () => {
     writeFileSync(path.join(repo, "notes.txt"), "work in progress");
     const result = runSetup(env);
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toMatch(/cannot tell it is a complete scratch repository, so it keeps it/);
+    expect(result.stderr).toMatch(/is not a complete scratch repository from setup\.sh.*Setup never deletes it/s);
     expect(readFileSync(path.join(repo, "notes.txt"), "utf8")).toBe("work in progress");
     expect(git(repo, "rev-list", "--count", "main..feature/parser").stdout.trim()).toBe("2");
+  });
+});
+
+describe("stopping and removing, simplified", () => {
+  async function homeOnFreePort() {
+    const testHome = path.join(root, "test-home");
+    expect(helper("marker-write", testHome).status).toBe(0);
+    const port = await freeLoopbackPort();
+    writeFileSync(path.join(testHome, "config.json"), JSON.stringify({ version: 1, daemon: { listen: `127.0.0.1:${port}` } }));
+    const bin = path.join(root, "bin");
+    mkdirSync(bin, { recursive: true });
+    const log = path.join(root, "paseo-calls.log");
+    writeFileSync(path.join(bin, "paseo"), `#!/bin/sh\necho "$@" >> '${log}'\nexit 0\n`);
+    chmodSync(path.join(bin, "paseo"), 0o755);
+    const env = { PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, PASEO_TEST_HOME: testHome, PASEO_TEST_PORT: String(port) };
+    return { testHome, env, log };
+  }
+  const run = (script: string, env: Record<string, string>, ...args: string[]) =>
+    spawnSync("/bin/bash", [path.join(HARNESS, script), ...args], { encoding: "utf8", env, cwd: root, timeout: 120_000 });
+
+  it("stop.sh sends only SIGTERM and reports a process that survives it, with how to stop it", async () => {
+    const { testHome, env } = await homeOnFreePort();
+    // A fake that ignores SIGTERM, started so that init reaps it.
+    const stubborn = Number(
+      spawnSync("/bin/sh", ["-c", `"${process.execPath}" -e 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)' >/dev/null 2>&1 & echo $!`], { encoding: "utf8" }).stdout.trim(),
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(helper("proc-write", testHome, path.join(testHome, "run", "procs", `${stubborn}.json`), String(stubborn), "entire review").status).toBe(0);
+      const result = run("stop.sh", env);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(`a fake review process (pid ${stubborn}) did not end after SIGTERM`);
+      expect(result.stderr).toContain(`kill ${stubborn}`);
+      expect(result.stdout).not.toMatch(/Stopped\./);
+      // Never forced.
+      expect(alive(stubborn)).toBe(true);
+    } finally {
+      kill(stubborn);
+    }
+  });
+
+  it("remove.sh resumes a removal that stopped part way, and nothing starts meanwhile", async () => {
+    const { testHome, env, log } = await homeOnFreePort();
+    mkdirSync(path.join(testHome, "screens", "kept"), { recursive: true });
+    writeFileSync(path.join(testHome, "screens", "kept", "shot.png"), "x");
+    const blocked = path.join(testHome, "screens", "kept");
+    const nonRoot = process.getuid?.() !== 0;
+    // Make one file undeletable (as a normal user: its folder is read only).
+    if (nonRoot) chmodSync(blocked, 0o555);
+    try {
+      const first = run("remove.sh", env, "--yes");
+      if (nonRoot) {
+        expect(first.status).not.toBe(0);
+        expect(first.stderr).toMatch(/stays marked for removal.*remove\.sh --yes again/s);
+        // Still owned, marked for removal; the start lock is still there, the rest mostly gone.
+        expect(helper("marker-check", testHome, "--removing-ok").stdout.trim()).toBe("removing");
+        expect(existsSync(path.join(testHome, "config.json"))).toBe(false);
+        // A start refuses while the removal is unfinished, and launches nothing.
+        const start = run("start.sh", env);
+        expect(start.status).not.toBe(0);
+        expect(start.stderr).toMatch(/no test setup yet|removal of .* has not finished/);
+        expect(existsSync(log) ? readFileSync(log, "utf8") : "").not.toMatch(/daemon start/);
+        chmodSync(blocked, 0o755);
+        const second = run("remove.sh", env, "--yes");
+        expect(second.status).toBe(0);
+        expect(second.stdout).toMatch(/Finishing an earlier removal/);
+      } else {
+        expect(first.status).toBe(0);
+      }
+      expect(existsSync(testHome)).toBe(false);
+    } finally {
+      if (existsSync(blocked)) chmodSync(blocked, 0o755);
+    }
+  });
+
+  it("start.sh refuses a home whose removal has begun, even with its config still there", async () => {
+    const { testHome, env, log } = await homeOnFreePort();
+    for (const tool of ["bin/entire", "bin/review-gate", "agents/claude", "agents/codex", "lib/harness.cjs"]) {
+      mkdirSync(path.dirname(path.join(testHome, "fake", tool)), { recursive: true });
+      writeFileSync(path.join(testHome, "fake", tool), "#!/bin/sh\nexit 0\n");
+      chmodSync(path.join(testHome, "fake", tool), 0o755);
+    }
+    expect(helper("marker-mark-removing", testHome).status).toBe(0);
+    const start = run("start.sh", env);
+    expect(start.status).not.toBe(0);
+    expect(start.stderr).toMatch(/a removal of .* has not finished; run scripts\/ui-test\/remove\.sh --yes/);
+    expect(existsSync(log) ? readFileSync(log, "utf8") : "").not.toMatch(/daemon start/);
+    // remove.sh finishes it.
+    const removal = run("remove.sh", env, "--yes");
+    expect(removal.status).toBe(0);
+    expect(existsSync(testHome)).toBe(false);
   });
 });

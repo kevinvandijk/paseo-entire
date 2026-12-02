@@ -11,7 +11,12 @@
 //                                          fails when <home> is or contains one of the first paths,
 //                                          or sits inside one of the second
 //   marker-write <home>                    claims a new or empty folder as a test home
-//   marker-check <home>                    succeeds when <home> carries this harness's marker for itself
+//   marker-check <home> [--removing-ok]    succeeds when <home> carries this harness's marker for itself
+//                                          and no removal of it has begun; with --removing-ok, also
+//                                          during one, printing "owned" or "removing"
+//   marker-mark-removing <home>            marks the test home's marker "removal in progress"
+//   remove-home <home>                     deletes a test home marked for removal: everything but its
+//                                          marker and start lock first, then the lock, the marker last
 //   safe-mkdir <root> <dir...>             creates folders under <root> (no symlinked components)
 //   safe-copy <root> <source> <file> <mode>  copies a file to a checked path under <root>
 //   safe-write <root> <file> <text> [mode] writes <text> to a checked path under <root>
@@ -20,14 +25,10 @@
 //   proc-write <root> <file> <pid> <role>  records a process with its start time; fails when it cannot
 //   proc-claim <root> <file> <pid> <role>  records it exclusively (a lock): prints "claimed" or "held",
 //                                          fails while another live or uncheckable process holds it
-//   proc-state <root> <file> [<digest>]    prints "alive <pid>", "gone" or "unknown"; a record that is
-//                                          not a checked path under <root> is "unknown". With a
-//                                          digest, a record other than that one counts as gone
-//   proc-signal <root> <file> <signal> [<digest>]
-//                                          signals the recorded process after checking, right before,
-//                                          that it is still the same one (exit 1 gone, 2 unknown);
-//                                          prints "signalled <pid> <digest>". With a digest, only
-//                                          while the file still holds that very record
+//   proc-state <root> <file>               prints "alive <pid>", "gone" or "unknown"; a record that is
+//                                          not a checked path under <root> is "unknown"
+//   proc-signal <root> <file> <signal>     signals the recorded process after checking, right before,
+//                                          that it is still the same one (exit 1 gone, 2 unknown)
 //   proc-release <root> <file> <pid>       removes the claim only while it is still <pid>'s
 //   proc-remove-stale <root> <file>        removes the record only while it is still of a gone process
 //   pidfile-check <home>                   fails when <home>/paseo.pid exists but is not a regular file
@@ -54,7 +55,6 @@ const {
   canonical,
   claimRecord,
   readOwnedFile,
-  recordDigest,
   releaseRecord,
   removeStaleRecord,
   isInside,
@@ -193,7 +193,6 @@ function listenerPids(port) {
       encoding: "utf8",
       env: { PATH: "/usr/sbin:/usr/bin:/bin", LC_ALL: "C" },
       timeout: 5_000,
-      killSignal: "SIGKILL",
     });
     if (!result || result.error || result.signal) return { reason: "lsof could not check the listener" };
     const pids = String(result.stdout || "")
@@ -215,7 +214,6 @@ function parentPid(pid) {
     encoding: "utf8",
     env: { PATH: "/bin:/usr/bin", LC_ALL: "C" },
     timeout: 5_000,
-    killSignal: "SIGKILL",
   });
   if (!result || result.error || result.signal || result.status !== 0) return undefined;
   const value = String(result.stdout || "").trim();
@@ -322,16 +320,6 @@ async function daemonState(home, port) {
   return (await verifyDaemon(home, port)).text;
 }
 
-/** The digest of the record at `file` (a checked path under `root`): "missing" or "unknown" when there is none to read. */
-function currentDigest(root, file) {
-  try {
-    safeTarget(root, file);
-    return recordDigest(fs.readFileSync(file, "utf8"));
-  } catch (error) {
-    return error && error.code === "ENOENT" ? "missing" : "unknown";
-  }
-}
-
 function rootOf(arg) {
   if (!arg) fail("a root folder is required");
   const root = canonical(arg);
@@ -382,6 +370,43 @@ switch (command) {
     const marker = readMarker(home);
     if (!marker || marker.harness !== HARNESS || marker.home !== home) fail(`${home} is not a UI test home (missing or foreign ${MARKER}); run setup.sh`);
     if (fs.lstatSync(path.join(home, MARKER)).isSymbolicLink()) fail(`${home}/${MARKER} is a symlink`);
+    if (args[1] === "--removing-ok") {
+      console.log(marker.removing === true ? "removing" : "owned");
+      break;
+    }
+    // Once a removal has begun, nothing but remove.sh uses the home.
+    if (marker.removing === true) fail(`a removal of ${home} has not finished; run scripts/ui-test/remove.sh --yes to finish it`);
+    break;
+  }
+  case "marker-mark-removing": {
+    const home = rootOf(args[0]);
+    const marker = readMarker(home);
+    if (!marker || marker.harness !== HARNESS || marker.home !== home) fail(`${home} is not a UI test home`);
+    checked(() => safeOps(home).write(path.join(home, MARKER), `${JSON.stringify({ ...marker, removing: true })}\n`));
+    break;
+  }
+  case "remove-home": {
+    // Everything but the marker and the start lock first, then the lock, the marker last: a
+    // removal that stops part way leaves a home that is still recognizably owned (and marked for
+    // removal), so running remove.sh again finishes it.
+    const home = rootOf(args[0]);
+    const marker = readMarker(home);
+    if (!marker || marker.harness !== HARNESS || marker.home !== home || marker.removing !== true) {
+      fail(`refusing: ${home} is not a UI test home marked for removal`);
+    }
+    const ops = safeOps(home);
+    const run = path.join(home, "run");
+    const lock = path.join(run, "start.lock.json");
+    checked(() => {
+      // The daemon's pid file first: the daemon was verified stopped before the removal began.
+      ops.remove(path.join(home, "paseo.pid"));
+      for (const name of fs.readdirSync(home)) if (name !== MARKER && name !== "run") ops.remove(path.join(home, name));
+      if (fs.existsSync(run)) for (const name of fs.readdirSync(run)) if (name !== "start.lock.json") ops.remove(path.join(run, name));
+      ops.remove(lock);
+      ops.remove(run);
+      ops.remove(path.join(home, MARKER));
+      fs.rmdirSync(home);
+    });
     break;
   }
   case "safe-mkdir": {
@@ -421,14 +446,8 @@ switch (command) {
     break;
   }
   case "proc-state": {
-    const [rootArg, file, digest] = args;
-    const root = rootOf(rootArg);
-    // Waiting for one record's process: once the file holds another record, that one is gone.
-    if (digest && currentDigest(root, file) !== digest) {
-      console.log(currentDigest(root, file) === "unknown" ? "unknown" : "gone");
-      break;
-    }
-    const state = recordState(file ?? "", root);
+    const [rootArg, file] = args;
+    const state = recordState(file ?? "", rootOf(rootArg));
     console.log(state.state === "alive" ? `alive ${state.pid}` : state.state);
     break;
   }
@@ -520,17 +539,13 @@ switch (command) {
     break;
   }
   case "proc-signal": {
-    const [rootArg, file, signal = "SIGTERM", digest] = args;
-    const root = rootOf(rootArg);
-    const before = currentDigest(root, file);
-    // Bound to one record: a process that claimed the file since is not the one meant.
-    if (digest && before !== digest) process.exit(before === "unknown" ? 2 : 1);
-    const state = recordState(file ?? "", root);
+    const [rootArg, file, signal = "SIGTERM"] = args;
+    const state = recordState(file ?? "", rootOf(rootArg));
     if (state.state === "gone") process.exit(1);
     if (state.state !== "alive") process.exit(2);
     try {
       process.kill(state.pid, signal.startsWith("SIG") ? signal : `SIG${signal}`);
-      console.log(`signalled ${state.pid} ${before}`);
+      console.log(`signalled ${state.pid}`);
     } catch (error) {
       process.exit(error && error.code === "ESRCH" ? 1 : 2);
     }

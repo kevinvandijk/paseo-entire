@@ -158,7 +158,7 @@ unknown_daemon_message() {
 # A process record's state: "alive <pid>", "gone" or "unknown" (verified by pid and start time,
 # and by the record's own location: under the test home, no symlinked folders).
 record_state() {
-  helper proc-state "$TEST_HOME" "$1" ${2:+"$2"} 2>/dev/null || echo unknown
+  helper proc-state "$TEST_HOME" "$1" 2>/dev/null || echo unknown
 }
 
 # The running screenshot capture's pid, verified by its start time (empty when gone or unknown;
@@ -205,14 +205,13 @@ unknown_records() {
 
 # Waits up to $2 seconds (elapsed time; one check can take up to 5 s past it) for the process
 # recorded in $1 to end: by its recorded identity (pid and start time), so a reused pid does not
-# count as the process still running. With $3, a record digest from proc-signal, it waits for
-# that record only: a record written there since counts as that one being gone. Prints "alive"
-# or "unknown" when it did not end in time, nothing when it did.
+# count as the process still running. Prints "alive" or "unknown" when it did not end in time,
+# nothing when it did.
 wait_record_gone() {
-  local record="$1" seconds="$2" digest="${3:-}" deadline state
+  local record="$1" seconds="$2" deadline state
   deadline=$(($(date +%s) + seconds))
   while :; do
-    state="$(record_state "$record" "$digest")"
+    state="$(record_state "$record")"
     [ "$state" = "gone" ] && return 0
     [ "$(date +%s)" -lt "$deadline" ] || break
     sleep 0.25

@@ -40,10 +40,13 @@ The test daemon never touches a regular Paseo setup or your agent folders:
 - Processes are tracked, not searched for: the fakes and the screenshot driver record their pid
   and start time (as `ps` prints it with `LC_ALL=C TZ=UTC`) in `<test home>/run/`; a process that
   cannot be recorded does not run. `stop.sh` signals only a process whose start time still matches,
-  checked again right before each signal. A record that cannot be checked is kept and reported,
-  and `remove.sh` refuses to delete anything while one exists.
-- The test daemon's state is one of three, each verified: running (its pid file matches a live
-  process started at that time), stopped (no live process behind the pid file, and on the
+  checked again right before each signal, and only ever sends SIGTERM: a process still there after
+  the wait is reported with its pid and how to stop it by hand, and `stop.sh` exits non-zero. A
+  record that cannot be checked is kept and reported, and `remove.sh` refuses to delete anything
+  while one exists.
+- The test daemon's state is one of three, each verified: running (its pid file, a plain file of
+  the test home, names a live process started no later than the pid lock, and what listens on the
+  test port is that process or its child and answers with the test home's server id), stopped (no live process behind the pid file, and on the
   listener the test home's config names, the connection is refused or another server answers),
   or unknown (anything that cannot be checked: the pid file, `ps` failing or writing to stderr,
   a config that cannot be read or names another port than the requested one, an answer that is
@@ -73,7 +76,9 @@ scripts/ui-test/start.sh        # start it again
 
 `setup.sh` is safe to rerun. It creates a scratch repository, `<test home>/fixtures/acme-api`,
 with a `feature/parser` branch to review, adds it as a project and starts an idle mock agent in
-it. After changing the plugin, reload it in the test home you use:
+it. It never deletes or rebuilds that repository: when one is there that it did not finish (an
+interrupted setup, or one changed since), it stops and prints what to remove by hand before
+running it again. After changing the plugin, reload it in the test home you use:
 `paseo plugin reload paseo-entire-ui-test --home "${PASEO_TEST_HOME:-$HOME/.paseo-test}"`. The web
 UI is at `http://127.0.0.1:${PASEO_TEST_PORT:-6871}/` for trying things by hand; `status.sh` prints
 the address in use. Run the scripts directly; sourcing them is not supported.
@@ -188,9 +193,11 @@ scripts/ui-test/remove.sh --yes
 ```
 
 This refuses while a screenshot capture runs or the test daemon's state cannot be verified.
-Otherwise it stops the test daemon and the fake
-processes, waits for them, checks that none of them still runs, and deletes the test home (only
-a folder with the harness's marker). By hand:
+Otherwise it stops the test daemon and the fake processes, waits for them, checks that none of
+them still runs, and deletes the test home (only a folder with the harness's marker). It marks
+the marker "removal in progress" first, so no other script uses the home from then on, and
+removes the start lock and the marker last. If the deletion stops part way (a file it cannot
+delete, say), fix that and run `remove.sh --yes` again: it finishes the removal. By hand:
 
 1. `scripts/ui-test/stop.sh` (or `paseo daemon stop --home "<test home>"`), then check with
    `scripts/ui-test/status.sh` that nothing is left. Its first line names the test home in use

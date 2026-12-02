@@ -170,13 +170,16 @@ function statusWarning(message: string): CheckResult {
 
 /** What `entire status` reported: its warnings and Codex hook items, or one line for none or a failure. */
 function statusChecks(report: StatusReport, codex: CodexReport): CheckResult[] {
-  const warnings = mergeStatusWarnings(report.plainLines, report.status, {
-    skipOutdatedAgents: codex.coversOwnOutdatedHooks ? ["codex"] : [],
-  });
+  // Outdated Codex hooks are left out when the out-of-date notice covers them, or when this
+  // profile has no Codex reviewer, like the other Codex hooks problems.
+  const skipCodex = codex.coversOwnOutdatedHooks === true || codex.noCodexReviewers === true;
+  const warnings = mergeStatusWarnings(report.plainLines, report.status, { skipOutdatedAgents: skipCodex ? ["codex"] : [] });
+  const outdatedCodexSkipped =
+    codex.noCodexReviewers === true && mergeStatusWarnings(report.plainLines, report.status).length > warnings.length;
   const checks = [...warnings.map(statusWarning), ...codex.hooks];
   // The trust item then reports what entire status found, so it is not "no warnings".
   if (checks.length > 0 || codex.trustFromStatus) return checks;
-  if (codex.codexProblemSkipped) {
+  if (codex.codexProblemSkipped || outdatedCodexSkipped) {
     return [
       item({
         id: "entire-status",
@@ -269,6 +272,8 @@ interface CodexReport {
   trust?: CheckResult;
   /** Whether `trust` reports approvals `entire status` found missing. */
   trustFromStatus?: boolean;
+  /** Whether the profile is known to have no Codex reviewer, so Codex hooks problems are left out. */
+  noCodexReviewers?: boolean;
   /** Whether a Codex hooks problem from `entire status` was left out: the profile has no Codex reviewer. */
   codexProblemSkipped?: boolean;
   trustPath: string;
@@ -297,9 +302,14 @@ async function checkCodex(
 ): Promise<CodexReport> {
   const readFile = cachedReader(deps.readFile);
   const configText = await readFile(codexConfigPath(target.env, target.homeDir));
-  const trustPath = codexTrustPath(configText, target.cwd, target.repoKey);
+  const hasMainCheckout = target.commonDir === undefined || path.resolve(target.commonDir) !== path.resolve(target.repoKey);
+  const entryPath = codexTrustPath(configText, target.cwd, target.repoKey);
+  const hasOwnEntry = path.resolve(entryPath) !== path.resolve(target.repoKey);
+  // A bare repository has no main checkout to start Codex in, and Codex runs the worktree's own
+  // hooks there, so its trust is saved from the worktree.
+  const trustPath = hasMainCheckout ? entryPath : target.cwd;
   const command = codexTrustCommand(trustPath);
-  const named = trustPath === target.repoKey ? "" : ` Codex has its own entry for ${trustPath}, which it reads before the repository's.`;
+  const named = hasOwnEntry ? ` Codex has its own entry for ${entryPath}, which it reads before the repository's.` : "";
   const profileHasCodex = profile?.reviewerAgents.includes("codex") === true;
   // Only relevant when Codex reviewers can run here.
   const codexMayReview = !(profile && profile.reviewerAgents.length > 0 && !profileHasCodex);
@@ -319,7 +329,7 @@ async function checkCodex(
       state === "out_of_date" &&
       discovered !== undefined &&
       path.resolve(discovered) === path.resolve(codexHooks.worktree_path ?? ownFile);
-  } else if (status && status.codexLines.length > 0) {
+  } else if (codexMayReview && status && status.codexLines.length > 0) {
     // Entire marked it as a warning: keep its words.
     hooks.push(...status.codexLines.map(statusWarning));
   } else if (codexHooks && state && codexMayReview) {
@@ -334,12 +344,11 @@ async function checkCodex(
     ...(trust ? { trust } : {}),
   });
   if (!codexMayReview) {
-    const skipped = hooks.length === 0 && state !== undefined && isCodexHooksProblem(state);
-    return { ...report(), ...(skipped ? { codexProblemSkipped: true } : {}) };
+    const skipped = (state !== undefined && isCodexHooksProblem(state)) || (status?.codexLines.length ?? 0) > 0;
+    return { ...report(), noCodexReviewers: true, ...(skipped ? { codexProblemSkipped: true } : {}) };
   }
   if (state && isBrokenCodexHooksState(state)) return report();
 
-  const hasMainCheckout = target.commonDir === undefined || path.resolve(target.commonDir) !== path.resolve(target.repoKey);
   const isLinkedWorktree = hasMainCheckout && path.resolve(target.cwd) !== path.resolve(target.repoKey);
   // In a linked worktree Codex loads project hooks only from the main checkout's file.
   const hooksFile = discovered ?? (isLinkedWorktree ? path.join(target.repoKey, ".codex", "hooks.json") : ownFile);

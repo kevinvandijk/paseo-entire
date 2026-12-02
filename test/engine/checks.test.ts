@@ -511,6 +511,23 @@ describe("Codex hooks reported by entire status", () => {
     expect(report.checks.at(-1)?.detail).toMatch(/2 of 3 hooks are not trusted\./);
   });
 
+  it("starts Codex in a bare repository's worktree to save trust when Codex has no entry for it", async () => {
+    const bare = "/tmp/example-bare.git";
+    const report = await harness({
+      cwd: WORKTREE,
+      repoKey: bare,
+      commonDir: bare,
+      repo: { profile: "quick" },
+      // Hook records only, no project entry for the worktree or the bare repository.
+      files: { [WORKTREE_HOOKS]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(WORKTREE, ["stop"], false) },
+    }).check();
+    expect(report.checks.at(-1)).toMatchObject({ id: "codex-trust-missing", command: `cd '${WORKTREE}' && codex` });
+    expect(report.checks.at(-1)?.detail).toBe(
+      "Codex does not trust this repository. 2 of 3 hooks are not trusted. Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.",
+    );
+    expect(report.codexTrustPath).toBe(WORKTREE);
+  });
+
   it("keeps Entire's missing approvals on every path, also next to the plugin's own reasons", async () => {
     const codexHooks = { state: "trust_review_needed", discovered_path: MAIN_HOOKS, missing_approvals: ["Stop"] };
     const run = (files: Record<string, string>) =>
@@ -532,6 +549,37 @@ describe("Codex hooks reported by entire status", () => {
     const partly = await run({ [CODEX_CONFIG]: codexConfig(CHECKOUT, ["stop"]) });
     expect(levels(partly.checks)).toEqual(["entire:ok", "profile:ok", "codex-trust-missing:warning"]);
     expect(partly.checks.at(-1)?.detail).toMatch(/^2 of 3 hooks are not trusted\. Codex reviewers will run/);
+  });
+
+  it("leaves out Entire's outdated Codex hooks when the profile has no Codex reviewer", async () => {
+    const profileLine = { id: "entire-status", level: "ok", title: "entire status reports no warnings for this profile" };
+    const codexHooks = { state: "out_of_date", worktree_path: MAIN_HOOKS, discovered_path: MAIN_HOOKS };
+    const plain = [
+      "● Enabled",
+      "  ! Codex hooks out of date · run 'entire doctor'",
+      "  ! Codex-discovered hooks are out of date · run 'entire doctor'",
+    ].join("\n");
+    const run = (json: Record<string, unknown>, plainOutput?: string) =>
+      harness({
+        responses: {
+          "entire status --json": { exitCode: 0, stdout: JSON.stringify({ enabled: true, ...json }) },
+          ...(plainOutput ? { "entire status": { exitCode: 0, stdout: plainOutput } } : {}),
+        },
+      }).check();
+    // The solo profile has no Codex reviewer.
+    const jsonOnly = await run({ hooks_outdated: ["codex"], codex_hooks: codexHooks });
+    expect(levels(jsonOnly.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
+    expect(jsonOnly.checks[2]).toMatchObject(profileLine);
+    const both = await run({ hooks_outdated: ["codex"], codex_hooks: codexHooks }, plain);
+    expect(levels(both.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
+    expect(both.checks[2]).toMatchObject(profileLine);
+    const outdatedOnly = await run({ hooks_outdated: ["codex"] });
+    expect(outdatedOnly.checks[2]).toMatchObject(profileLine);
+    // Other agents' warnings stay.
+    const others = await run({ hooks_outdated: ["claude-code", "codex"], codex_hooks: codexHooks });
+    expect(others.checks.filter((check) => check.id === "entire-status").map((check) => check.title)).toEqual([
+      "Entire's claude-code hooks are out of date.",
+    ]);
   });
 
   it("does not claim a clean status when it leaves out a Codex hooks problem", async () => {

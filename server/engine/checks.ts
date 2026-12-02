@@ -344,7 +344,17 @@ async function checkCodex(
   // In a linked worktree Codex loads project hooks only from the main checkout's file.
   const hooksFile = discovered ?? (isLinkedWorktree ? path.join(target.repoKey, ".codex", "hooks.json") : ownFile);
   const label = path.resolve(hooksFile) === path.resolve(ownFile) ? ".codex/hooks.json" : hooksFile;
-  const verdict = await judgeTrust({ target, configText, hooksFile, label, profileHasCodex, readFile, fromEntire: discovered !== undefined, state });
+  const verdict = await judgeTrust({
+    target,
+    configText,
+    hooksFile,
+    ownFile,
+    label,
+    profileHasCodex,
+    readFile,
+    fromEntire: discovered !== undefined,
+    state,
+  });
 
   const unknown = (reason: string) =>
     item({
@@ -394,12 +404,23 @@ async function checkCodex(
   }
 }
 
+/** Whether a hooks file has Entire's Codex hooks: a command that runs `entire hooks codex`. */
+export function hasEntireCodexHooks(text: string | null): boolean {
+  return text !== null && /\bentire hooks codex\b/.test(text);
+}
+
 /** The plugin's own trust check of the hooks file Codex runs. */
 async function judgeTrust(input: {
   target: CheckTarget;
   configText: string | null;
   hooksFile: string;
+  /** This checkout's own `.codex/hooks.json`. */
+  ownFile: string;
   label: string;
+  /**
+   * Whether the profile lists a Codex reviewer. False also when the profile is unknown (command
+   * mode, or Entire's list failed); a profile known to have no Codex reviewer never gets here.
+   */
   profileHasCodex: boolean;
   readFile: CheckDependencies["readFile"];
   /** Whether `entire status` named the file, so it exists. */
@@ -409,12 +430,19 @@ async function judgeTrust(input: {
   const { target, configText, hooksFile, label } = input;
   const hooksText = await input.readFile(hooksFile);
   if (hooksText === null) {
-    if (!input.profileHasCodex) return { kind: "skip" };
     if (input.fromEntire) {
-      // The comparison notice already says when the worktree_path_not_discovered file cannot be read.
+      // Entire found Codex hooks here, so this matters whatever the profile. The comparison notice
+      // already says when the worktree_path_not_discovered file cannot be read.
       return input.state === "worktree_path_not_discovered" ? { kind: "skip" } : { kind: "unknown", reason: `Entire Reviews could not read ${hooksFile}.` };
     }
-    if (label !== ".codex/hooks.json") return { kind: "no-hooks", file: hooksFile };
+    if (path.resolve(hooksFile) !== path.resolve(input.ownFile)) {
+      // A linked worktree: Codex runs the main checkout's file, which is missing. That matters when
+      // Codex reviewers may run: the profile lists one, or the worktree's own file has Entire's
+      // hooks (an unknown profile is not taken as "no Codex reviewers").
+      const relevant = input.profileHasCodex || hasEntireCodexHooks(await input.readFile(input.ownFile));
+      return relevant ? { kind: "no-hooks", file: hooksFile } : { kind: "skip" };
+    }
+    if (!input.profileHasCodex) return { kind: "skip" };
     return {
       kind: "untrusted",
       reasons: ["This checkout has no .codex/hooks.json, so Entire's Codex hooks are not installed here."],

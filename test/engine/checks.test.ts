@@ -2,7 +2,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { CheckResult } from "../../shared/run-state";
 import { repoSettingsSchema } from "../../shared/settings";
-import { type CheckTarget, codexTrustCommand, runPreRunChecks, shellQuote } from "../../server/engine/checks";
+import { type CheckTarget, codexTrustCommand, hasEntireCodexHooks, runPreRunChecks, shellQuote } from "../../server/engine/checks";
 import type { CommandOptions, CommandResult } from "../../server/engine/command";
 import {
   CHECKOUT,
@@ -462,6 +462,41 @@ describe("Codex hooks reported by entire status", () => {
     expect(unapproved.checks.at(-1)).toEqual(expected);
   });
 
+  it("keeps the missing-hooks warning when the profile is unknown but the worktree has Entire's hooks", async () => {
+    // A custom command, so no profile is parsed; Entire reports no Codex hooks diagnostic.
+    const run = (files: Record<string, string>, repo: Record<string, unknown> = { mode: "command", command: ["entire", "review", "--profile", "quick"] }, responses: Responses = {}) =>
+      harness({
+        cwd: WORKTREE,
+        commonDir: `${CHECKOUT}/.git`,
+        repo,
+        executables: ["entire"],
+        responses: { "entire status --json": { exitCode: 0, stdout: JSON.stringify({ enabled: true, agents: ["Codex"] }) }, ...responses },
+        files: { [CODEX_CONFIG]: codexConfig(WORKTREE, allEvents), ...files },
+      }).check();
+    const reviewerCase = await run({ [WORKTREE_HOOKS]: HOOKS_JSON });
+    expect(levels(reviewerCase.checks)).toEqual(["entire:ok", "entire-status:ok", "codex-hooks-missing:warning"]);
+    expect(reviewerCase.checks.at(-1)?.title).toBe("Codex runs no Entire hooks in this worktree");
+    // The same when Entire's profile list cannot be read.
+    const unlisted = await run({ [WORKTREE_HOOKS]: HOOKS_JSON }, { profile: "quick" }, { "entire review --list": { exitCode: 1, stderr: "no settings" } });
+    expect(levels(unlisted.checks)).toEqual(["entire:ok", "profile-unknown:info", "entire-status:ok", "codex-hooks-missing:warning"]);
+    // Nothing shows Codex is in use: no hooks file, or one without Entire's hooks.
+    expect(levels((await run({})).checks)).toEqual(["entire:ok", "entire-status:ok"]);
+    const userHooks = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "say done" }] }] } });
+    expect(levels((await run({ [WORKTREE_HOOKS]: userHooks })).checks)).toEqual(["entire:ok", "entire-status:ok"]);
+    // A file Entire names but the plugin cannot read is reported whatever the profile.
+    const named = await run(
+      {},
+      undefined,
+      {
+        "entire status --json": {
+          exitCode: 0,
+          stdout: statusJsonWithCodexHooks({ state: "out_of_date", worktree_path: WORKTREE_HOOKS, discovered_path: MAIN_HOOKS }),
+        },
+      },
+    );
+    expect(levels(named.checks)).toEqual(["entire:ok", "codex-hooks:warning", "codex-trust-unknown:info"]);
+  });
+
   it("uses a bare repository's worktree's own hooks file", async () => {
     // The settings key is the shared git directory: there is no main checkout to hold hooks.
     const bare = "/tmp/example-bare.git";
@@ -584,6 +619,16 @@ describe("Codex hooks reported by entire status", () => {
   it("skips Codex hook states when the profile has no Codex reviewer", async () => {
     const report = await inWorktree({ profile: "solo", files: { [MAIN_HOOKS]: HOOKS_JSON, [WORKTREE_HOOKS]: HOOKS_JSON_CHANGED } });
     expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
+  });
+});
+
+describe("Entire's Codex hooks in a file", () => {
+  it("are found by Entire's hook command, also in a file that is not JSON", () => {
+    expect(hasEntireCodexHooks(HOOKS_JSON)).toBe(true);
+    expect(hasEntireCodexHooks(`{"hooks":{"Stop":[{"hooks":[{"command":"sh -c 'command -v entire && entire hooks codex stop'"}]}]}}`)).toBe(true);
+    expect(hasEntireCodexHooks("{ entire hooks codex stop")).toBe(true);
+    expect(hasEntireCodexHooks('{"hooks":{"Stop":[{"hooks":[{"command":"say done"}]}]}}')).toBe(false);
+    expect(hasEntireCodexHooks(null)).toBe(false);
   });
 });
 

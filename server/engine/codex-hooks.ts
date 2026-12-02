@@ -41,6 +41,11 @@ export function isKnownCodexHooksState(state: string): boolean {
   return KNOWN_STATES.has(state);
 }
 
+/** Whether Entire reports this state as a problem: it is not healthy and not a quiet note. */
+export function isCodexHooksProblem(state: string): boolean {
+  return !HEALTHY_STATES.has(state) && state !== "worktree_path_not_discovered";
+}
+
 /** Whether Codex may skip Entire's hooks in this state, which makes a trust check pointless. */
 export function isBrokenCodexHooksState(state: string): boolean {
   return BROKEN_STATES.has(state);

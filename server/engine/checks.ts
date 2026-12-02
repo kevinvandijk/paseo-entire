@@ -6,6 +6,7 @@ import {
   codexHooksNotice,
   discoveredHooksFile,
   isBrokenCodexHooksState,
+  isCodexHooksProblem,
   isKnownCodexHooksState,
 } from "./codex-hooks";
 import { codexConfigPath, codexTrustPath, evaluateCodexTrust } from "./codex-trust";
@@ -31,6 +32,11 @@ export interface CheckTarget {
   cwd: string;
   /** The repository's main checkout (settings key), where Codex saves trust. */
   repoKey: string;
+  /**
+   * The shared git directory. When it is the settings key, the repository has no main checkout (a
+   * bare repository), so the key holds no hooks file.
+   */
+  commonDir?: string;
   repo: RepoSettings;
   /** The environment review commands run with (effective PATH included). */
   env: NodeJS.ProcessEnv;
@@ -170,6 +176,16 @@ function statusChecks(report: StatusReport, codex: CodexReport): CheckResult[] {
   const checks = [...warnings.map(statusWarning), ...codex.hooks];
   // The trust item then reports what entire status found, so it is not "no warnings".
   if (checks.length > 0 || codex.trustFromStatus) return checks;
+  if (codex.codexProblemSkipped) {
+    return [
+      item({
+        id: "entire-status",
+        level: "ok",
+        title: "entire status reports no warnings for this profile",
+        detail: "It reports a problem with Entire's Codex hooks, and this profile has no Codex reviewers.",
+      }),
+    ];
+  }
   if (report.failure !== undefined) {
     return [
       item({
@@ -253,12 +269,25 @@ interface CodexReport {
   trust?: CheckResult;
   /** Whether `trust` reports approvals `entire status` found missing. */
   trustFromStatus?: boolean;
+  /** Whether a Codex hooks problem from `entire status` was left out: the profile has no Codex reviewer. */
+  codexProblemSkipped?: boolean;
   trustPath: string;
 }
 
+/** What the plugin's own reading of the hooks file and the Codex config found. */
+type TrustVerdict =
+  | { kind: "trusted" }
+  /** Nothing to check: no hooks file, and no Codex reviewer known to run. */
+  | { kind: "skip" }
+  | { kind: "unknown"; reason: string }
+  | { kind: "untrusted"; reasons: string[]; hookGap: boolean }
+  /** A worktree whose main checkout has no hooks file: Codex runs no project hooks there. */
+  | { kind: "no-hooks"; file: string };
+
 /**
  * Codex hooks and their trust, for the hooks file Codex runs: the one `entire status` names, else
- * the main checkout's in a worktree (falling back to the worktree's own), else the checkout's.
+ * the main checkout's in a linked worktree, else the checkout's own (a bare repository's worktree
+ * included, where the settings key holds no hooks file).
  */
 async function checkCodex(
   target: CheckTarget,
@@ -304,23 +333,18 @@ async function checkCodex(
     ...(coversOwnOutdatedHooks ? { coversOwnOutdatedHooks } : {}),
     ...(trust ? { trust } : {}),
   });
-  if (!codexMayReview || (state && isBrokenCodexHooksState(state))) return report();
-  const isWorktree = path.resolve(target.cwd) !== path.resolve(target.repoKey);
-  const candidates = discovered
-    ? [discovered]
-    : isWorktree
-      ? [path.join(target.repoKey, ".codex", "hooks.json"), ownFile]
-      : [ownFile];
-  let hooksFile = candidates[0] as string;
-  let hooksText: string | null = null;
-  for (const candidate of candidates) {
-    hooksText = await readFile(candidate);
-    if (hooksText !== null) {
-      hooksFile = candidate;
-      break;
-    }
+  if (!codexMayReview) {
+    const skipped = hooks.length === 0 && state !== undefined && isCodexHooksProblem(state);
+    return { ...report(), ...(skipped ? { codexProblemSkipped: true } : {}) };
   }
+  if (state && isBrokenCodexHooksState(state)) return report();
+
+  const hasMainCheckout = target.commonDir === undefined || path.resolve(target.commonDir) !== path.resolve(target.repoKey);
+  const isLinkedWorktree = hasMainCheckout && path.resolve(target.cwd) !== path.resolve(target.repoKey);
+  // In a linked worktree Codex loads project hooks only from the main checkout's file.
+  const hooksFile = discovered ?? (isLinkedWorktree ? path.join(target.repoKey, ".codex", "hooks.json") : ownFile);
   const label = path.resolve(hooksFile) === path.resolve(ownFile) ? ".codex/hooks.json" : hooksFile;
+  const verdict = await judgeTrust({ target, configText, hooksFile, label, profileHasCodex, readFile, fromEntire: discovered !== undefined, state });
 
   const unknown = (reason: string) =>
     item({
@@ -330,59 +354,91 @@ async function checkCodex(
       detail: `${reason} If Codex reviewers are missing from results, run codex once in this repo and accept the prompts.`,
       command,
     });
-  const missing = (reason: string) =>
+  const missing = (reasons: string[]) =>
     item({
       id: "codex-trust-missing",
       level: "warning",
       title: "Codex hook trust is not saved",
-      detail: `${reason}${named} Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.`,
+      detail: `${reasons.join(" ")}${named} Codex reviewers will run, but Entire will not record them. Run codex once in this repo and accept the prompts.`,
       command,
     });
-  // Entire found hooks without an approval record in the file Codex runs. That stands even when
-  // the plugin cannot read or judge the file itself.
-  const approvals = (codexHooks?.missing_approvals ?? []).length;
-  const entireGap =
-    state === "trust_review_needed"
-      ? missing(
-          `Entire reports that Codex has no approval saved for ${approvals > 0 ? `${approvals} ${approvals === 1 ? "hook" : "hooks"}` : "some hooks"} in ${label}.`,
-        )
-      : undefined;
-  const otherwise = (trust?: CheckResult): CodexReport =>
-    entireGap ? { ...report(entireGap), trustFromStatus: true } : report(trust);
 
+  // Entire found hooks without an approval record in the file Codex runs. That stands whatever the
+  // plugin could read or judge itself, so every verdict passes through here.
+  if (state === "trust_review_needed") {
+    const approvals = (codexHooks?.missing_approvals ?? []).length;
+    const count = approvals > 0 ? `${approvals} ${approvals === 1 ? "hook" : "hooks"}` : "some hooks";
+    const entireReason = `Entire reports that Codex has no approval saved for ${count} in ${label}.`;
+    const reasons =
+      verdict.kind === "untrusted" ? (verdict.hookGap ? verdict.reasons : [...verdict.reasons, entireReason]) : [entireReason];
+    return { ...report(missing(reasons)), trustFromStatus: true };
+  }
+  switch (verdict.kind) {
+    case "trusted":
+    case "skip":
+      return report();
+    case "unknown":
+      return report(unknown(verdict.reason));
+    case "untrusted":
+      return report(missing(verdict.reasons));
+    case "no-hooks":
+      return report(
+        item({
+          id: "codex-hooks-missing",
+          level: "warning",
+          title: "Codex runs no Entire hooks in this worktree",
+          detail: `In a worktree, Codex loads the hooks in ${verdict.file}, and that file does not exist. Codex reviewers will run, but Entire will not record them. Run entire doctor for the fix.`,
+          command: "entire doctor",
+        }),
+      );
+  }
+}
+
+/** The plugin's own trust check of the hooks file Codex runs. */
+async function judgeTrust(input: {
+  target: CheckTarget;
+  configText: string | null;
+  hooksFile: string;
+  label: string;
+  profileHasCodex: boolean;
+  readFile: CheckDependencies["readFile"];
+  /** Whether `entire status` named the file, so it exists. */
+  fromEntire: boolean;
+  state: string | undefined;
+}): Promise<TrustVerdict> {
+  const { target, configText, hooksFile, label } = input;
+  const hooksText = await input.readFile(hooksFile);
   if (hooksText === null) {
-    if (!profileHasCodex) return otherwise();
-    // Entire found the file it names; the comparison notice already says when it cannot be read.
-    if (discovered && state === "worktree_path_not_discovered") return otherwise();
-    if (discovered && state) return otherwise(unknown(`Entire Reviews could not read ${discovered}.`));
-    return report(missing("This checkout has no .codex/hooks.json, so Entire's Codex hooks are not installed here."));
+    if (!input.profileHasCodex) return { kind: "skip" };
+    if (input.fromEntire) {
+      // The comparison notice already says when the worktree_path_not_discovered file cannot be read.
+      return input.state === "worktree_path_not_discovered" ? { kind: "skip" } : { kind: "unknown", reason: `Entire Reviews could not read ${hooksFile}.` };
+    }
+    if (label !== ".codex/hooks.json") return { kind: "no-hooks", file: hooksFile };
+    return {
+      kind: "untrusted",
+      reasons: ["This checkout has no .codex/hooks.json, so Entire's Codex hooks are not installed here."],
+      hookGap: false,
+    };
   }
   let hooksJson: unknown;
   try {
     hooksJson = JSON.parse(hooksText);
   } catch {
-    return otherwise(unknown(`${label} is not valid JSON.`));
+    return { kind: "unknown", reason: `${label} is not valid JSON.` };
   }
-  if (configText === null) return report(missing("Codex has no config file yet."));
-  const trust = evaluateCodexTrust({
-    configText,
-    hooksJson,
-    checkout: target.cwd,
-    mainCheckout: target.repoKey,
-    hooksFile,
-  });
-  if (trust.totalHooks === 0) return otherwise(unknown(`No hooks were found in ${label}.`));
+  if (configText === null) return { kind: "untrusted", reasons: ["Codex has no config file yet."], hookGap: false };
+  const trust = evaluateCodexTrust({ configText, hooksJson, checkout: target.cwd, mainCheckout: target.repoKey, hooksFile });
+  if (trust.totalHooks === 0) return { kind: "unknown", reason: `No hooks were found in ${label}.` };
   const reasons: string[] = [];
   if (!trust.projectTrusted) {
     reasons.push(trust.hasOwnEntry ? `Codex does not trust ${trust.effectivePath}.` : "Codex does not trust this repository.");
   }
-  if (trust.savedHooks < trust.totalHooks) {
-    reasons.push(`${trust.totalHooks - trust.savedHooks} of ${trust.totalHooks} hooks are not trusted.`);
-  }
-  if (reasons.length > 0) return report(missing(reasons.join(" ")));
+  const hookGap = trust.savedHooks < trust.totalHooks;
+  if (hookGap) reasons.push(`${trust.totalHooks - trust.savedHooks} of ${trust.totalHooks} hooks are not trusted.`);
   // Codex saves a hash of each hook's content, which neither the plugin nor Entire can check, so
   // complete records are not reported.
-  return otherwise();
+  return reasons.length > 0 ? { kind: "untrusted", reasons, hookGap } : { kind: "trusted" };
 }
 
 export async function runPreRunChecks(target: CheckTarget, deps: CheckDependencies): Promise<CheckReport> {

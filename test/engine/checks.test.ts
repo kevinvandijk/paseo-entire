@@ -26,6 +26,8 @@ function harness(options: {
   executables?: string[];
   repo?: Record<string, unknown>;
   cwd?: string;
+  repoKey?: string;
+  commonDir?: string;
 }) {
   const responses: Responses = {
     "entire version": { exitCode: 0, stdout: "Entire CLI 0.13.2\n" },
@@ -38,7 +40,8 @@ function harness(options: {
   const calls: string[] = [];
   const target: CheckTarget = {
     cwd: options.cwd ?? CHECKOUT,
-    repoKey: CHECKOUT,
+    repoKey: options.repoKey ?? CHECKOUT,
+    ...(options.commonDir ? { commonDir: options.commonDir } : {}),
     repo: repoSettingsSchema.parse(options.repo ?? { profile: "solo" }),
     env: { PATH: "/opt/tools/bin:/usr/bin" },
     homeDir: "/tmp/example-home",
@@ -180,7 +183,8 @@ describe("Codex hook trust check", () => {
     const { check } = harness({
       repo: { profile: "quick" },
       cwd: worktree,
-      files: { [`${worktree}/.codex/hooks.json`]: HOOKS_JSON, [CODEX_CONFIG]: config },
+      // In a worktree, Codex runs the main checkout's hooks file.
+      files: { [HOOKS_FILE]: HOOKS_JSON, [CODEX_CONFIG]: config },
     });
     const report = await check();
     expect(report.checks.at(-1)).toMatchObject({
@@ -431,6 +435,88 @@ describe("Codex hooks reported by entire status", () => {
     });
     expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "codex-hooks:info"]);
     expect(report.checks[2]?.title).toBe('Entire reports the Codex hooks as "something new"');
+  });
+
+  it("never falls back to a worktree's own hooks file when Codex runs the main checkout's", async () => {
+    // Entire names no file here (its JSON has no codex_hooks), and the main checkout has no hooks file.
+    const run = (config: string) =>
+      harness({
+        cwd: WORKTREE,
+        commonDir: `${CHECKOUT}/.git`,
+        repo: { profile: "quick" },
+        files: { [WORKTREE_HOOKS]: HOOKS_JSON, [CODEX_CONFIG]: config },
+      }).check();
+    const expected = {
+      id: "codex-hooks-missing",
+      level: "warning",
+      title: "Codex runs no Entire hooks in this worktree",
+      detail: `In a worktree, Codex loads the hooks in ${MAIN_HOOKS}, and that file does not exist. Codex reviewers will run, but Entire will not record them. Run entire doctor for the fix.`,
+      command: "entire doctor",
+    };
+    // Complete approvals for the worktree's copy do not hide it.
+    const approved = await run(codexConfig(WORKTREE, allEvents));
+    expect(levels(approved.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok", "codex-hooks-missing:warning"]);
+    expect(approved.checks.at(-1)).toEqual(expected);
+    // Missing approvals for hooks Codex never runs are not reported.
+    const unapproved = await run(codexConfig(CHECKOUT, []));
+    expect(unapproved.checks.at(-1)).toEqual(expected);
+  });
+
+  it("uses a bare repository's worktree's own hooks file", async () => {
+    // The settings key is the shared git directory: there is no main checkout to hold hooks.
+    const bare = "/tmp/example-bare.git";
+    const report = await harness({
+      cwd: WORKTREE,
+      repoKey: bare,
+      commonDir: bare,
+      repo: { profile: "quick" },
+      files: { [WORKTREE_HOOKS]: HOOKS_JSON, [CODEX_CONFIG]: codexConfig(WORKTREE, ["stop"]) },
+    }).check();
+    expect(report.checks.at(-1)).toMatchObject({ id: "codex-trust-missing" });
+    expect(report.checks.at(-1)?.detail).toMatch(/2 of 3 hooks are not trusted\./);
+  });
+
+  it("keeps Entire's missing approvals on every path, also next to the plugin's own reasons", async () => {
+    const codexHooks = { state: "trust_review_needed", discovered_path: MAIN_HOOKS, missing_approvals: ["Stop"] };
+    const run = (files: Record<string, string>) =>
+      harness({
+        repo: { profile: "quick" },
+        responses: { "entire status --json": { exitCode: 0, stdout: statusJsonWithCodexHooks(codexHooks) } },
+        files: { [HOOKS_FILE]: HOOKS_JSON, ...files },
+      }).check();
+    const entireReason = "Entire reports that Codex has no approval saved for 1 hook in .codex/hooks.json.";
+    // No Codex config: the plugin's reason, then Entire's.
+    const noConfig = await run({});
+    expect(levels(noConfig.checks)).toEqual(["entire:ok", "profile:ok", "codex-trust-missing:warning"]);
+    expect(noConfig.checks.at(-1)?.detail).toMatch(new RegExp(`^Codex has no config file yet\\. ${entireReason.replace(/\./g, "\\.")}`));
+    // The project is not trusted, though every hook has a record.
+    const untrustedProject = await run({ [CODEX_CONFIG]: codexConfig(CHECKOUT, allEvents, false) });
+    expect(levels(untrustedProject.checks)).toEqual(["entire:ok", "profile:ok", "codex-trust-missing:warning"]);
+    expect(untrustedProject.checks.at(-1)?.detail).toContain(`Codex does not trust this repository. ${entireReason}`);
+    // The plugin's own hook count is kept instead of a second, possibly different count.
+    const partly = await run({ [CODEX_CONFIG]: codexConfig(CHECKOUT, ["stop"]) });
+    expect(levels(partly.checks)).toEqual(["entire:ok", "profile:ok", "codex-trust-missing:warning"]);
+    expect(partly.checks.at(-1)?.detail).toMatch(/^2 of 3 hooks are not trusted\. Codex reviewers will run/);
+  });
+
+  it("does not claim a clean status when it leaves out a Codex hooks problem", async () => {
+    const report = await harness({
+      responses: {
+        "entire status --json": {
+          exitCode: 0,
+          stdout: statusJsonWithCodexHooks({ state: "trust_review_needed", discovered_path: MAIN_HOOKS, missing_approvals: ["Stop"] }),
+        },
+        "entire status": { exitCode: 0, stdout: "● Enabled\n  ! 1 Codex hook(s) need approval · open /hooks\n" },
+      },
+    }).check();
+    // The solo profile has no Codex reviewer.
+    expect(levels(report.checks)).toEqual(["entire:ok", "profile:ok", "entire-status:ok"]);
+    expect(report.checks[2]).toEqual({
+      id: "entire-status",
+      level: "ok",
+      title: "entire status reports no warnings for this profile",
+      detail: "It reports a problem with Entire's Codex hooks, and this profile has no Codex reviewers.",
+    });
   });
 
   it("maps known states to the plugin's wording and replaces Entire's line", async () => {

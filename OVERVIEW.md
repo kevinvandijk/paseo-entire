@@ -45,8 +45,9 @@ files for the result.
    never grants trust itself: its checks in the panel show the command to run, such as
    `cd /Users/you/dev/acme/api && codex`, and you accept the prompts. Run it in the folder the
    check names: a Codex entry for a worktree's own folder takes precedence over the main
-   checkout's. In a worktree, Codex runs the main checkout's `.codex/hooks.json`, so that is the
-   file the check reads; the panel warns when the worktree's own copy differs from it. Codex
+   checkout's. In a worktree, Codex runs the main checkout's `.codex/hooks.json` (a bare
+   repository's worktrees use their own), so that is the file the check reads; the panel warns
+   when the worktree's own copy differs from it. Codex
    trusts hooks by their content, so trust needs renewing when Entire's hooks change. Neither the
    plugin nor Entire can check the saved trust against the current hooks, so the plugin reports
    only missing trust, and the problems `entire status` reports.

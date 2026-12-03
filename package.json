@@ -25,6 +25,7 @@
     "assets/screenshot-reviewing-dark.png",
     "assets/screenshot-review-done-dark.png",
     "OVERVIEW.md",
+    "CHANGELOG.md",
     "OVERVIEW.*.md",
     "index.client.tsx",
     "index.server.ts",

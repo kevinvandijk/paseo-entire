@@ -64,7 +64,8 @@ Codex.
   `lsof` on macOS) to find the review's processes and reviews started outside Paseo.
 - **Reads:** Entire's files in the git directory (`entire-sessions/`, `entire-review/manifests/`)
   and in the checkout (`.entire/logs/entire.log`, `.entire/settings*.json`), the checkout's
-  `.codex/hooks.json` and Codex's `config.toml` for hook trust, the checkout's changed files before
+  `.codex/hooks.json` (in a worktree also the main checkout's) and Codex's `config.toml` for hook
+  trust, the checkout's changed files before
   and after a review (to notice changes made during it), and the reviewers' session files: Claude
   Code's under `~/.claude` (or `$CLAUDE_CONFIG_DIR`) and Codex's under `~/.codex` (or
   `$CODEX_HOME`).

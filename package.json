@@ -1,7 +1,6 @@
 {
   "name": "@kevinvandijk/paseo-entire",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "Start Entire code reviews from Paseo and follow them live.",
   "license": "MIT",
   "author": "Kevin van Dijk",
@@ -26,6 +25,7 @@
     "assets/screenshot-reviewing-dark.png",
     "assets/screenshot-review-done-dark.png",
     "OVERVIEW.md",
+    "CHANGELOG.md",
     "OVERVIEW.*.md",
     "index.client.tsx",
     "index.server.ts",
@@ -33,6 +33,9 @@
     "server/",
     "shared/"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.client.json",
     "test": "vitest run",
